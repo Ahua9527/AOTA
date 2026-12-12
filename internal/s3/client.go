@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -21,6 +23,30 @@ type Client struct {
 
 func (c *Client) Endpoint() string { return c.endpoint }
 func (c *Client) Bucket() string   { return c.bucket }
+
+// Target identifies the bucket a client for endpoint and bucket sends its
+// requests to: the URL the SDK resolves for them, with the scheme and DNS host
+// in lower case and the scheme's default port dropped. The path stays as the
+// SDK sends it, so "/gateway" and "/gateway/" match but "/gateway//" and
+// "/Gateway" do not.
+func Target(endpoint, bucket string) (string, error) {
+	o := NewClient(endpoint, bucket, "", "").client.Options()
+	resolved, err := o.EndpointResolverV2.ResolveEndpoint(context.Background(), s3.EndpointParameters{
+		Bucket: aws.String(bucket), Region: aws.String(o.Region), Endpoint: o.BaseEndpoint, ForcePathStyle: aws.Bool(o.UsePathStyle),
+	})
+	if err != nil {
+		return "", err
+	}
+	u := resolved.URI // url.Parse has already lowered the scheme
+	port := u.Port()
+	u.Host = strings.ToLower(u.Hostname())
+	if port != "" && !(u.Scheme == "https" && port == "443") && !(u.Scheme == "http" && port == "80") {
+		u.Host = net.JoinHostPort(u.Host, port)
+	} else if strings.Contains(u.Host, ":") {
+		u.Host = "[" + u.Host + "]"
+	}
+	return u.String(), nil
+}
 
 func NewClient(endpoint, bucket, accessKey, secretKey string) *Client {
 	region := os.Getenv("FENFA_S3_REGION")

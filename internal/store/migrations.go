@@ -55,6 +55,9 @@ func OpenDB(dsn string) (*gorm.DB, error) {
 }
 
 func AutoMigrate(db *gorm.DB) error {
+	if err := migrateObjectCleanupKey(db); err != nil {
+		return err
+	}
 	if err := db.AutoMigrate(
 		&Product{}, &Variant{}, &App{}, &Release{}, &AuthToken{},
 		&Event{}, &IOSDevice{}, &DeviceAppBinding{}, &SystemSettings{},
@@ -77,6 +80,42 @@ func AutoMigrate(db *gorm.DB) error {
 		}).Error
 	}
 	return nil
+}
+
+// migrateObjectCleanupKey rebuilds an object_cleanups table keyed by the object
+// key alone so its key also has the S3 endpoint and bucket. Every task is kept;
+// a missing or NULL target becomes empty, which still means "not recorded".
+func migrateObjectCleanupKey(db *gorm.DB) error {
+	m := db.Migrator()
+	if !m.HasTable(&ObjectCleanup{}) {
+		return nil
+	}
+	var keyColumns int64
+	if err := db.Raw("SELECT COUNT(*) FROM pragma_table_info('object_cleanups') WHERE pk > 0").Scan(&keyColumns).Error; err != nil {
+		return err
+	}
+	if keyColumns > 1 {
+		return nil
+	}
+	endpoint, bucket := "''", "''"
+	if m.HasColumn(&ObjectCleanup{}, "s3_endpoint") {
+		endpoint = "COALESCE(s3_endpoint, '')"
+	}
+	if m.HasColumn(&ObjectCleanup{}, "s3_bucket") {
+		bucket = "COALESCE(s3_bucket, '')"
+	}
+	return db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Migrator().RenameTable("object_cleanups", "object_cleanups_old"); err != nil {
+			return err
+		}
+		if err := tx.Migrator().CreateTable(&ObjectCleanup{}); err != nil {
+			return err
+		}
+		if err := tx.Exec("INSERT INTO object_cleanups (object_key, s3_endpoint, s3_bucket, created_at) SELECT object_key, " + endpoint + ", " + bucket + ", created_at FROM object_cleanups_old").Error; err != nil {
+			return err
+		}
+		return tx.Migrator().DropTable("object_cleanups_old")
+	})
 }
 
 func migrateLegacyApps(db *gorm.DB) error {

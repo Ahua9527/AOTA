@@ -20,6 +20,7 @@ import (
 
 	"github.com/openprx/fenfa/internal/config"
 	"github.com/openprx/fenfa/internal/lancache"
+	s3client "github.com/openprx/fenfa/internal/s3"
 	"github.com/openprx/fenfa/internal/server/middleware"
 	"github.com/openprx/fenfa/internal/store"
 )
@@ -706,7 +707,7 @@ func TestObjectCleanupRespectsOriginalStorageTarget(t *testing.T) {
 	if err := db.First(&queued, "object_key = ?", s.ObjectKey).Error; err != nil {
 		t.Fatalf("expected queued cleanup: %v", err)
 	}
-	if queued.S3Endpoint != normalizeS3Endpoint(s3A.url) || queued.S3Bucket != "bucket" {
+	if queued.S3Endpoint != s3A.url || queued.S3Bucket != "bucket" {
 		t.Fatalf("recorded target = %s/%s, want %s/bucket", queued.S3Endpoint, queued.S3Bucket, s3A.url)
 	}
 
@@ -773,5 +774,130 @@ func TestObjectCleanupRespectsOriginalStorageTarget(t *testing.T) {
 	retryObjectCleanups(db, cfg)
 	if s3A.has(legacyKey) || countRows(t, db, &store.ObjectCleanup{}, "object_key = ?", legacyKey) != 0 {
 		t.Fatal("legacy cleanup row should be deleted once storage_type=s3")
+	}
+}
+
+func setS3Target(t *testing.T, db *gorm.DB, endpoint, bucket string) {
+	t.Helper()
+	if err := db.Model(&store.SystemSettings{}).Where("id = ?", "default").Updates(map[string]any{
+		"storage_type": "s3", "s3_endpoint": endpoint, "s3_bucket": bucket, "s3_access_key": "ak", "s3_secret_key": "sk",
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A task runs only against the store the S3 SDK actually reaches for its
+// recorded endpoint: gateway paths that differ only in trailing slashes are
+// different stores, while scheme and host case do not matter.
+func TestObjectCleanupMatchesTargetAsTheSDKRoutesIt(t *testing.T) {
+	db := openHandlerTestDB(t)
+	cfg := config.Default()
+	var mu sync.Mutex
+	var deletes []string
+	deleted := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), deletes...)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if r.Method == http.MethodDelete {
+			deletes = append(deletes, r.URL.EscapedPath())
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(srv.Close)
+	const key = "uploads/p/v/rel_1/app.ipa"
+	port := strings.TrimPrefix(srv.URL, "http://127.0.0.1:")
+
+	// Queued at /gateway//, now at /gateway/: another store, nothing is deleted.
+	if err := db.Create(&store.ObjectCleanup{ObjectKey: key, S3Endpoint: srv.URL + "/gateway//", S3Bucket: "bucket", CreatedAt: time.Now()}).Error; err != nil {
+		t.Fatal(err)
+	}
+	setS3Target(t, db, srv.URL+"/gateway/", "bucket")
+	retryObjectCleanups(db, cfg)
+	if got := deleted(); len(got) != 0 || countRows(t, db, &store.ObjectCleanup{}, "1 = 1") != 1 {
+		t.Errorf("deleted %v from another gateway path", got)
+	}
+
+	// Queued with an upper-case scheme and host, now in lower case: same store.
+	if err := db.Create(&store.ObjectCleanup{ObjectKey: key, S3Endpoint: "HTTP://LOCALHOST:" + port + "/gateway", S3Bucket: "bucket", CreatedAt: time.Now()}).Error; err != nil {
+		t.Fatal(err)
+	}
+	setS3Target(t, db, "http://localhost:"+port+"/gateway/", "bucket")
+	before := len(deleted())
+	retryObjectCleanups(db, cfg)
+	if got := deleted()[before:]; len(got) != 1 || got[0] != "/gateway/bucket/"+key {
+		t.Errorf("deleted %v, want the queued object once", got)
+	}
+	if n := countRows(t, db, &store.ObjectCleanup{}, "s3_endpoint LIKE ?", "HTTP://LOCALHOST%"); n != 0 {
+		t.Error("the task for the current store is still queued")
+	}
+}
+
+// Storage switched from A to B while a direct upload in A was processed, the
+// upload lost to another with its request key, and neither store would
+// delete then: the object stays queued for A and is deleted once A is back.
+func TestDirectUploadSwitchedStorageCleansOriginalStore(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	withUploadWorkdir(t)
+	db := openHandlerTestDB(t)
+	cfg := config.Default()
+	v := seedVariant(t, db, "linux", "com.example.linux")
+	s3A := newFakeS3(t, db)
+	s := seedDirectUpload(t, db, s3A, v, "upl_switch1", "op-switch")
+	postReceiptForm(t, db, cfg, false, map[string]string{"variant_id": v.ID, "request_key": "op-switch", "source_sha256": receiptSHA(receiptPackage)}, receiptPackage)
+	cloudA := s3client.NewClient(s3A.url, "bucket", "ak", "sk")
+
+	s3B := newFakeS3(t, db) // the switch, after processing read A's settings
+	for _, f := range []*fakeS3{s3A, s3B} {
+		f.mu.Lock()
+		f.denyDelete = true
+		f.mu.Unlock()
+	}
+	if fail := runDirectUpload(t.Context(), db, cfg, cloudA, s); fail != nil {
+		t.Fatalf("direct upload: %+v", fail)
+	}
+	var queued []store.ObjectCleanup
+	db.Find(&queued)
+	if len(queued) != 1 || queued[0].ObjectKey != s.ObjectKey || queued[0].S3Endpoint != s3A.url {
+		t.Fatalf("queued %+v, want %s in store A only", queued, s.ObjectKey)
+	}
+
+	setS3Target(t, db, s3A.url, "bucket")
+	s3A.mu.Lock()
+	s3A.denyDelete = false
+	s3A.mu.Unlock()
+	retryObjectCleanups(db, cfg)
+	if s3A.has(s.ObjectKey) || countRows(t, db, &store.ObjectCleanup{}, "1 = 1") != 0 {
+		t.Fatal("the object in store A was not deleted after switching back")
+	}
+}
+
+// One object key that two stores failed to delete waits in each of them.
+func TestObjectCleanupKeepsOneTaskPerStore(t *testing.T) {
+	db := openHandlerTestDB(t)
+	cfg := config.Default()
+	s3A, s3B := newFakeS3(t, db), newFakeS3(t, db)
+	const key = "uploads/p/v/rel_1/app.ipa"
+	for _, f := range []*fakeS3{s3A, s3B} {
+		f.mu.Lock()
+		f.objects[key], f.denyDelete = []byte("x"), true
+		f.mu.Unlock()
+		deleteAttemptObject(t.Context(), db, s3client.NewClient(f.url, "bucket", "ak", "sk"), key)
+	}
+	if n := countRows(t, db, &store.ObjectCleanup{}, "object_key = ?", key); n != 2 {
+		t.Fatalf("queued tasks = %d, want one per store", n)
+	}
+	for i, f := range []*fakeS3{s3A, s3B} {
+		f.mu.Lock()
+		f.denyDelete = false
+		f.mu.Unlock()
+		setS3Target(t, db, f.url, "bucket")
+		retryObjectCleanups(db, cfg)
+		if f.has(key) || countRows(t, db, &store.ObjectCleanup{}, "1 = 1") != int64(1-i) {
+			t.Fatalf("store %d: object kept=%v after its retry", i, f.has(key))
+		}
 	}
 }

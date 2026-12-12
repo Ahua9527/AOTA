@@ -57,11 +57,13 @@ type UploadReceipt struct {
 // ObjectCleanup is an S3 object left by an upload whose release was not
 // recorded, when deleting it failed. It remembers the original endpoint and
 // bucket so a later storage change never deletes a same-key object from
-// another store.
+// another store. They are part of the key, so the same object key can wait for
+// deletion in two stores; both are empty for tasks queued before they were
+// recorded.
 type ObjectCleanup struct {
 	ObjectKey  string `gorm:"primaryKey;size:512"`
-	S3Endpoint string `gorm:"size:512"`
-	S3Bucket   string `gorm:"size:255"`
+	S3Endpoint string `gorm:"primaryKey;size:512"`
+	S3Bucket   string `gorm:"primaryKey;size:255"`
 	CreatedAt  time.Time
 }
 
