@@ -24,11 +24,11 @@ const initialPhase = (variant: VariantItem, release: ReleaseItem): Phase =>
   variant.platform !== 'ios' || release.provisioning_profile?.provisions_all_devices ? 'ready'
     : profileStartedRecently() ? 'profile' : 'unbound'
 
-function StatePage({ data, tablet, topRight, faded, meta, children, footer, overlay }: {
-  data: ProductPayload; tablet: boolean; topRight?: ReactNode; faded?: boolean; meta: string; children: ReactNode; footer?: ReactNode; overlay?: ReactNode
+function StateBody({ data, topRight, faded, meta, children, footer }: {
+  data: ProductPayload; topRight?: ReactNode; faded?: boolean; meta: string; children: ReactNode; footer?: ReactNode
 }) {
   return (
-    <div className={joinClasses('m-page', 'state-page', tablet && 'm-page--tablet')}>
+    <>
       <header className="m-top"><span className="wordmark">Fenfa</span>{topRight || <span />}</header>
       <main className="state-stage">
         <AppIcon product={data.product} className="app-icon app-icon--state" faded={faded} />
@@ -37,8 +37,7 @@ function StatePage({ data, tablet, topRight, faded, meta, children, footer, over
         {children}
       </main>
       {footer ? <footer className="state-foot">{footer}</footer> : null}
-      {overlay}
-    </div>
+    </>
   )
 }
 
@@ -132,7 +131,9 @@ export function MobilePage({ data, variant, release, latest, pinned, client }: {
       : href
   }
 
-  // Rendered on the state pages too, so a sheet open when a new build arrives stays open.
+  // Kept in a fixed sibling slot of the single root container below, so
+  // switching between the normal page and a state page never remounts an open
+  // sheet or drops keyboard focus.
   const sheets = sheet === 'history' ? (
     <Sheet title="历史版本" onClose={() => setSheet('')}>
       <div className="sheet-list">
@@ -175,124 +176,133 @@ export function MobilePage({ data, variant, release, latest, pinned, client }: {
     </Sheet>
   ) : null
 
+  let isStatePage = false
+  let body: ReactNode
+
   if (webview) {
-    return (
-      <StatePage data={data} tablet={tablet} meta={releaseMeta(release)} topRight={<span className="safari-cue"><span>点右上角在 Safari 打开</span><Icon name="safari" size={16} /></span>}>
+    isStatePage = true
+    body = (
+      <StateBody data={data} meta={releaseMeta(release)} topRight={<span className="safari-cue"><span>点右上角在 Safari 打开</span><Icon name="safari" size={16} /></span>}>
         <p className="state-hint">请在 Safari 中打开以继续安装</p>
         <button type="button" className={joinClasses('cta', copied ? 'cta--done' : 'cta--primary', 'cta--wide')} onClick={() => handleCopy(shareUrl)}>{copied ? '已复制链接' : '复制安装链接'}</button>
-      </StatePage>
+      </StateBody>
     )
-  }
-  if (isIOS && !client.ipad && release.device_family === 'ipad') {
-    return (
-      <StatePage data={data} tablet={tablet} meta={releaseMeta(release)} overlay={sheets}>
+  } else if (isIOS && !client.ipad && release.device_family === 'ipad') {
+    isStatePage = true
+    body = (
+      <StateBody data={data} meta={releaseMeta(release)}>
         <p className="status-line status-line--wait" role="status"><span className="dot" aria-hidden="true" /><span>此应用仅支持 iPad</span></p>
         <button type="button" className={joinClasses('cta', copied ? 'cta--done' : 'cta--primary', 'cta--wide')} onClick={() => handleCopy(shareUrl)}>{copied ? '已复制链接' : '复制链接，到 iPad 上打开'}</button>
-      </StatePage>
+      </StateBody>
     )
-  }
-  if (expired) {
+  } else if (expired) {
+    isStatePage = true
     const fb = variant.releases.find((i) => !isProfileExpired(i.provisioning_profile)) || variant.releases[0] || null
     const href = fb && fb.id !== latest?.id ? buildUrl({ r: fb.id }) : buildUrl({ r: null })
-    return (
-      <StatePage data={data} tablet={tablet} faded meta={releaseMeta(release)} overlay={sheets} footer={<button type="button" className="foot-link" onClick={() => handleCopy(release.id)}>{copied ? `已复制构建号 ${release.id}` : '复制构建号反馈'}</button>}>
+    body = (
+      <StateBody data={data} faded meta={releaseMeta(release)} footer={<button type="button" className="foot-link" onClick={() => handleCopy(release.id)}>{copied ? `已复制构建号 ${release.id}` : '复制构建号反馈'}</button>}>
         <p className="status-line status-line--danger" role="alert"><span className="dot" aria-hidden="true" /><span>签名已于 {formatDate(release.provisioning_profile?.expiration_date)} 过期</span></p>
         <a className="cta cta--primary cta--wide" href={href}>{fb?.version ? `前往可用版本 ${fb.version}` : '查看最新版本'}</a>
-      </StatePage>
+      </StateBody>
     )
-  }
-  if (isIOS && phase === 'waiting') {
-    return (
-      <StatePage data={data} tablet={tablet} overlay={sheets} meta={udid.bound ? '已登记 · 等待可用签名' : '当前版本无法直接安装'} footer={<a className="foot-link" href={buildUrl({ r: pinned ? release.id : null, platform: 'ios' })}>返回主安装页</a>}>
+  } else if (isIOS && phase === 'waiting') {
+    isStatePage = true
+    body = (
+      <StateBody data={data} meta={udid.bound ? '已登记 · 等待可用签名' : '当前版本无法直接安装'} footer={<a className="foot-link" href={buildUrl({ r: pinned ? release.id : null, platform: 'ios' })}>返回主安装页</a>}>
         <p className="status-line status-line--wait" role="status" aria-live="polite"><span className="dot" aria-hidden="true" /><span>等待新签名包</span></p>
         <button type="button" className="cta cta--primary cta--wide" onClick={() => refreshWithProgress(500)} disabled={progress || udid.checking}>{progress || udid.checking ? '正在检查…' : '重新检查'}</button>
-      </StatePage>
+      </StateBody>
     )
-  }
+  } else {
+    const isDone = (!isAndroid && phase === 'done') || (isAndroid && started)
+    const statusText = officeOnly && release.uploading ? '新版本上传中，目前只能在办公室网络安装' : isAndroid ? (started ? '下载完成后点击通知栏安装包' : '') : phase === 'profile' ? '请在「设置」安装描述文件' : phase === 'done' ? '返回主屏幕查看进度' : ''
+    const statusClass = joinClasses('status-line', isAndroid || phase === 'done' ? 'status-line--ready' : phase === 'profile' && 'status-line--accent')
+    const ctaLabel = probingLAN ? '正在选择下载线路…' : isAndroid ? (started ? '已开始下载' : '下载安装包')
+      : phase === 'unbound' ? (checkingReg ? '正在检查…' : '登记此设备')
+      : phase === 'profile' ? (progress ? '正在检查…' : '我已完成登记')
+      : phase === 'done' ? '已发起安装' : canInstall ? (preparedLAN === null ? '安装' : '继续安装') : '暂不可安装'
+    const ctaClass = joinClasses('cta', isDone && 'cta--done', !isAndroid && (phase === 'profile' || (phase === 'ready' && !canInstall)) && 'cta--secondary', ((!isAndroid && (phase === 'unbound' || (phase === 'ready' && canInstall))) || (isAndroid && !started)) && 'cta--primary')
+    const subLabel = isAndroid && started ? '重新下载' : phase === 'profile' ? '重新下载描述文件' : phase === 'done' ? '重新发起' : ''
 
-  const isDone = (!isAndroid && phase === 'done') || (isAndroid && started)
-  const statusText = officeOnly && release.uploading ? '新版本上传中，目前只能在办公室网络安装' : isAndroid ? (started ? '下载完成后点击通知栏安装包' : '') : phase === 'profile' ? '请在「设置」安装描述文件' : phase === 'done' ? '返回主屏幕查看进度' : ''
-  const statusClass = joinClasses('status-line', isAndroid || phase === 'done' ? 'status-line--ready' : phase === 'profile' && 'status-line--accent')
-  const ctaLabel = probingLAN ? '正在选择下载线路…' : isAndroid ? (started ? '已开始下载' : '下载安装包')
-    : phase === 'unbound' ? (checkingReg ? '正在检查…' : '登记此设备')
-    : phase === 'profile' ? (progress ? '正在检查…' : '我已完成登记')
-    : phase === 'done' ? '已发起安装' : canInstall ? (preparedLAN === null ? '安装' : '继续安装') : '暂不可安装'
-  const ctaClass = joinClasses('cta', isDone && 'cta--done', !isAndroid && (phase === 'profile' || (phase === 'ready' && !canInstall)) && 'cta--secondary', ((!isAndroid && (phase === 'unbound' || (phase === 'ready' && canInstall))) || (isAndroid && !started)) && 'cta--primary')
-  const subLabel = isAndroid && started ? '重新下载' : phase === 'profile' ? '重新下载描述文件' : phase === 'done' ? '重新发起' : ''
-
-  async function startDownload() {
-    const start = isAndroid ? downloadAndroid : installIOS
-    if (preparedLAN !== null) {
-      setPreparedLAN(null)
-      start(preparedLAN)
-      return
+    async function startDownload() {
+      const start = isAndroid ? downloadAndroid : installIOS
+      if (preparedLAN !== null) {
+        setPreparedLAN(null)
+        start(preparedLAN)
+        return
+      }
+      if (!release.lan_cache || !release.actions.download || (isAndroid && started && !release.uploading)) {
+        start()
+        return
+      }
+      const controller = new AbortController()
+      lanProbe.current = controller
+      setProbingLAN(true)
+      const ticket = await probeLAN(release.actions.download, controller.signal)
+      if (controller.signal.aborted) return
+      lanProbe.current = null
+      setProbingLAN(false)
+      setOfficeOnly(Boolean(release.uploading && !ticket))
+      if (release.uploading && !ticket) return
+      // Some browsers require a fresh tap to open the iOS system installer.
+      if (!isAndroid && navigator.userActivation?.isActive !== true) setPreparedLAN(ticket)
+      else start(ticket)
     }
-    if (!release.lan_cache || !release.actions.download || (isAndroid && started && !release.uploading)) {
-      start()
-      return
-    }
-    const controller = new AbortController()
-    lanProbe.current = controller
-    setProbingLAN(true)
-    const ticket = await probeLAN(release.actions.download, controller.signal)
-    if (controller.signal.aborted) return
-    lanProbe.current = null
-    setProbingLAN(false)
-    setOfficeOnly(Boolean(release.uploading && !ticket))
-    if (release.uploading && !ticket) return
-    // Some browsers require a fresh tap to open the iOS system installer.
-    if (!isAndroid && navigator.userActivation?.isActive !== true) setPreparedLAN(ticket)
-    else start(ticket)
-  }
 
-  function onCta() {
-    if (isAndroid) { void startDownload(); return }
-    if (phase === 'unbound') startProfile()
-    else if (phase === 'profile' || phase === 'waiting') refreshWithProgress()
-    else if (phase === 'ready' && canInstall) void startDownload()
+    function onCta() {
+      if (isAndroid) { void startDownload(); return }
+      if (phase === 'unbound') startProfile()
+      else if (phase === 'profile' || phase === 'waiting') refreshWithProgress()
+      else if (phase === 'ready' && canInstall) void startDownload()
+    }
+
+    body = (
+      <>
+        <header className="m-top">
+          <span className="wordmark">Fenfa</span>
+          <div className="m-top-right">
+            {pinned && latestLinkRelease ? <a className="latest-link" href={buildUrl({ r: null })}>最新 {latestLinkRelease.version} →</a> : null}
+            <button type="button" className="icon-btn" onClick={() => setSheet('share')} aria-label="分享与二维码"><Icon name="share" /></button>
+          </div>
+        </header>
+        <section className="m-hero">
+          <AppIcon product={data.product} done={isDone} />
+          <h1 className="m-app-name">{data.product.name}</h1>
+          <p className="m-meta">{metaParts.join(' · ')}</p>
+          {pinned && firstLine(release.changelog) ? <p className="m-note">{firstLine(release.changelog)}</p> : null}
+          {statusText ? <p className={statusClass} role="status" aria-live="polite"><span className="dot" aria-hidden="true" /><span>{statusText}</span></p> : null}
+          <div className="m-action-area">
+            {/* A typed name stays on screen while a newer build is being checked. */}
+            {isIOS && phase === 'unbound' && (!checkingReg || deviceName) ? (
+              <input className="gate-input" value={deviceName} onChange={(e) => setDeviceName(e.target.value)} maxLength={64} placeholder="设备名称，如：张三的 iPhone" aria-label="设备名称（选填）" autoComplete="off" />
+            ) : null}
+            <button type="button" className={ctaClass} onClick={onCta} disabled={probingLAN || checkingReg || (!isAndroid && (phase === 'done' || (phase === 'ready' && !canInstall)))}>
+              {isDone && <Icon name="check" size={18} />}<span>{ctaLabel}</span>
+            </button>
+            {usedLAN && isDone && !release.uploading ? (
+              <button type="button" className="sub-action" onClick={() => isAndroid ? downloadAndroid() : installIOS()}>使用公网重新下载</button>
+            ) : subLabel ? <button type="button" className="sub-action" onClick={isAndroid ? () => setStarted(false) : () => (phase === 'done' ? setPhase('ready') : startProfile())}>{subLabel}</button> : null}
+          </div>
+        </section>
+        <section className="notes-wrap" aria-label="更新内容">
+          {tablet ? <h2 className="tablet-notes-title">更新内容</h2> : null}
+          <div className="notes-scroll">
+            {lines.length > 0 ? <ul className="notes-list">{lines.map((l, i) => <li key={`${i}-${l.slice(0, 12)}`}>{l}</li>)}</ul> : <p className="notes-empty">暂无更新内容</p>}
+          </div>
+          <div className="notes-fade" aria-hidden="true" />
+        </section>
+        <nav className="m-foot" aria-label="历史版本与其他平台">
+          <button type="button" className="foot-link" onClick={() => setSheet('history')}>历史版本</button>
+          <button type="button" className="foot-link" onClick={() => setSheet('platforms')}>其他平台</button>
+        </nav>
+      </>
+    )
   }
 
   return (
-    <div className={joinClasses('m-page', tablet && 'm-page--tablet')}>
-      <header className="m-top">
-        <span className="wordmark">Fenfa</span>
-        <div className="m-top-right">
-          {pinned && latestLinkRelease ? <a className="latest-link" href={buildUrl({ r: null })}>最新 {latestLinkRelease.version} →</a> : null}
-          <button type="button" className="icon-btn" onClick={() => setSheet('share')} aria-label="分享与二维码"><Icon name="share" /></button>
-        </div>
-      </header>
-      <section className="m-hero">
-        <AppIcon product={data.product} done={isDone} />
-        <h1 className="m-app-name">{data.product.name}</h1>
-        <p className="m-meta">{metaParts.join(' · ')}</p>
-        {pinned && firstLine(release.changelog) ? <p className="m-note">{firstLine(release.changelog)}</p> : null}
-        {statusText ? <p className={statusClass} role="status" aria-live="polite"><span className="dot" aria-hidden="true" /><span>{statusText}</span></p> : null}
-        <div className="m-action-area">
-          {/* A typed name stays on screen while a newer build is being checked. */}
-          {isIOS && phase === 'unbound' && (!checkingReg || deviceName) ? (
-            <input className="gate-input" value={deviceName} onChange={(e) => setDeviceName(e.target.value)} maxLength={64} placeholder="设备名称，如：张三的 iPhone" aria-label="设备名称（选填）" autoComplete="off" />
-          ) : null}
-          <button type="button" className={ctaClass} onClick={onCta} disabled={probingLAN || checkingReg || (!isAndroid && (phase === 'done' || (phase === 'ready' && !canInstall)))}>
-            {isDone && <Icon name="check" size={18} />}<span>{ctaLabel}</span>
-          </button>
-          {usedLAN && isDone && !release.uploading ? (
-            <button type="button" className="sub-action" onClick={() => isAndroid ? downloadAndroid() : installIOS()}>使用公网重新下载</button>
-          ) : subLabel ? <button type="button" className="sub-action" onClick={isAndroid ? () => setStarted(false) : () => (phase === 'done' ? setPhase('ready') : startProfile())}>{subLabel}</button> : null}
-        </div>
-      </section>
-      <section className="notes-wrap" aria-label="更新内容">
-        {tablet ? <h2 className="tablet-notes-title">更新内容</h2> : null}
-        <div className="notes-scroll">
-          {lines.length > 0 ? <ul className="notes-list">{lines.map((l, i) => <li key={`${i}-${l.slice(0, 12)}`}>{l}</li>)}</ul> : <p className="notes-empty">暂无更新内容</p>}
-        </div>
-        <div className="notes-fade" aria-hidden="true" />
-      </section>
-      <nav className="m-foot" aria-label="历史版本与其他平台">
-        <button type="button" className="foot-link" onClick={() => setSheet('history')}>历史版本</button>
-        <button type="button" className="foot-link" onClick={() => setSheet('platforms')}>其他平台</button>
-      </nav>
-
-      {sheets}
+    <div className={joinClasses('m-page', isStatePage && 'state-page', tablet && 'm-page--tablet')}>
+      {body}
+      {!webview ? sheets : null}
     </div>
   )
 }

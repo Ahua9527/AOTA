@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { AppIcon } from './AppIcon'
 import { useQrCode } from '../hooks'
 import { copyText, lanLink, postEvent, probeLAN, triggerDownload } from '../lib/api'
@@ -79,17 +79,39 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
   const androidQr = useQrCode(androidVariant ? makeLink(androidRel, 'android') : '', 96)
   const track = (v: VariantItem, r: ReleaseItem | null, href: string) => { if (r) postEvent('click', v.id, r.id, { product_id: data.product.id, platform: v.platform, href, path: window.location.pathname }) }
   const [lanAttempt, setLANAttempt] = useState('')
+  const lanProbes = useRef(new Set<AbortController>())
+  useEffect(() => {
+    const probes = lanProbes.current
+    return () => {
+      for (const c of probes) c.abort()
+      probes.clear()
+    }
+  }, [activeKey])
   const download = async (v: VariantItem, r: ReleaseItem | null, key: string) => {
     const href = r?.actions.download
-    if (!href) return
+    if (!href || !key) return
     // A build still uploading to S3 downloads only through the office cache.
-    const ticket = r.lan_cache && (r.uploading || lanAttempt !== r.id) ? await probeLAN(href) : ''
+    let ticket = ''
+    if (r.lan_cache && (r.uploading || lanAttempt !== r.id)) {
+      const controller = new AbortController()
+      lanProbes.current.add(controller)
+      try {
+        ticket = await probeLAN(href, controller.signal)
+      } finally {
+        lanProbes.current.delete(controller)
+      }
+      if (controller.signal.aborted) return
+    }
     if (r.uploading && !ticket) { setOfficeOnly(key); return }
     track(v, r, href)
     setLANAttempt(ticket && !r.uploading ? r.id : '')
     setDownloaded(key)
     triggerDownload(lanLink(href, ticket))
   }
+  const iosCopyKey = iosRel ? `ios:${iosRel.id}` : ''
+  const androidKey = androidRel ? `android:${androidRel.id}` : ''
+  const androidDone = Boolean(androidKey) && downloaded === androidKey
+  const androidOfficeOnly = Boolean(androidRel?.uploading && androidKey && officeOnly === androidKey)
 
   return (
     <div className="d-page">
@@ -119,11 +141,14 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
                   <p className="plat-req">{requirementsLabel(platform, pvs[0].min_os, firstRel?.min_os, undefined, pvs[0].arch)}</p>
                   <div className="dl-list">
                     {pvs.map((v) => {
-                      const rel = selectedRelease(v, active), key = `${platform}-${v.id}`, done = downloaded === key
+                      const rel = selectedRelease(v, active)
+                      const key = rel ? `${platform}-${v.id}:${rel.id}` : ''
+                      const done = Boolean(key) && downloaded === key
+                      const showOfficeOnly = Boolean(rel?.uploading && key && officeOnly === key)
                       return (
                         <button key={v.id} type="button" onClick={() => download(v, rel, key)} className={joinClasses('dl-btn', done && 'dl-btn--done', !done && rec?.id === v.id && 'dl-btn--rec')}>
                           <span className="dl-left"><span aria-hidden="true">{done ? '✓' : '↓'}</span><span>{downloadNameLabel(platform, v)} <span className="dl-ext">{[extLabel(v, rel), releaseLabel(rel)].filter(Boolean).join(' · ')}</span>{rel?.notarized ? <span className="dl-ext"> · 已公证</span> : null}</span></span>
-                          <span className="dl-size">{done ? (lanAttempt === rel?.id ? '改用公网' : '已开始下载') : officeOnly === key ? '上传中，仅办公室网络可下载' : releaseSize(rel)}</span>
+                          <span className="dl-size">{done ? (lanAttempt === rel?.id ? '改用公网' : '已开始下载') : showOfficeOnly ? '上传中，仅办公室网络可下载' : releaseSize(rel)}</span>
                         </button>
                       )
                     })}
@@ -139,8 +164,8 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
                 sizeText={isProfileExpired(iosRel?.provisioning_profile) ? '签名已过期' : releaseSize(iosRel)}
                 req={[requirementsLabel('ios', iosVariant.min_os, iosRel?.min_os, iosRel?.provisioning_profile, undefined, iosRel?.device_family), releaseLabel(iosRel)].filter(Boolean).join(' · ')} qr={iosQr} qrAlt="iOS 扫码安装二维码"
                 action={client.ipad && iosRel ? <a className="mob-pill mob-pill--rec" href={iosUrl} onClick={() => track(iosVariant, iosRel, iosUrl)}>安装</a> : (
-                  <button type="button" className={joinClasses('mob-pill', copiedKey === 'ios' && 'mob-pill--done')} disabled={!iosRel || isProfileExpired(iosRel.provisioning_profile)} onClick={async () => { if (iosUrl && (await copyText(iosUrl))) { setCopiedKey('ios'); track(iosVariant, iosRel, iosUrl) } }}>
-                    <span>{copiedKey === 'ios' ? '已复制链接' : '复制链接'}</span>
+                  <button type="button" className={joinClasses('mob-pill', Boolean(iosCopyKey) && copiedKey === iosCopyKey && 'mob-pill--done')} disabled={!iosRel || isProfileExpired(iosRel.provisioning_profile)} onClick={async () => { if (iosUrl && iosCopyKey && (await copyText(iosUrl))) { setCopiedKey(iosCopyKey); track(iosVariant, iosRel, iosUrl) } }}>
+                    <span>{Boolean(iosCopyKey) && copiedKey === iosCopyKey ? '已复制链接' : '复制链接'}</span>
                   </button>
                 )}
               />
@@ -149,7 +174,7 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
               <MobileCard
                 title="Android" sizeText={releaseSize(androidRel)} qr={androidQr} qrAlt="Android 扫码安装二维码"
                 req={[requirementsLabel('android', androidVariant.min_os, androidRel?.min_os, undefined, androidVariant.arch), releaseLabel(androidRel)].filter(Boolean).join(' · ')}
-                action={<button type="button" className={joinClasses('mob-pill', downloaded === 'android' && 'mob-pill--done')} onClick={() => download(androidVariant, androidRel, 'android')}><span aria-hidden="true">{downloaded === 'android' ? '✓' : '↓'}</span><span>{downloaded === 'android' ? (lanAttempt === androidRel?.id ? '改用公网' : '已开始下载') : officeOnly === 'android' ? '上传中，仅办公室可下载' : '下载 .apk'}</span></button>}
+                action={<button type="button" className={joinClasses('mob-pill', androidDone && 'mob-pill--done')} onClick={() => download(androidVariant, androidRel, androidKey)}><span aria-hidden="true">{androidDone ? '✓' : '↓'}</span><span>{androidDone ? (lanAttempt === androidRel?.id ? '改用公网' : '已开始下载') : androidOfficeOnly ? '上传中，仅办公室可下载' : '下载 .apk'}</span></button>}
               />
             ) : null}
           </div>
