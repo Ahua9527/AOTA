@@ -89,12 +89,17 @@ func AutoMigrate(db *gorm.DB) error {
 // its trailing slashes, and "/gateway//" and "/gateway/" can be different
 // stores, so their route is unknown and deleting them could hit another store.
 func importObjectCleanups(db *gorm.DB) error {
-	m := db.Migrator()
-	if !m.HasTable("object_cleanups") {
+	if !db.Migrator().HasTable("object_cleanups") {
 		return nil
 	}
+	// Migrator.HasColumn reports an error as "no column", which here would
+	// move #43's targeted tasks, so read the columns directly.
+	var targetColumns int64
+	if err := db.Raw("SELECT COUNT(*) FROM pragma_table_info('object_cleanups') WHERE name IN ('s3_endpoint', 's3_bucket')").Scan(&targetColumns).Error; err != nil {
+		return err
+	}
 	untargeted := "1 = 1"
-	if m.HasColumn("object_cleanups", "s3_endpoint") && m.HasColumn("object_cleanups", "s3_bucket") {
+	if targetColumns > 0 {
 		untargeted = "COALESCE(s3_endpoint, '') = '' AND COALESCE(s3_bucket, '') = ''"
 	}
 	err := db.Transaction(func(tx *gorm.DB) error {
