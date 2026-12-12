@@ -142,6 +142,7 @@ var subcmdValueFlags = map[string]bool{
 	"--storage-type": true, "--upload-domain": true, "--s3-endpoint": true, "--s3-bucket": true,
 	"--s3-access-key": true, "--s3-secret-key": true, "--s3-public-url": true,
 	"--products": true, "--apple-key-id": true, "--apple-issuer-id": true, "--apple-team-id": true, "--apple-private-key-file": true,
+	"--idempotency-key": true,
 }
 
 func (a *App) extractGlobalFlags(args []string) ([]string, error) {
