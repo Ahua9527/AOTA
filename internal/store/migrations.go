@@ -55,9 +55,6 @@ func OpenDB(dsn string) (*gorm.DB, error) {
 }
 
 func AutoMigrate(db *gorm.DB) error {
-	if err := migrateObjectCleanupKey(db); err != nil {
-		return err
-	}
 	if err := db.AutoMigrate(
 		&Product{}, &Variant{}, &App{}, &Release{}, &AuthToken{},
 		&Event{}, &IOSDevice{}, &DeviceAppBinding{}, &SystemSettings{},
@@ -67,6 +64,9 @@ func AutoMigrate(db *gorm.DB) error {
 		return err
 	}
 	if err := migrateLegacyApps(db); err != nil {
+		return err
+	}
+	if err := importObjectCleanups(db); err != nil {
 		return err
 	}
 	if db.Migrator().HasColumn(&SystemSettings{}, "bundle_id_prefix") {
@@ -82,40 +82,38 @@ func AutoMigrate(db *gorm.DB) error {
 	return nil
 }
 
-// migrateObjectCleanupKey rebuilds an object_cleanups table keyed by the object
-// key alone so its key also has the S3 endpoint and bucket. Every task is kept;
-// a missing or NULL target becomes empty, which still means "not recorded".
-func migrateObjectCleanupKey(db *gorm.DB) error {
+// importObjectCleanups moves the tasks earlier versions queued in
+// object_cleanups without a target into object_cleanup_tasks, where they keep
+// the old behavior. It runs at every start, so tasks queued during a rollback
+// are picked up too. Tasks with a target stay: #43 stored the endpoint without
+// its trailing slashes, and "/gateway//" and "/gateway/" can be different
+// stores, so their route is unknown and deleting them could hit another store.
+func importObjectCleanups(db *gorm.DB) error {
 	m := db.Migrator()
-	if !m.HasTable(&ObjectCleanup{}) {
+	if !m.HasTable("object_cleanups") {
 		return nil
 	}
-	var keyColumns int64
-	if err := db.Raw("SELECT COUNT(*) FROM pragma_table_info('object_cleanups') WHERE pk > 0").Scan(&keyColumns).Error; err != nil {
+	untargeted := "1 = 1"
+	if m.HasColumn("object_cleanups", "s3_endpoint") && m.HasColumn("object_cleanups", "s3_bucket") {
+		untargeted = "COALESCE(s3_endpoint, '') = '' AND COALESCE(s3_bucket, '') = ''"
+	}
+	err := db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec("INSERT OR IGNORE INTO object_cleanup_tasks (object_key, s3_endpoint, s3_bucket, created_at) SELECT object_key, '', '', created_at FROM object_cleanups WHERE " + untargeted).Error; err != nil {
+			return err
+		}
+		return tx.Exec("DELETE FROM object_cleanups WHERE " + untargeted).Error
+	})
+	if err != nil {
 		return err
 	}
-	if keyColumns > 1 {
-		return nil
+	var kept int64
+	if err := db.Table("object_cleanups").Count(&kept).Error; err != nil {
+		return err
 	}
-	endpoint, bucket := "''", "''"
-	if m.HasColumn(&ObjectCleanup{}, "s3_endpoint") {
-		endpoint = "COALESCE(s3_endpoint, '')"
+	if kept > 0 {
+		log.Printf("[store] %d S3 objects queued for deletion by an earlier version stay in object_cleanups: their original route is unknown, delete them by hand", kept)
 	}
-	if m.HasColumn(&ObjectCleanup{}, "s3_bucket") {
-		bucket = "COALESCE(s3_bucket, '')"
-	}
-	return db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Migrator().RenameTable("object_cleanups", "object_cleanups_old"); err != nil {
-			return err
-		}
-		if err := tx.Migrator().CreateTable(&ObjectCleanup{}); err != nil {
-			return err
-		}
-		if err := tx.Exec("INSERT INTO object_cleanups (object_key, s3_endpoint, s3_bucket, created_at) SELECT object_key, " + endpoint + ", " + bucket + ", created_at FROM object_cleanups_old").Error; err != nil {
-			return err
-		}
-		return tx.Migrator().DropTable("object_cleanups_old")
-	})
+	return nil
 }
 
 func migrateLegacyApps(db *gorm.DB) error {

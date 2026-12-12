@@ -25,10 +25,10 @@ func (c *Client) Endpoint() string { return c.endpoint }
 func (c *Client) Bucket() string   { return c.bucket }
 
 // Target identifies the bucket a client for endpoint and bucket sends its
-// requests to: the URL the SDK resolves for them, with the scheme and DNS host
-// in lower case and the scheme's default port dropped. The path stays as the
-// SDK sends it, so "/gateway" and "/gateway/" match but "/gateway//" and
-// "/Gateway" do not.
+// requests to: the URL the SDK resolves for them, with the scheme and host in
+// lower case and the scheme's default port dropped. An IPv6 zone keeps its
+// case, as interface names are case-sensitive. The path stays as the SDK sends
+// it, so "/gateway" and "/gateway/" match but "/gateway//" and "/Gateway" do not.
 func Target(endpoint, bucket string) (string, error) {
 	o := NewClient(endpoint, bucket, "", "").client.Options()
 	resolved, err := o.EndpointResolverV2.ResolveEndpoint(context.Background(), s3.EndpointParameters{
@@ -39,7 +39,10 @@ func Target(endpoint, bucket string) (string, error) {
 	}
 	u := resolved.URI // url.Parse has already lowered the scheme
 	port := u.Port()
-	u.Host = strings.ToLower(u.Hostname())
+	host, zone, _ := strings.Cut(u.Hostname(), "%")
+	if u.Host = strings.ToLower(host); zone != "" {
+		u.Host += "%" + zone
+	}
 	if port != "" && !(u.Scheme == "https" && port == "443") && !(u.Scheme == "http" && port == "80") {
 		u.Host = net.JoinHostPort(u.Host, port)
 	} else if strings.Contains(u.Host, ":") {

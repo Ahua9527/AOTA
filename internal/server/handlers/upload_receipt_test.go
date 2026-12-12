@@ -834,6 +834,28 @@ func TestObjectCleanupMatchesTargetAsTheSDKRoutesIt(t *testing.T) {
 	if n := countRows(t, db, &store.ObjectCleanup{}, "s3_endpoint LIKE ?", "HTTP://LOCALHOST%"); n != 0 {
 		t.Error("the task for the current store is still queued")
 	}
+
+	// #43 queued a task at /gateway// but stored the endpoint as /gateway.
+	// After upgrading, now at /gateway/, the task is kept and nothing deleted.
+	const key43 = "uploads/p/v/rel_43/app.ipa"
+	if err := db.Exec("CREATE TABLE object_cleanups (object_key text, s3_endpoint text, s3_bucket text, created_at datetime, PRIMARY KEY (object_key))").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("INSERT INTO object_cleanups VALUES (?, ?, ?, ?)", key43, strings.TrimRight(srv.URL+"/gateway//", "/"), "bucket", time.Now()).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AutoMigrate(db); err != nil {
+		t.Fatal(err)
+	}
+	before = len(deleted())
+	retryObjectCleanups(db, cfg)
+	if got := deleted()[before:]; len(got) != 0 {
+		t.Errorf("deleted %v for a #43 task whose route is unknown", got)
+	}
+	var kept int64
+	if err := db.Table("object_cleanups").Where("object_key = ?", key43).Count(&kept).Error; err != nil || kept != 1 {
+		t.Errorf("the #43 task was not kept: %d %v", kept, err)
+	}
 }
 
 // Storage switched from A to B while a direct upload in A was processed, the

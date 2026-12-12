@@ -15,6 +15,8 @@ func TestTargetFollowsSDKRouting(t *testing.T) {
 		{"http://s3.example.com", "https://s3.example.com", false},
 		{"https://s3.example.com:80", "https://s3.example.com", false},
 		{"https://s3.example.com:9000", "https://s3.example.com", false},
+		{"http://[FE80::1%25LinkA]:9000", "http://[fe80::1%25LinkA]:9000", true},
+		{"http://[fe80::1%25LinkA]:9000", "http://[fe80::1%25linka]:9000", false},
 	} {
 		a, errA := Target(tc.a, "bucket")
 		b, errB := Target(tc.b, "bucket")

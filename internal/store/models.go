@@ -55,17 +55,22 @@ type UploadReceipt struct {
 }
 
 // ObjectCleanup is an S3 object left by an upload whose release was not
-// recorded, when deleting it failed. It remembers the original endpoint and
-// bucket so a later storage change never deletes a same-key object from
-// another store. They are part of the key, so the same object key can wait for
-// deletion in two stores; both are empty for tasks queued before they were
-// recorded.
+// recorded, when deleting it failed. It remembers the endpoint and bucket it
+// was uploaded to so a later storage change never deletes a same-key object
+// from another store. They are part of the key, so the same object key can wait
+// for deletion in two stores; both are empty for tasks queued before targets
+// were recorded.
 type ObjectCleanup struct {
 	ObjectKey  string `gorm:"primaryKey;size:512"`
 	S3Endpoint string `gorm:"primaryKey;size:512"`
 	S3Bucket   string `gorm:"primaryKey;size:255"`
 	CreatedAt  time.Time
 }
+
+// TableName is not object_cleanups, the table of earlier versions: their
+// workers dequeue every task for an object key at once, so after a rollback
+// they would drop the task for another store (see importObjectCleanups).
+func (ObjectCleanup) TableName() string { return "object_cleanup_tasks" }
 
 // UploadSession tracks a package a client sends straight to S3. The server
 // processes it after the client reports the upload complete.
