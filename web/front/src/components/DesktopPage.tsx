@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { AppIcon } from './AppIcon'
 import { useQrCode } from '../hooks'
 import { copyText, lanLink, postEvent, probeLAN, triggerDownload } from '../lib/api'
@@ -8,6 +8,8 @@ import type { Platform, ProductPayload, ReleaseItem, VariantItem } from '../type
 
 const DESKTOP_PLATFORMS: Platform[] = ['macos', 'windows', 'linux']
 const groupKey = (r: ReleaseItem) => (r.version && r.build ? `${r.version}:${r.build}` : r.id)
+// One download button and the build it currently points at.
+const downloadKey = (v: VariantItem, r: ReleaseItem | null) => (r ? `${v.platform}-${v.id}:${r.id}` : '')
 
 function selectedRelease(v: VariantItem, sel: ReleaseItem | null): ReleaseItem | null {
   return (sel && v.releases.find((r) => r.id === sel.id))
@@ -79,14 +81,24 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
   const androidQr = useQrCode(androidVariant ? makeLink(androidRel, 'android') : '', 96)
   const track = (v: VariantItem, r: ReleaseItem | null, href: string) => { if (r) postEvent('click', v.id, r.id, { product_id: data.product.id, platform: v.platform, href, path: window.location.pathname }) }
   const [lanAttempt, setLANAttempt] = useState('')
-  const lanProbes = useRef(new Set<AbortController>())
+  // In-flight office probes, each with the download key it was started for.
+  const lanProbes = useRef(new Map<AbortController, string>())
   useEffect(() => {
     const probes = lanProbes.current
     return () => {
-      for (const c of probes) c.abort()
+      for (const c of probes.keys()) c.abort()
       probes.clear()
     }
   }, [activeKey])
+  // A refresh can move a button to another build within the same version group; drop the
+  // probe for the old build before it downloads it. Runs during commit, and App commits each
+  // refresh synchronously (flushSync), so no probe can finish between new data and this check.
+  const liveKeys = variants.filter((v) => DESKTOP_PLATFORMS.includes(v.platform) || v === androidVariant)
+    .map((v) => downloadKey(v, selectedRelease(v, active))).join(' ')
+  useLayoutEffect(() => {
+    const live = new Set(liveKeys.split(' '))
+    for (const [c, key] of lanProbes.current) if (!live.has(key)) c.abort()
+  }, [liveKeys])
   const download = async (v: VariantItem, r: ReleaseItem | null, key: string) => {
     const href = r?.actions.download
     if (!href || !key) return
@@ -94,7 +106,7 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
     let ticket = ''
     if (r.lan_cache && (r.uploading || lanAttempt !== r.id)) {
       const controller = new AbortController()
-      lanProbes.current.add(controller)
+      lanProbes.current.set(controller, key)
       try {
         ticket = await probeLAN(href, controller.signal)
       } finally {
@@ -109,7 +121,7 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
     triggerDownload(lanLink(href, ticket))
   }
   const iosCopyKey = iosRel ? `ios:${iosRel.id}` : ''
-  const androidKey = androidRel ? `android:${androidRel.id}` : ''
+  const androidKey = androidVariant ? downloadKey(androidVariant, androidRel) : ''
   const androidDone = Boolean(androidKey) && downloaded === androidKey
   const androidOfficeOnly = Boolean(androidRel?.uploading && androidKey && officeOnly === androidKey)
 
@@ -142,7 +154,7 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
                   <div className="dl-list">
                     {pvs.map((v) => {
                       const rel = selectedRelease(v, active)
-                      const key = rel ? `${platform}-${v.id}:${rel.id}` : ''
+                      const key = downloadKey(v, rel)
                       const done = Boolean(key) && downloaded === key
                       const showOfficeOnly = Boolean(rel?.uploading && key && officeOnly === key)
                       return (

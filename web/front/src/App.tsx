@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
+import { flushSync } from 'react-dom'
 import { DesktopPage, mobilePlatformFromQuery } from './components/DesktopPage'
 import { AccessGate } from './components/AccessGate'
 import { MobilePage } from './components/MobilePage'
@@ -65,7 +66,11 @@ export function App() {
       window.clearTimeout(timer)
       if (busy || document.hidden) return
       busy = true
-      try { setData(await fetchProduct(key, ac.signal)) } catch { /* keep the page as is and try again later */ }
+      let next: ProductPayload | null = null
+      try { next = await fetchProduct(key, ac.signal) } catch { /* keep the page as is and try again later */ }
+      // Commit at once: the install page cancels office probes for builds this refresh replaced
+      // while committing, so none of them can still finish and download an old build.
+      if (next) flushSync(() => setData(next))
       busy = false
       if (!ac.signal.aborted) later()
     }
