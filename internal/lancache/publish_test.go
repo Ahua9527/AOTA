@@ -159,8 +159,8 @@ func TestSyncQueuesLANOnlyReleasesWithoutRecord(t *testing.T) {
 	if err := syncFiles(context.Background(), http.DefaultClient, dir, srv.URL, []byte("key"), 10); err != nil {
 		t.Fatal(err)
 	}
-	if !Requeues() {
-		t.Fatal("Requeues() = false after the server listed LAN-only releases")
+	if RequeueStatus() != RequeueSupported {
+		t.Fatalf("RequeueStatus() = %v after the server listed LAN-only releases, want RequeueSupported", RequeueStatus())
 	}
 	// Listed before and again after the downloads, a page after rel_a0499 each time.
 	if strings.Join(f.afters, ",") != ",rel_a0499,,rel_a0499" {
@@ -207,15 +207,19 @@ func TestSyncQueuesLANOnlyReleasesWithoutRecord(t *testing.T) {
 func TestSyncWithoutLANOnlyList(t *testing.T) {
 	unused := []byte("unused build")
 	for _, tc := range []struct {
-		name     string
-		f        *fakeServer
-		wantKept bool
+		name      string
+		f         *fakeServer
+		start     RequeueState
+		wantKept  bool
+		wantState RequeueState
 	}{
-		{"older server", &fakeServer{}, false},
-		{"list fails", &fakeServer{lanOnly: []LANOnly{}, failList: true}, true},
+		{"older server", &fakeServer{}, RequeueSupported, false, RequeueUnsupported},
+		{"older server from cold start", &fakeServer{}, RequeueUnknown, false, RequeueUnsupported},
+		{"list fails after supported", &fakeServer{lanOnly: []LANOnly{}, failList: true}, RequeueSupported, true, RequeueSupported},
+		{"list fails on cold start", &fakeServer{lanOnly: []LANOnly{}, failList: true}, RequeueUnknown, true, RequeueUnknown},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			requeues.Store(true)
+			requeueState.Store(int32(tc.start))
 			dir := t.TempDir()
 			writeOld(t, filepath.Join(dir, digest(unused)), unused)
 			srv := tc.f.start(t)
@@ -223,9 +227,8 @@ func TestSyncWithoutLANOnlyList(t *testing.T) {
 			if (err != nil) != tc.wantKept || exists(dir, digest(unused)) != tc.wantKept {
 				t.Fatalf("err = %v, file kept = %v", err, exists(dir, digest(unused)))
 			}
-			// Only a server that lists LAN-only releases gets lost records queued again.
-			if Requeues() != tc.wantKept {
-				t.Fatalf("Requeues() = %v", Requeues())
+			if RequeueStatus() != tc.wantState {
+				t.Fatalf("RequeueStatus() = %v, want %v", RequeueStatus(), tc.wantState)
 			}
 		})
 	}

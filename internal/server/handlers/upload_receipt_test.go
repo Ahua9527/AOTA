@@ -19,6 +19,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/openprx/fenfa/internal/config"
+	"github.com/openprx/fenfa/internal/lancache"
 	"github.com/openprx/fenfa/internal/server/middleware"
 	"github.com/openprx/fenfa/internal/store"
 )
@@ -556,12 +557,33 @@ func TestLANPublishFailsWhenPendingCannotBeQueued(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := LANPublishHandler(dir, origin.URL, []byte("key"), make(chan struct{}, 1), http.NotFoundHandler())
-	req := makeMultipartRequest(t, "/upload", map[string]string{"variant_id": variant.ID}, "app.tar.gz", receiptPackage)
-	req.Header.Set("X-Auth-Token", "token")
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
-	if rr.Code == http.StatusCreated || errorCode(t, rr) != "LAN_QUEUE_FAILED" || !strings.Contains(rr.Body.String(), "rel_cafe0001") {
-		t.Fatalf("got %d %s, want LAN_QUEUE_FAILED naming the release", rr.Code, rr.Body)
+	for _, tc := range []struct {
+		name      string
+		state     lancache.RequeueState
+		wantSub   string
+		forbidSub string
+	}{
+		{"cold start unknown", lancache.RequeueUnknown, "Keep the release", "then delete the release and upload it again"},
+		{"supported", lancache.RequeueSupported, "Do not upload it again or delete it", "then delete the release and upload it again"},
+		{"unsupported", lancache.RequeueUnsupported, "then delete the release and upload it again", "Keep the release"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			orig := cacheRequeueStatus
+			cacheRequeueStatus = func() lancache.RequeueState { return tc.state }
+			t.Cleanup(func() { cacheRequeueStatus = orig })
+
+			req := makeMultipartRequest(t, "/upload", map[string]string{"variant_id": variant.ID}, "app.tar.gz", receiptPackage)
+			req.Header.Set("X-Auth-Token", "token")
+			rr := httptest.NewRecorder()
+			h.ServeHTTP(rr, req)
+			body := rr.Body.String()
+			if rr.Code == http.StatusCreated || errorCode(t, rr) != "LAN_QUEUE_FAILED" || !strings.Contains(body, "rel_cafe0001") {
+				t.Fatalf("got %d %s, want LAN_QUEUE_FAILED naming the release", rr.Code, body)
+			}
+			if !strings.Contains(body, tc.wantSub) || strings.Contains(body, tc.forbidSub) {
+				t.Fatalf("state=%v body=%s", tc.state, body)
+			}
+		})
 	}
 }
 

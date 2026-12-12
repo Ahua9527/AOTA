@@ -47,6 +47,9 @@ type lanPublisher struct {
 	hc          *http.Client
 }
 
+// cacheRequeueStatus is a variable so tests can exercise all three states.
+var cacheRequeueStatus = lancache.RequeueStatus
+
 // call posts to the server for the uploader (a GET when body is nil). On
 // failure it answers the uploader with the server's error, or with failStatus
 // and failCode when the server could not be reached.
@@ -191,9 +194,14 @@ func (p *lanPublisher) upload(smart bool) gin.HandlerFunc {
 			// office-only. Not an answer the uploader falls back on, as
 			// uploading again would record a second release.
 			log.Printf("[lan-publish] could not queue %s for S3: %v", created.Release.ID, err)
-			msg := "release %[1]s was recorded and can be installed in the office, but the office cache could not queue its upload to S3 (%[2]v), so it will not become public. Do not upload it again: fix the cache's storage, then delete the release and upload it again"
-			if lancache.Requeues() {
+			var msg string
+			switch cacheRequeueStatus() {
+			case lancache.RequeueSupported:
 				msg = "release %[1]s was recorded and can be installed in the office, but the office cache could not queue its upload to S3 (%[2]v), so it is not public yet. Do not upload it again or delete it: once the cache's storage works, the cache queues it by itself on its next sync, and its log shows \"queued %[1]s for S3 again\""
+			case lancache.RequeueUnsupported:
+				msg = "release %[1]s was recorded and can be installed in the office, but the office cache could not queue its upload to S3 (%[2]v), so it will not become public. Do not upload it again: fix the cache's storage, then delete the release and upload it again"
+			default:
+				msg = "release %[1]s was recorded and can be installed in the office, but the office cache could not queue its upload to S3 (%[2]v), so it is not public yet. Keep the release and do not upload it again: fix the cache's storage, then check the cache log for \"queued %[1]s for S3 again\" (or check whether it becomes public); only delete and re-upload it if the server does not support automatic recovery"
 			}
 			errJSON(c, http.StatusInternalServerError, "LAN_QUEUE_FAILED", fmt.Sprintf(msg, created.Release.ID, err))
 			return
