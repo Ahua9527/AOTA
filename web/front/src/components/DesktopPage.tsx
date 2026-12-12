@@ -91,7 +91,8 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
     }
   }, [activeKey])
   // A refresh can move a button to another build within the same version group; drop the
-  // probe for the old build before it downloads it. Runs at commit so no probe lands in between.
+  // probe for the old build before it downloads it. Runs during commit, and App commits each
+  // refresh synchronously (flushSync), so no probe can finish between new data and this check.
   const liveKeys = variants.filter((v) => DESKTOP_PLATFORMS.includes(v.platform) || v === androidVariant)
     .map((v) => downloadKey(v, selectedRelease(v, active))).join(' ')
   useLayoutEffect(() => {
