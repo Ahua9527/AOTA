@@ -273,11 +273,26 @@ type LANOnly struct {
 // errNoLANOnlyList means the server is older than LANOnlyPath.
 var errNoLANOnlyList = errors.New("the server cannot list LAN-only releases")
 
-var requeues atomic.Bool
+// RequeueState describes whether the origin server is known to support
+// listing LAN-only releases so this cache can automatically requeue lost
+// upload records.
+type RequeueState int32
 
-// Requeues reports whether the server answered the last LAN-only list, so
-// this cache queues a release whose upload record is missing by itself.
-func Requeues() bool { return requeues.Load() }
+const (
+	// RequeueUnknown means the cache has not yet received a definitive answer
+	// from LANOnlyPath (for example, during cold start or after transient errors).
+	RequeueUnknown RequeueState = iota
+	// RequeueUnsupported means the server answered 404 to LANOnlyPath.
+	RequeueUnsupported
+	// RequeueSupported means the server answered LANOnlyPath successfully.
+	RequeueSupported
+)
+
+var requeueState atomic.Int32
+
+// RequeueStatus reports whether the server is known to support listing
+// LAN-only releases, known not to support it (404), or not yet confirmed.
+func RequeueStatus() RequeueState { return RequeueState(requeueState.Load()) }
 
 // queueLANOnly gives an upload record back to each LAN-only release that has
 // none, when this cache holds its file with the digest the server has now: the
@@ -302,7 +317,7 @@ func queueLANOnly(ctx context.Context, hc *http.Client, dir, origin string, key 
 		cancel()
 		var originErr *OriginError
 		if errors.As(err, &originErr) && originErr.Status == http.StatusNotFound {
-			requeues.Store(false)
+			requeueState.Store(int32(RequeueUnsupported))
 			return nil, errNoLANOnlyList
 		}
 		if err != nil {
@@ -314,7 +329,7 @@ func queueLANOnly(ctx context.Context, hc *http.Client, dir, origin string, key 
 		}
 		after = page.Releases[len(page.Releases)-1].ID
 	}
-	requeues.Store(true)
+	requeueState.Store(int32(RequeueSupported))
 	pending, err := ListPending(dir)
 	if err != nil {
 		return nil, err
