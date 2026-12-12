@@ -254,6 +254,7 @@ func TestConcurrentFormUploadsWithOneKeyRecordOnce(t *testing.T) {
 // fakeS3 is enough of S3 for direct uploads: objects by key, without the bucket.
 type fakeS3 struct {
 	mu         sync.Mutex
+	url        string
 	objects    map[string][]byte
 	denyDelete bool
 }
@@ -262,7 +263,11 @@ func newFakeS3(t *testing.T, db *gorm.DB) *fakeS3 {
 	t.Helper()
 	f := &fakeS3{objects: map[string][]byte{}}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		key := strings.TrimPrefix(r.URL.Path, "/bucket/")
+		trimmed := strings.TrimPrefix(r.URL.Path, "/")
+		_, key, ok := strings.Cut(trimmed, "/")
+		if !ok {
+			key = trimmed
+		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		switch r.Method {
@@ -286,6 +291,7 @@ func newFakeS3(t *testing.T, db *gorm.DB) *fakeS3 {
 		}
 	}))
 	t.Cleanup(srv.Close)
+	f.url = srv.URL
 	err := db.Model(&store.SystemSettings{}).Where("id = ?", "default").Updates(map[string]any{
 		"storage_type": "s3", "s3_endpoint": srv.URL, "s3_bucket": "bucket", "s3_access_key": "ak", "s3_secret_key": "sk",
 	}).Error
@@ -653,5 +659,97 @@ func TestLosingAttemptObjectIsDeletedLater(t *testing.T) {
 	}
 	if !s3.has(releaseS3Key(v.ProductID, v.ID, winner, "app.tar.gz")) {
 		t.Fatal("the winner's object was deleted")
+	}
+}
+
+// Switching S3 endpoint or bucket must not cause queued orphan cleanups to
+// delete a same-key object from the new store; tasks stay queued until the
+// original target matches again.
+func TestObjectCleanupRespectsOriginalStorageTarget(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	withUploadWorkdir(t)
+	db := openHandlerTestDB(t)
+	cfg := config.Default()
+	v := seedVariant(t, db, "linux", "com.example.linux")
+	s3A := newFakeS3(t, db)
+	s := seedDirectUpload(t, db, s3A, v, "upl_target1", "op-target")
+	postReceiptForm(t, db, cfg, false, map[string]string{"variant_id": v.ID, "request_key": "op-target", "source_sha256": receiptSHA(receiptPackage)}, receiptPackage)
+
+	s3A.mu.Lock()
+	s3A.denyDelete = true
+	s3A.mu.Unlock()
+	processDirectUpload(db, cfg, s.ID)
+
+	var queued store.ObjectCleanup
+	if err := db.First(&queued, "object_key = ?", s.ObjectKey).Error; err != nil {
+		t.Fatalf("expected queued cleanup: %v", err)
+	}
+	if queued.S3Endpoint != normalizeS3Endpoint(s3A.url) || queued.S3Bucket != "bucket" {
+		t.Fatalf("recorded target = %s/%s, want %s/bucket", queued.S3Endpoint, queued.S3Bucket, s3A.url)
+	}
+
+	// Switch to a different S3 endpoint that holds a same-key object.
+	s3B := newFakeS3(t, db)
+	s3B.mu.Lock()
+	s3B.objects[s.ObjectKey] = []byte("migrated object in store B")
+	s3B.mu.Unlock()
+
+	s3A.mu.Lock()
+	s3A.denyDelete = false
+	s3A.mu.Unlock()
+
+	retryObjectCleanups(db, cfg)
+	if !s3B.has(s.ObjectKey) {
+		t.Fatal("retry deleted a same-key object from the new S3 endpoint")
+	}
+	if !s3A.has(s.ObjectKey) || countRows(t, db, &store.ObjectCleanup{}, "object_key = ?", s.ObjectKey) != 1 {
+		t.Fatal("cleanup task should remain queued while storage points to a different endpoint")
+	}
+
+	// Switch back to endpoint A, but a different bucket name.
+	if err := db.Model(&store.SystemSettings{}).Where("id = ?", "default").Updates(map[string]any{
+		"storage_type": "s3", "s3_endpoint": s3A.url, "s3_bucket": "bucket-other",
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	retryObjectCleanups(db, cfg)
+	if !s3A.has(s.ObjectKey) || countRows(t, db, &store.ObjectCleanup{}, "object_key = ?", s.ObjectKey) != 1 {
+		t.Fatal("cleanup task should remain queued while bucket differs")
+	}
+
+	// Switch back to original endpoint A + bucket (even if storage_type is local
+	// with S3 credentials still present, or s3): the original orphan is deleted.
+	if err := db.Model(&store.SystemSettings{}).Where("id = ?", "default").Updates(map[string]any{
+		"storage_type": "local", "s3_endpoint": s3A.url + "/", "s3_bucket": "bucket",
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	retryObjectCleanups(db, cfg)
+	if s3A.has(s.ObjectKey) || countRows(t, db, &store.ObjectCleanup{}, "object_key = ?", s.ObjectKey) != 0 {
+		t.Fatal("retry should delete the orphan once original endpoint/bucket matches again")
+	}
+	if !s3B.has(s.ObjectKey) {
+		t.Fatal("store B's object must remain intact")
+	}
+
+	// Legacy row without recorded target waits while storage_type=local and
+	// cleans up once storage_type=s3.
+	legacyKey := "uploads/legacy/orphan.dmg"
+	s3A.mu.Lock()
+	s3A.objects[legacyKey] = []byte("legacy")
+	s3A.mu.Unlock()
+	if err := db.Create(&store.ObjectCleanup{ObjectKey: legacyKey, CreatedAt: time.Now()}).Error; err != nil {
+		t.Fatal(err)
+	}
+	retryObjectCleanups(db, cfg)
+	if !s3A.has(legacyKey) || countRows(t, db, &store.ObjectCleanup{}, "object_key = ?", legacyKey) != 1 {
+		t.Fatal("legacy cleanup row should wait while storage_type=local")
+	}
+	if err := db.Model(&store.SystemSettings{}).Where("id = ?", "default").Update("storage_type", "s3").Error; err != nil {
+		t.Fatal(err)
+	}
+	retryObjectCleanups(db, cfg)
+	if s3A.has(legacyKey) || countRows(t, db, &store.ObjectCleanup{}, "object_key = ?", legacyKey) != 0 {
+		t.Fatal("legacy cleanup row should be deleted once storage_type=s3")
 	}
 }

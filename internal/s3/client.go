@@ -14,9 +14,13 @@ import (
 )
 
 type Client struct {
-	client *s3.Client
-	bucket string
+	client   *s3.Client
+	endpoint string
+	bucket   string
 }
+
+func (c *Client) Endpoint() string { return c.endpoint }
+func (c *Client) Bucket() string   { return c.bucket }
 
 func NewClient(endpoint, bucket, accessKey, secretKey string) *Client {
 	region := os.Getenv("FENFA_S3_REGION")
@@ -28,7 +32,8 @@ func NewClient(endpoint, bucket, accessKey, secretKey string) *Client {
 		Credentials: credentials.NewStaticCredentialsProvider(accessKey, secretKey, ""),
 	}
 	return &Client{
-		bucket: bucket,
+		endpoint: endpoint,
+		bucket:   bucket,
 		client: s3.NewFromConfig(cfg, func(o *s3.Options) {
 			o.BaseEndpoint = aws.String(endpoint)
 			o.UsePathStyle = true
