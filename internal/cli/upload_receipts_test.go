@@ -545,4 +545,253 @@ func TestPublishSameArtifactTwiceRecordsOneRelease(t *testing.T) {
 	if h.count(&store.Release{}, "1 = 1") != 1 || h.count(&store.Event{}, "type = ?", "upload") != 1 || h.pendingKeys() != 0 {
 		t.Fatal("want one release, one upload event and no saved key")
 	}
+	if len(h.postsSoFar()) != 1 {
+		t.Fatalf("duplicate artifact in one batch should upload once, got %d posts", len(h.postsSoFar()))
+	}
+}
+
+// When the server stops keeping receipts, errors reading the pending-uploads
+// directory or stating a saved key must block the upload rather than falling
+// back to an unkeyed upload.
+func TestRollbackRefusesUploadWhenPendingStateUnreadable(t *testing.T) {
+	setupLostUpload := func(t *testing.T) (*receiptHarness, string, string, string) {
+		t.Helper()
+		h := newReceiptHarness(t, true)
+		var keptID string
+		for i, v := range []string{"1.0.1", "1.0.2"} {
+			code, env, stderr := h.upload(h.writePackage("Orbit-"+v+"-arm64.dmg", "package "+v))
+			id, _ := uploadedRelease(env)
+			if code != client.ExitOK || id == "" {
+				t.Fatalf("upload %s: code=%d stderr=%s", v, code, stderr)
+			}
+			if i == 1 {
+				keptID = id
+			}
+		}
+		if err := h.db.Model(&store.Product{}).Where("slug = ?", "orbit").Updates(store.Product{RetainReleases: 2}).Error; err != nil {
+			t.Fatal(err)
+		}
+		pkg := h.writePackage("Orbit-1.0.3-arm64.dmg", "package 1.0.3")
+		h.vpsFail = func(string) string { return "drop" }
+		if code, _, stderr := h.upload(pkg); code == client.ExitOK {
+			t.Fatalf("lost reply should fail: %s", stderr)
+		}
+		h.vpsFail, h.receipts = nil, false
+		return h, pkg, keptID, filepath.Join(h.workDir, "cli", "pending-uploads")
+	}
+
+	for _, tc := range []struct {
+		name string
+		mode os.FileMode
+	}{
+		{"unreadable-dir", 0o000},
+		{"unsearchable-dir", 0o400},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if os.Geteuid() == 0 {
+				t.Skip("root bypasses directory permission checks")
+			}
+			h, pkg, keptID, pendingDir := setupLostUpload(t)
+			if err := os.Chmod(pendingDir, tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(pendingDir, 0o700) })
+
+			code, _, stderr := h.upload(pkg)
+			if code == client.ExitOK || !strings.Contains(stderr, pendingDir) {
+				t.Fatalf("upload with %s: code=%d stderr=%s", tc.name, code, stderr)
+			}
+			code, env, _, stderr := runCLI(t, "", "release", "publish", "--product", "orbit", "--json", pkg)
+			if code == client.ExitOK {
+				t.Fatalf("publish with %s should fail: env=%v stderr=%s", tc.name, env, stderr)
+			}
+			resErr := env["data"].(map[string]any)["results"].([]any)[0].(map[string]any)["error"].(string)
+			if !strings.Contains(resErr, pendingDir) {
+				t.Fatalf("publish result error should name %s, got %q", pendingDir, resErr)
+			}
+			if len(h.postsSoFar()) != 3 {
+				t.Fatalf("unreadable pending state should send no new upload, got %d posts", len(h.postsSoFar()))
+			}
+			if h.count(&store.Release{}, "id = ?", keptID) != 1 || h.count(&store.Release{}, "1 = 1") != 2 {
+				t.Fatal("blocked upload must not prune existing releases")
+			}
+		})
+	}
+
+	t.Run("not-a-directory", func(t *testing.T) {
+		h, pkg, keptID, pendingDir := setupLostUpload(t)
+		if err := os.RemoveAll(pendingDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(pendingDir, []byte("corrupt"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		code, _, stderr := h.upload(pkg)
+		if code == client.ExitOK || !strings.Contains(stderr, pendingDir) || len(h.postsSoFar()) != 3 {
+			t.Fatalf("upload when pending dir is a file: code=%d posts=%d stderr=%s", code, len(h.postsSoFar()), stderr)
+		}
+		if h.count(&store.Release{}, "id = ?", keptID) != 1 {
+			t.Fatal("blocked upload must not prune existing releases")
+		}
+	})
+}
+
+// Same-named artifacts in different directories get distinct, rerun-stable
+// explicit keys while preserving 409 conflict checks when a path's package
+// changes, and upfront rejection when two entries still collide with different
+// release parameters.
+func TestPublishWithIdempotencyKeySameFilenameDifferentDirs(t *testing.T) {
+	h := newReceiptHarness(t, true)
+	writeIn := func(root, sub, content string) string {
+		dir := filepath.Join(root, sub)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(dir, "Orbit-arm64.dmg")
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	run1Root := filepath.Join(h.workDir, "run1")
+	p1 := writeIn(run1Root, "1.0", "archive 1.0")
+	p2 := writeIn(run1Root, "2.0", "archive 2.0")
+
+	publish := func(key string, files ...string) (int, map[string]any, string) {
+		args := append([]string{"release", "publish", "--product", "orbit", "--create-missing", "--json", "--idempotency-key", key}, files...)
+		code, env, _, stderr := runCLI(t, "", args...)
+		return code, env, stderr
+	}
+
+	code, env1, stderr := publish("ci-42", p1, p2)
+	if code != client.ExitOK {
+		t.Fatalf("first publish: code=%d stderr=%s", code, stderr)
+	}
+	res1 := env1["data"].(map[string]any)["results"].([]any)
+	id1 := res1[0].(map[string]any)["release_id"].(string)
+	id2 := res1[1].(map[string]any)["release_id"].(string)
+	if id1 == "" || id2 == "" || id1 == id2 {
+		t.Fatalf("want two distinct releases, got %v", res1)
+	}
+	if h.count(&store.Release{}, "1 = 1") != 2 {
+		t.Fatalf("releases = %d, want 2", h.count(&store.Release{}, "1 = 1"))
+	}
+
+	// Rerun from a different checkout root with the same relative layout replays both.
+	run2Root := filepath.Join(h.workDir, "run2")
+	q1 := writeIn(run2Root, "1.0", "archive 1.0")
+	q2 := writeIn(run2Root, "2.0", "archive 2.0")
+	code, env2, stderr := publish("ci-42", q1, q2)
+	if code != client.ExitOK {
+		t.Fatalf("rerun from other root: code=%d stderr=%s", code, stderr)
+	}
+	res2 := env2["data"].(map[string]any)["results"].([]any)
+	if res2[0].(map[string]any)["release_id"] != id1 || res2[0].(map[string]any)["replayed"] != true ||
+		res2[1].(map[string]any)["release_id"] != id2 || res2[1].(map[string]any)["replayed"] != true {
+		t.Fatalf("rerun should replay both releases: %v", res2)
+	}
+
+	// Swapping the package at 1.0/Orbit-arm64.dmg must fail with REQUEST_KEY_REUSED.
+	if err := os.WriteFile(p1, []byte("different 1.0"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, env3, stderr := publish("ci-42", p1, p2)
+	if code != client.ExitPartial {
+		t.Fatalf("tampered rerun: code=%d stderr=%s", code, stderr)
+	}
+	res3 := env3["data"].(map[string]any)["results"].([]any)
+	if !strings.Contains(res3[0].(map[string]any)["error"].(string), "REQUEST_KEY_REUSED") ||
+		res3[1].(map[string]any)["replayed"] != true {
+		t.Fatalf("want REQUEST_KEY_REUSED for 1.0 and replay for 2.0: %v", res3)
+	}
+	if h.count(&store.Release{}, "1 = 1") != 2 {
+		t.Fatalf("releases = %d, want 2", h.count(&store.Release{}, "1 = 1"))
+	}
+
+	// Same path listed twice with different release fields under one variant is
+	// refused before uploading anything.
+	manifestPath := filepath.Join(h.workDir, "conflict.json")
+	manifestJSON, _ := json.Marshal(ReleaseManifest{
+		Product: "orbit",
+		Artifacts: []ManifestArtifact{
+			{File: p2, Version: "2.0.0"},
+			{File: p2, Version: "2.0.1"},
+		},
+	})
+	if err := os.WriteFile(manifestPath, manifestJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	postsBefore := len(h.postsSoFar())
+	code, _, _, stderr = runCLI(t, "", "release", "publish", "--manifest", manifestPath, "--json", "--idempotency-key", "ci-conflict")
+	if code != client.ExitUsage || !strings.Contains(stderr, "DUPLICATE_IDEMPOTENCY_KEY") || len(h.postsSoFar()) != postsBefore {
+		t.Fatalf("conflicting duplicate path: code=%d posts=%d->%d stderr=%s", code, postsBefore, len(h.postsSoFar()), stderr)
+	}
+}
+
+// When a batch lists the same artifact twice and its recorded release was
+// deleted, the rerun reports RELEASE_DELETED for both entries without sending
+// a new upload in the same run; the next separate run records a new release.
+func TestPublishDuplicateArtifactAfterReleaseDeleted(t *testing.T) {
+	h := newReceiptHarness(t, true)
+	dir := filepath.Join(h.workDir, "dist")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pkg := filepath.Join(dir, "Orbit-1.0.0-arm64.dmg")
+	if err := os.WriteFile(pkg, []byte("package"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	publish := func() (int, map[string]any, string) {
+		code, env, _, stderr := runCLI(t, "", "release", "publish", "--product", "orbit", "--create-missing", "--json", "--dir", dir, pkg)
+		return code, env, stderr
+	}
+
+	h.vpsFail = func(string) string { return "drop" }
+	if code, _, stderr := publish(); code == client.ExitOK {
+		t.Fatalf("lost reply should fail: %s", stderr)
+	}
+	posts := h.postsSoFar()
+	if len(posts) != 1 || posts[0].releaseID == "" || h.pendingKeys() != 1 {
+		t.Fatalf("after lost reply: posts=%+v pending=%d", posts, h.pendingKeys())
+	}
+	lost := posts[0]
+	if err := client.New(h.proxy.URL, "test-admin-token").DeleteRelease(context.Background(), lost.releaseID); err != nil {
+		t.Fatal(err)
+	}
+
+	h.vpsFail = nil
+	code, env, stderr := publish()
+	if code == client.ExitOK {
+		t.Fatalf("rerun after delete should fail: env=%v stderr=%s", env, stderr)
+	}
+	results := env["data"].(map[string]any)["results"].([]any)
+	if len(results) != 2 {
+		t.Fatalf("want 2 results, got %v", results)
+	}
+	for i, raw := range results {
+		r := raw.(map[string]any)
+		if r["success"] == true || !strings.Contains(r["error"].(string), "RELEASE_DELETED") {
+			t.Fatalf("result[%d] should report RELEASE_DELETED: %v", i, r)
+		}
+	}
+	if len(h.postsSoFar()) != 1 || h.count(&store.Release{}, "1 = 1") != 0 || h.pendingKeys() != 0 {
+		t.Fatalf("410 rerun must not upload again: posts=%d releases=%d pending=%d", len(h.postsSoFar()), h.count(&store.Release{}, "1 = 1"), h.pendingKeys())
+	}
+
+	// Next separate run uploads once with a fresh request key and reports the
+	// new release for both entries.
+	code, env, stderr = publish()
+	if code != client.ExitOK {
+		t.Fatalf("next run after 410: code=%d stderr=%s", code, stderr)
+	}
+	results = env["data"].(map[string]any)["results"].([]any)
+	newID := results[0].(map[string]any)["release_id"].(string)
+	if newID == "" || newID == lost.releaseID || results[1].(map[string]any)["release_id"] != newID {
+		t.Fatalf("both entries should report the same new release: %v", results)
+	}
+	posts = h.postsSoFar()
+	if len(posts) != 2 || posts[1].key == lost.key || h.count(&store.Release{}, "1 = 1") != 1 || h.pendingKeys() != 0 {
+		t.Fatalf("next run state: posts=%+v releases=%d pending=%d", posts, h.count(&store.Release{}, "1 = 1"), h.pendingKeys())
+	}
 }

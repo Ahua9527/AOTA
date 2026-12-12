@@ -651,64 +651,130 @@ func (a *App) runReleasePublish(ctx context.Context, args []string) error {
 
 	// Request keys stay saved until the whole command is confirmed, so that
 	// running it again reports the uploads that went through instead of
-	// uploading them again. They are taken one artifact at a time, so an
-	// artifact listed twice gets one key, and the server one release.
-	pending := make([]*pendingUpload, len(planItems))
-	reqs := make([]client.UploadRequest, len(planItems))
-	recorded := make([]*client.UploadResult, len(planItems))
+	// uploading them again. Duplicate entries for the same upload share one
+	// prepare and one upload (including 410 RELEASE_DELETED), so a single run
+	// never uploads a duplicate twice or re-uploads after a 410.
+	type batchOp struct {
+		req         client.UploadRequest
+		explicitKey string
+		identity    string
+		fileName    string
+		items       []int
+		recorded    *client.UploadResult
+		pending     *pendingUpload
+		res         *client.UploadResult
+		err         error
+	}
+	var derivedKeys []string
+	if meta.idempotencyKey.set {
+		paths := make([]string, len(planItems))
+		for i, it := range planItems {
+			paths[i] = it.Spec.FilePath
+		}
+		derivedKeys = publishKeys(meta.idempotencyKey.value, paths)
+	}
+	var ops []batchOp
+	opByKey := map[string]int{}
 	for i, it := range planItems {
 		if results[i].VariantID == "" {
 			continue
 		}
-		reqs[i] = client.UploadRequest{
+		req := client.UploadRequest{
 			VariantID: results[i].VariantID, FilePath: it.Spec.FilePath, Version: it.Spec.Version, Build: it.Spec.Build,
 			Channel: it.Spec.Channel, MinOS: it.Spec.MinOS, Changelog: it.Spec.Changelog, Smart: it.SmartUpload, NoLANCache: meta.noLANCache,
 		}
-		key := ""
-		if meta.idempotencyKey.set {
-			key = publishKey(meta.idempotencyKey.value, it.Spec.FilePath)
+		var explicitKey, identity, opKey string
+		if keys.receipts {
+			sum, err := fileSHA256(req.FilePath)
+			if err != nil {
+				results[i].Error = err.Error()
+				continue
+			}
+			req.SourceSHA256 = sum
+			identity = keys.uploadIdentity(&req, sum)
+			if meta.idempotencyKey.set {
+				explicitKey = derivedKeys[i]
+				opKey = results[i].VariantID + "\x00" + explicitKey
+			} else {
+				opKey = identity
+			}
+		} else {
+			absPath, err := filepath.Abs(req.FilePath)
+			if err != nil {
+				absPath = filepath.Clean(req.FilePath)
+			}
+			id, _ := json.Marshal([]any{req.VariantID, absPath, req.Smart, req.Version, req.Build, req.Channel, req.MinOS, req.Changelog})
+			opKey = string(id)
 		}
-		var err error
-		if recorded[i], pending[i], err = keys.prepare(ctx, &reqs[i], key); err != nil {
-			results[i].Error = err.Error()
+		if idx, exists := opByKey[opKey]; exists {
+			if explicitKey != "" && ops[idx].identity != identity {
+				return &UsageError{
+					Code:    "DUPLICATE_IDEMPOTENCY_KEY",
+					Message: fmt.Sprintf("artifacts %q and %q derive the same --idempotency-key for variant %s with different upload parameters; use distinct paths or separate commands", ops[idx].req.FilePath, req.FilePath, results[i].VariantID),
+				}
+			}
+			ops[idx].items = append(ops[idx].items, i)
+			continue
+		}
+		opByKey[opKey] = len(ops)
+		ops = append(ops, batchOp{req: req, explicitKey: explicitKey, identity: identity, fileName: it.Spec.FileName, items: []int{i}})
+	}
+
+	var pending []*pendingUpload
+	for i := range ops {
+		op := &ops[i]
+		op.recorded, op.pending, op.err = keys.prepare(ctx, &op.req, op.explicitKey)
+		if op.pending != nil {
+			pending = append(pending, op.pending)
 		}
 	}
 	sem := make(chan struct{}, 4)
 	var wg sync.WaitGroup
-	for i, it := range planItems {
-		if results[i].VariantID == "" || results[i].Error != "" {
+	for i := range ops {
+		op := &ops[i]
+		if op.err != nil {
+			continue
+		}
+		if op.recorded != nil {
+			op.res = op.recorded
 			continue
 		}
 		wg.Add(1)
 		sem <- struct{}{}
-		go func(idx int, item plannedItem) {
+		go func(op *batchOp) {
 			defer func() { <-sem; wg.Done() }()
-			up := recorded[idx]
-			var upErr error
-			if up == nil {
-				req := reqs[idx]
-				if len(planItems) == 1 {
-					req.OnProgress = a.progressPrinter(item.Spec.FileName)
-				}
-				if up, upErr = c.Upload(ctx, req); upErr != nil {
-					upErr = uploadFailed(upErr, pending[idx])
-				}
-				if req.OnProgress != nil {
-					a.finishProgress()
-				}
+			req := op.req
+			if len(ops) == 1 {
+				req.OnProgress = a.progressPrinter(op.fileName)
+			}
+			up, upErr := c.Upload(ctx, req)
+			if req.OnProgress != nil {
+				a.finishProgress()
 			}
 			if upErr != nil {
-				results[idx].Error = upErr.Error()
+				op.err = uploadFailed(upErr, op.pending)
 				return
 			}
-			results[idx].Success, results[idx].ReleaseID, results[idx].Version, results[idx].Build = true, up.Release.ID, up.Release.Version, up.Release.Build
-			results[idx].DownloadURL, results[idx].ReleaseURL, results[idx].LANOnly, results[idx].Replayed = up.URLs.Download, up.URLs.ReleasePage, up.Release.LANOnly, up.Replayed
-			if item.Spec.Platform == "ios" {
-				results[idx].IOSInstallURL = up.URLs.IOSInstall
-			}
-		}(i, it)
+			op.res = up
+		}(op)
 	}
 	wg.Wait()
+
+	for i := range ops {
+		op := &ops[i]
+		for _, idx := range op.items {
+			if op.err != nil {
+				results[idx].Error = op.err.Error()
+				continue
+			}
+			up := op.res
+			results[idx].Success, results[idx].ReleaseID, results[idx].Version, results[idx].Build = true, up.Release.ID, up.Release.Version, up.Release.Build
+			results[idx].DownloadURL, results[idx].ReleaseURL, results[idx].LANOnly, results[idx].Replayed = up.URLs.Download, up.URLs.ReleasePage, up.Release.LANOnly, up.Replayed
+			if planItems[idx].Spec.Platform == "ios" {
+				results[idx].IOSInstallURL = up.URLs.IOSInstall
+			}
+		}
+	}
 
 	succeeded, failed := 0, 0
 	for _, r := range results {

@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/openprx/fenfa/internal/client"
@@ -27,12 +28,12 @@ import (
 
 var requestKeyPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 
-// publishKeySuffixLen is the length of what publishKey appends.
+// publishKeySuffixLen is the length of what publishKeys appends.
 const publishKeySuffixLen = 13
 
 // validRequestKey checks an --idempotency-key as the server does; one given
 // empty, as an unset CI variable gives it, is refused too. maxLen leaves room
-// for what publishKey appends.
+// for what publishKeys appends.
 func validRequestKey(f optionalStringFlag, maxLen int) error {
 	if f.set && (!requestKeyPattern.MatchString(f.value) || len(f.value) > maxLen) {
 		return &UsageError{Code: "INVALID_IDEMPOTENCY_KEY", Message: fmt.Sprintf("--idempotency-key must be 1-%d letters, digits or ._:-", maxLen)}
@@ -40,13 +41,67 @@ func validRequestKey(f optionalStringFlag, maxLen int) error {
 	return nil
 }
 
-// publishKey is the request key of one artifact of a batch published with
-// --idempotency-key key: several artifacts may go to one variant, and the
-// server keeps one release per variant and key. It follows the file name, so
-// a rerun gets the same key and another package under that name a 409.
-func publishKey(key, filePath string) string {
-	sum := sha256.Sum256([]byte(filepath.Base(filePath)))
-	return key + ":" + hex.EncodeToString(sum[:])[:publishKeySuffixLen-1]
+// publishKeys gives each artifact of a batch published with --idempotency-key
+// its own request key: several artifacts may go to one variant, and the server
+// keeps one release per variant and key. Each key follows the artifact's path
+// relative to the batch's common directory, so artifacts with the same file
+// name in different directories get distinct keys, a rerun from another
+// checkout root gets the same keys, and swapping the package at that path gets
+// a 409 from the server.
+func publishKeys(key string, filePaths []string) []string {
+	if len(filePaths) == 0 {
+		return nil
+	}
+	rels := batchRelativePaths(filePaths)
+	out := make([]string, len(filePaths))
+	for i, rel := range rels {
+		sum := sha256.Sum256([]byte(rel))
+		out[i] = key + ":" + hex.EncodeToString(sum[:])[:publishKeySuffixLen-1]
+	}
+	return out
+}
+
+func batchRelativePaths(filePaths []string) []string {
+	norm := make([]string, len(filePaths))
+	useAbs := true
+	for i, p := range filePaths {
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			useAbs = false
+			break
+		}
+		norm[i] = abs
+	}
+	if !useAbs {
+		for i, p := range filePaths {
+			norm[i] = filepath.Clean(p)
+		}
+	}
+	common := filepath.Dir(norm[0])
+	for _, p := range norm[1:] {
+		d := filepath.Dir(p)
+		for d != common && !dirContains(common, d) {
+			parent := filepath.Dir(common)
+			if parent == common {
+				break
+			}
+			common = parent
+		}
+	}
+	out := make([]string, len(norm))
+	for i, p := range norm {
+		rel, err := filepath.Rel(common, p)
+		if err != nil {
+			rel = p
+		}
+		out[i] = filepath.ToSlash(rel)
+	}
+	return out
+}
+
+func dirContains(dir, target string) bool {
+	rel, err := filepath.Rel(dir, target)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 // pendingUpload is the saved request key of an upload that is not confirmed
@@ -94,12 +149,17 @@ func newUploadKeys(ctx context.Context, c *client.Client, conf *client.ResolvedC
 	return &uploadKeys{c: c, receipts: cfg.UploadReceipts, server: conf.Server, dir: filepath.Join(filepath.Dir(conf.ConfigPath), "pending-uploads")}, nil
 }
 
-// pendingPath is where the request key of req is saved. It names the same
-// upload: same server, variant, package, file name and release fields.
-func (k *uploadKeys) pendingPath(req *client.UploadRequest, sum string) string {
+// uploadIdentity names one upload: same server, variant, package, file name
+// and release fields.
+func (k *uploadKeys) uploadIdentity(req *client.UploadRequest, sum string) string {
 	id, _ := json.Marshal([]any{k.server, req.VariantID, sum, filepath.Base(req.FilePath), req.Smart, req.Version, req.Build, req.Channel, req.MinOS, req.Changelog})
 	idSum := sha256.Sum256(id)
-	return filepath.Join(k.dir, hex.EncodeToString(idSum[:16])+".json")
+	return hex.EncodeToString(idSum[:16])
+}
+
+// pendingPath is where the request key of req is saved.
+func (k *uploadKeys) pendingPath(req *client.UploadRequest, sum string) string {
+	return filepath.Join(k.dir, k.uploadIdentity(req, sum)+".json")
 }
 
 // prepare gives req a request key: explicitKey if set, else the one saved
@@ -115,24 +175,42 @@ func (k *uploadKeys) pendingPath(req *client.UploadRequest, sum string) string {
 // saved is refused: that run may have recorded it, and nothing can tell.
 func (k *uploadKeys) prepare(ctx context.Context, req *client.UploadRequest, explicitKey string) (*client.UploadResult, *pendingUpload, error) {
 	if !k.receipts {
-		if entries, _ := os.ReadDir(k.dir); len(entries) == 0 {
+		entries, err := os.ReadDir(k.dir)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, nil, nil
+			}
+			return nil, nil, fmt.Errorf("read saved upload request keys in %s: %w; cannot tell whether an earlier run of this upload recorded a release", k.dir, err)
+		}
+		if len(entries) == 0 {
 			return nil, nil, nil
 		}
-		sum, err := fileSHA256(req.FilePath)
-		if err != nil {
-			return nil, nil, err
+		sum := req.SourceSHA256
+		if sum == "" {
+			if sum, err = fileSHA256(req.FilePath); err != nil {
+				return nil, nil, err
+			}
 		}
-		if path := k.pendingPath(req, sum); fileExists(path) {
+		path := k.pendingPath(req, sum)
+		_, err = os.Stat(path)
+		switch {
+		case err == nil:
 			return nil, nil, &client.APIError{StatusCode: http.StatusConflict, Code: "UNCONFIRMED_UPLOAD", Message: fmt.Sprintf(
 				"an earlier run of this upload ended with an unknown result and its request key is saved in %s, but this server no longer keeps upload receipts, so it cannot tell whether that run recorded a release. Check `fenfa release list <product>`; only if the release is not there, delete that file and run the command again", path)}
+		case errors.Is(err, os.ErrNotExist):
+			return nil, nil, nil
+		default:
+			return nil, nil, fmt.Errorf("check saved upload request key in %s: %w; cannot tell whether an earlier run of this upload recorded a release", k.dir, err)
 		}
-		return nil, nil, nil
 	}
-	sum, err := fileSHA256(req.FilePath)
-	if err != nil {
-		return nil, nil, err
+	sum := req.SourceSHA256
+	if sum == "" {
+		var err error
+		if sum, err = fileSHA256(req.FilePath); err != nil {
+			return nil, nil, err
+		}
+		req.SourceSHA256 = sum
 	}
-	req.SourceSHA256 = sum
 	if explicitKey != "" {
 		req.RequestKey = explicitKey
 		return nil, &pendingUpload{Key: explicitKey}, nil
@@ -155,7 +233,7 @@ func (k *uploadKeys) prepare(ctx context.Context, req *client.UploadRequest, exp
 		}
 		return res, p, err
 	case !errors.Is(err, os.ErrNotExist):
-		return nil, nil, fmt.Errorf("read saved upload request key: %w", err)
+		return nil, nil, fmt.Errorf("read saved upload request key in %s: %w", k.dir, err)
 	}
 	b := make([]byte, 16)
 	if _, err := rand.Read(b); err != nil {
@@ -200,11 +278,6 @@ func savePendingUpload(p *pendingUpload) error {
 		return fmt.Errorf("save upload request key: %w", err)
 	}
 	return nil
-}
-
-func fileExists(path string) bool {
-	_, err := os.Stat(path)
-	return err == nil
 }
 
 func fileSHA256(path string) (string, error) {
