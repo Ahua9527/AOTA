@@ -136,6 +136,7 @@ export function SigningModal({ variant, onClose, onChanged }: { variant: AdminVa
   const { notify, confirm } = useFeedback()
   const { items, keyOK, error: loadError } = useSigningSecrets()
   const [enabled, setEnabled] = useState<boolean | null>(null)
+  const [isDefault, setIsDefault] = useState(false)
   const [f, setF] = useState({ identifier: variant.identifier || '', keyAlias: '', storePassword: '', keyPassword: '' })
   const [keystore, setKeystore] = useState<File | null>(null)
   const [busy, setBusy] = useState(false)
@@ -143,6 +144,7 @@ export function SigningModal({ variant, onClose, onChanged }: { variant: AdminVa
   useEffect(() => {
     getVariantSigning(variant.id).then((r) => {
       setEnabled(r.enabled)
+      setIsDefault(Boolean(r.default))
       const p = r.policy
       if (p) setF((c) => ({ ...c, identifier: p.identifier || c.identifier, keyAlias: p.key_alias || '' }))
     }).catch((e: unknown) => setError(e instanceof Error ? e.message : '加载失败'))
@@ -188,8 +190,8 @@ export function SigningModal({ variant, onClose, onChanged }: { variant: AdminVa
       {loading ? (error || loadError ? <p className="form-error" role="alert">{error || loadError}</p> : <p className="empty-line">正在加载…</p>) : (
         <form className="form-stack" onSubmit={save}>
           <p className="secret-state">
-            <span className={joinClasses('state-text', enabled ? 'state-text--on' : 'state-text--off')}>{enabled ? '已开启' : '未开启'}</span>
-            <span className="hint-line">开启后，之后上传的安装包会在服务器上自动签名；已发布的版本不受影响。</span>
+            <span className={joinClasses('state-text', enabled ? 'state-text--on' : 'state-text--off')}>{enabled ? (isDefault ? '已默认开启' : '已开启') : '未开启'}</span>
+            <span className="hint-line">{isDefault ? '已配置团队 iOS 分发证书时，所有 iOS 产品默认自动签名并随新设备自动重签；可在此锁定指定 Bundle ID 或单独关闭。' : '开启后，之后上传的安装包会在服务器上自动签名；已发布的版本不受影响。'}</span>
           </p>
           {!keyOK ? <p className="warn-box">{KEY_HELP}</p> : null}
           {platform === 'ios' ? (

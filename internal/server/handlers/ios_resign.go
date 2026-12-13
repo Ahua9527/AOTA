@@ -25,12 +25,29 @@ import (
 var iosResignMu sync.Mutex
 
 // releasesMissingDevices returns the newest release of every iOS variant with
-// a server signing policy whose profile lacks any of udids.
+// server-side signing active (explicitly enabled, or default-on when a team
+// iOS identity is configured and not explicitly disabled) whose profile lacks
+// any of udids.
 func releasesMissingDevices(db *gorm.DB, udids []string) ([]store.Release, error) {
-	var variantIDs []string
-	if err := db.Model(&store.SigningPolicy{}).Joins("JOIN variants ON variants.id = signing_policies.variant_id").
-		Where("variants.platform = ?", "ios").Pluck("signing_policies.variant_id", &variantIDs).Error; err != nil {
+	teamReady, err := hasTeamIOSSigningConfigured(db)
+	if err != nil {
 		return nil, err
+	}
+	var variantIDs []string
+	if teamReady {
+		if err := db.Model(&store.Variant{}).
+			Joins("LEFT JOIN signing_policies ON signing_policies.variant_id = variants.id").
+			Where("variants.platform = ? AND (signing_policies.variant_id IS NULL OR NOT signing_policies.disabled)", "ios").
+			Pluck("variants.id", &variantIDs).Error; err != nil {
+			return nil, err
+		}
+	} else {
+		if err := db.Model(&store.SigningPolicy{}).
+			Joins("JOIN variants ON variants.id = signing_policies.variant_id").
+			Where("variants.platform = ? AND NOT signing_policies.disabled", "ios").
+			Pluck("signing_policies.variant_id", &variantIDs).Error; err != nil {
+			return nil, err
+		}
 	}
 	var out []store.Release
 	for _, vid := range variantIDs {
