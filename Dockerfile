@@ -1,5 +1,5 @@
 # Multi-stage server image. The client CLI is released separately.
-FROM node:20-alpine AS node-builder
+FROM node:26-alpine AS node-builder
 WORKDIR /src
 COPY web/front/package.json web/front/package-lock.json web/front/
 COPY web/admin/package.json web/admin/package-lock.json web/admin/

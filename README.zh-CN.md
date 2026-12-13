@@ -56,6 +56,23 @@
 
 ---
 
+## 快速部署服务端（Docker）
+
+使用官方多架构镜像（`ghcr.io/ahua9527/aota`，支持 `linux/amd64` 与 `linux/arm64`），3 分钟即可完成自托管部署：
+
+```sh
+mkdir -p aota && cd aota
+curl -fsSLO https://raw.githubusercontent.com/Ahua9527/AOTA/main/docker-compose.yml
+curl -fsSL https://raw.githubusercontent.com/Ahua9527/AOTA/main/.env.example -o .env
+# 编辑 .env，填写 AOTA_PRIMARY_DOMAIN、AOTA_ADMIN_TOKEN（openssl rand -hex 32）与 AOTA_SECRET_KEY（openssl rand -base64 32）
+docker compose up -d
+```
+
+- **完整部署文档**：[`docs/deployment.zh-CN.md`](docs/deployment.zh-CN.md)（单机极简 · 私有 S3 / Cloudflare R2 · 办公室局域网缓存 · 纯环境变量配置 · 升级流程）
+- **部署模板**：[`docker-compose.yml`](docker-compose.yml)（内置 `--profile cache` 办公室缓存节点）· [`.env.example`](.env.example) · [`docs/shared-lan-cache.zh-CN.md`](docs/shared-lan-cache.zh-CN.md)
+
+---
+
 ## 一句话让你的 AI Agent 自动接入
 
 直接把下面这一句话发给你的 AI Agent（Claude Code、Codex、Cursor、T3 Code 等）：
