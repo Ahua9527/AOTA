@@ -31,6 +31,18 @@
 
 ---
 
+## 系统架构
+
+<p align="center">
+  <img src="./docs/assets/architecture.zh-CN.png" alt="AOTA 系统架构" width="100%" />
+</p>
+
+<p align="center">
+  <sub>由 <a href="./docs/assets/architecture.zh-CN.html"><code>docs/assets/architecture.zh-CN.html</code></a> 渲染生成。</sub>
+</p>
+
+---
+
 ## 相比上游新增的功能
 
 | 方面 | 上游 Fenfa | AOTA |
