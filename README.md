@@ -128,6 +128,14 @@ Under 系统设置 → "定时备份", enable scheduled backups, the interval (1
 3. Replace `aota.db` in the `/data` volume with the restored file and delete any `aota.db-wal` and `aota.db-shm` next to it.
 4. Start it again with the same `AOTA_SECRET_KEY` (needed to use the signing materials): `docker start aota`.
 
+### Upgrading from Fenfa
+
+AOTA no longer reads any Fenfa names. Before starting the new version on an existing deployment:
+
+1. **Database file**: the server opens `aota.db` in the data directory and never `fenfa.db`. If the data directory has `fenfa.db` but no `aota.db` and no database path is set, the server refuses to start rather than create an empty database. Stop the server, rename `fenfa.db` to `aota.db` together with `fenfa.db-wal` and `fenfa.db-shm` if they exist (to `aota.db-wal`, `aota.db-shm`), or set `AOTA_DB_PATH` (or `-db-path`) to the old file.
+2. **Environment variables**: rename every `FENFA_*` variable to `AOTA_*` (for example `FENFA_ADMIN_TOKEN` → `AOTA_ADMIN_TOKEN`, `FENFA_DATA_DIR` → `AOTA_DATA_DIR`), including on office cache machines; old names are ignored. Give `AOTA_SECRET_KEY` the exact value of your old `FENFA_SECRET_KEY`, otherwise stored signing secrets and personal token plaintexts can no longer be decrypted.
+3. **CLI**: the config file is now `~/.config/aota/config.json` (or `$XDG_CONFIG_HOME/aota/config.json`, or the path in `AOTA_CONFIG`); `~/.config/fenfa/config.json` is no longer read. Move it there or run `aota auth login` again. CLI variables such as `FENFA_SERVER`, `FENFA_TOKEN`, and `FENFA_PROFILE` become `AOTA_SERVER`, `AOTA_TOKEN`, and `AOTA_PROFILE`.
+
 ## Configuration & Architecture
 
 See [`docs/config.example.json`](docs/config.example.json), [`internal/server/router.go`](internal/server/router.go), and `aota schema`. Key env vars: `AOTA_PORT`, `AOTA_DATA_DIR`, `AOTA_PRIMARY_DOMAIN`, `AOTA_MCP_ENABLED`, `AOTA_ADMIN_TOKEN`, `AOTA_SIGNING_DIR` (see [`internal/server/handlers/release_signing.go`](internal/server/handlers/release_signing.go)), `AOTA_SECRET_KEY` (32 random bytes in base64, `openssl rand -base64 32`; encrypts signing secrets managed under `/admin/api/signing/secrets`, which take precedence over `AOTA_SIGNING_DIR`; `POST /admin/api/signing/ios-certificate` requests an Apple Distribution certificate with the App Store Connect key from system settings and stores it there, using one of the team's limited certificate slots).

@@ -126,6 +126,14 @@ aota token delete tok_xxx --yes                               # 立即吊销
 3. 用解压出的文件替换 `/data` 卷里的 `aota.db`，并删除旁边的 `aota.db-wal` 和 `aota.db-shm`（如有）。
 4. 使用相同的 `AOTA_SECRET_KEY` 启动容器（签名材料需要它解密）：`docker start aota`。
 
+### 从 Fenfa 升级
+
+AOTA 不再读取任何 Fenfa 命名。已有部署在启动新版本前先完成以下几步：
+
+1. **数据库文件**：服务端只打开数据目录里的 `aota.db`，不会打开 `fenfa.db`。数据目录里有 `fenfa.db`、没有 `aota.db`，又没有指定数据库路径时，服务端拒绝启动，不会新建空库。请先停止服务，把 `fenfa.db` 改名为 `aota.db`，旁边的 `fenfa.db-wal`、`fenfa.db-shm`（如有）一并改为 `aota.db-wal`、`aota.db-shm`；或者用 `AOTA_DB_PATH`（或 `-db-path`）指向旧文件。
+2. **环境变量**：所有 `FENFA_*` 改为 `AOTA_*`（如 `FENFA_ADMIN_TOKEN` → `AOTA_ADMIN_TOKEN`、`FENFA_DATA_DIR` → `AOTA_DATA_DIR`），办公室缓存机器上的也要改；旧名字不再生效。`AOTA_SECRET_KEY` 必须沿用原来 `FENFA_SECRET_KEY` 的值，否则已保存的签名密钥和个人 Token 明文无法解密。
+3. **CLI**：配置文件改为 `~/.config/aota/config.json`（或 `$XDG_CONFIG_HOME/aota/config.json`，或 `AOTA_CONFIG` 指定的路径），不再读取 `~/.config/fenfa/config.json`。把旧文件移过去，或重新运行 `aota auth login`。`FENFA_SERVER`、`FENFA_TOKEN`、`FENFA_PROFILE` 等 CLI 变量也改为 `AOTA_SERVER`、`AOTA_TOKEN`、`AOTA_PROFILE`。
+
 ### 远程 MCP
 
 设置 `-e AOTA_MCP_ENABLED=true`（或 `server.mcp_enabled`）与 `AOTA_PRIMARY_DOMAIN`，宿主以 Streamable HTTP 连接 `/mcp` 并附带 `Authorization: Bearer <管理员或个人 Token>`。
