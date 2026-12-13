@@ -1,6 +1,9 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent, type ReactNode } from 'react'
+import * as Dialog from '@radix-ui/react-dialog'
+import { useTranslation } from 'react-i18next'
 import { AppIcon } from './AppIcon'
 import { BrandMark, CheckDrawIcon, Icon, PlatformIcon } from './Icon'
+import { LanguageToggle } from './LanguageToggle'
 import { useQrCode } from '../hooks'
 import { copyText, lanLink, postEvent, probeLAN, triggerDownload } from '../lib/api'
 import { archLabel, isAppleSiliconArch, isIntelArch, pickVariant, variantMatchesArch, type ClientInfo } from '../lib/platform'
@@ -12,7 +15,6 @@ import type { Platform, ProductPayload, ReleaseItem, VariantItem } from '../type
 
 const DESKTOP_PLATFORMS: Platform[] = ['macos', 'windows', 'linux']
 const groupKey = (r: ReleaseItem) => (r.version && r.build ? `${r.version}:${r.build}` : r.id)
-// One download button and the build it currently points at.
 const downloadKey = (v: VariantItem, r: ReleaseItem | null) => (r ? `${v.platform}-${v.id}:${r.id}` : '')
 
 function selectedRelease(v: VariantItem, sel: ReleaseItem | null): ReleaseItem | null {
@@ -20,13 +22,6 @@ function selectedRelease(v: VariantItem, sel: ReleaseItem | null): ReleaseItem |
     || (sel?.version && v.releases.find((r) => r.version === sel.version && r.build === sel.build))
     || (sel?.version && v.releases.find((r) => r.version === sel.version))
     || v.latest_release || v.releases[0] || null
-}
-
-function downloadNameLabel(platform: Platform, variant: VariantItem): string {
-  const arch = (variant.arch || '').toLowerCase()
-  if (platform === 'macos') return isAppleSiliconArch(arch) ? 'Apple 芯片' : isIntelArch(arch) ? 'Intel 芯片' : archLabel(variant.arch) || '下载'
-  if (platform === 'windows') return isAppleSiliconArch(arch) ? 'ARM64' : isIntelArch(arch) ? 'x64 安装程序' : archLabel(variant.arch) || '下载'
-  return archLabel(variant.arch) || (platform === 'linux' ? 'x64' : '下载')
 }
 
 function useFlash(ms: number) {
@@ -60,7 +55,7 @@ function SpecularPlatCard({ children, className, index }: { children: ReactNode;
 }
 
 function MobileCard({
-  platform, title, badge, sizeText, danger, req, action, qr, qrAlt, index,
+  platform, title, badge, sizeText, danger, req, action, qr, qrAlt, scanLabel, zoomHint, onZoomQr, index,
 }: {
   platform: 'ios' | 'android'
   title: string
@@ -71,6 +66,9 @@ function MobileCard({
   action: ReactNode
   qr: string
   qrAlt: string
+  scanLabel: string
+  zoomHint: string
+  onZoomQr?: () => void
   index: number
 }) {
   return (
@@ -88,17 +86,26 @@ function MobileCard({
           <p className="mob-req">{req}</p>
           {action}
         </div>
-        <div className="mob-qr">
+        <button type="button" className="mob-qr mob-qr--btn" onClick={onZoomQr} title={zoomHint} aria-label={zoomHint}>
           {qr ? <img src={qr} width={104} height={104} alt={qrAlt} /> : null}
-          <span className="mob-qr-cap">扫码安装</span>
-        </div>
+          <span className="mob-qr-cap">{scanLabel}</span>
+        </button>
       </div>
     </SpecularPlatCard>
   )
 }
 
 export function DesktopPage({ data, client, releaseParam }: { data: ProductPayload; client: ClientInfo; releaseParam: string }) {
+  const { t } = useTranslation()
   const { variants } = data
+
+  const downloadNameLabel = (platform: Platform, variant: VariantItem): string => {
+    const arch = (variant.arch || '').toLowerCase()
+    if (platform === 'macos') return isAppleSiliconArch(arch) ? t('req.appleSilicon') : isIntelArch(arch) ? t('req.intelChip') : archLabel(variant.arch) || t('common.download')
+    if (platform === 'windows') return isAppleSiliconArch(arch) ? 'ARM64' : isIntelArch(arch) ? t('req.windowsX64') : archLabel(variant.arch) || t('common.download')
+    return archLabel(variant.arch) || (platform === 'linux' ? 'x64' : t('common.download'))
+  }
+
   const pinnedRelease = useMemo(
     () => (releaseParam ? variants.flatMap((v) => v.releases).find((r) => r.id === releaseParam) || null : null),
     [variants, releaseParam],
@@ -119,6 +126,7 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
   const [copiedKey, setCopiedKey] = useFlash(1800)
   const [officeOnly, setOfficeOnly] = useFlash(4000)
   const [probingKey, setProbingKey] = useState('')
+  const [zoomQr, setZoomQr] = useState<{ title: string; url: string; qr: string } | null>(null)
   const active = versionGroups.find((g) => g.id === selectedID) || pinnedRelease || versionGroups[0] || null
   const activeKey = active && groupKey(active)
   const lines = changelogLines(active?.changelog)
@@ -127,7 +135,6 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
   const iosRel = iosVariant ? selectedRelease(iosVariant, active) : null
   const androidRel = androidVariant ? selectedRelease(androidVariant, active) : null
   const pageBase = `${window.location.origin}/products/${data.product.slug || data.product.id}`
-  // Keep a share link token so the QR codes and copied link open on other devices too.
   const shareToken = new URLSearchParams(window.location.search).get('s') || ''
   const installPageUrl = shareToken ? `${pageBase}?s=${encodeURIComponent(shareToken)}` : pageBase
   const makeLink = (rel: ReleaseItem | null, platform: Platform) => {
@@ -137,13 +144,13 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
     return `${pageBase}?${p.toString()}`
   }
   const iosUrl = iosVariant ? makeLink(iosRel, 'ios') : ''
-  const iosQr = useQrCode(iosUrl, 208)
-  const androidQr = useQrCode(androidVariant ? makeLink(androidRel, 'android') : '', 208)
+  const androidUrl = androidVariant ? makeLink(androidRel, 'android') : ''
+  const iosQr = useQrCode(iosUrl, 240)
+  const androidQr = useQrCode(androidUrl, 240)
   const track = (v: VariantItem, r: ReleaseItem | null, href: string) => {
     if (r) postEvent('click', v.id, r.id, { product_id: data.product.id, platform: v.platform, href, path: window.location.pathname })
   }
   const [lanAttempt, setLANAttempt] = useState('')
-  // In-flight office probes, each with the download key it was started for.
   const lanProbes = useRef(new Map<AbortController, string>())
   useEffect(() => {
     const probes = lanProbes.current
@@ -152,8 +159,6 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
       probes.clear()
     }
   }, [activeKey])
-  // A refresh can move a button to another build within the same version group; drop the
-  // probe for the old build before it downloads it.
   const liveKeys = variants
     .filter((v) => DESKTOP_PLATFORMS.includes(v.platform) || v === androidVariant)
     .map((v) => downloadKey(v, selectedRelease(v, active)))
@@ -186,7 +191,6 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
     triggerDownload(lanLink(href, ticket))
   }
 
-  // First-principles hero spotlight CTA for the visitor's own desktop OS
   const recDesktopVariant = useMemo(() => {
     if (!DESKTOP_PLATFORMS.includes(client.platform as Platform)) return null
     return pickVariant(variants, client.platform as Platform, client.arch)
@@ -211,17 +215,18 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
             <BrandMark size={21} />
             <span className="d-wordmark">AOTA</span>
           </a>
-          <nav className="d-nav" aria-label="快捷导航">
+          <nav className="d-nav" aria-label={t('desktop.navAria')}>
+            <LanguageToggle variant="pill" />
             <button
               type="button"
               className={joinClasses('d-pill-btn', copiedKey === 'page' && 'd-pill-btn--done')}
               onClick={async () => { if (await copyText(installPageUrl)) setCopiedKey('page') }}
             >
               {copiedKey === 'page' ? <CheckDrawIcon size={14} /> : <Icon name="copy" size={14} />}
-              <span>{copiedKey === 'page' ? '已复制链接' : '复制安装页链接'}</span>
+              <span>{copiedKey === 'page' ? t('desktop.copiedLink') : t('desktop.copyPageLink')}</span>
             </button>
             <a className="d-pill-btn d-pill-btn--ghost" href="/admin">
-              <span>管理后台</span>
+              <span>{t('common.adminConsole')}</span>
               <Icon name="external" size={13} />
             </a>
           </nav>
@@ -237,7 +242,7 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
             {active?.version ? <span className="meta-pill meta-pill--strong">v{active.version}</span> : null}
             {active?.build ? <span className="meta-pill">Build {active.build}</span> : null}
             {active?.created_at ? <span className="meta-pill">{formatReleaseTime(active.created_at)}</span> : null}
-            {pinnedRelease && active?.id === pinnedRelease.id ? <span className="meta-pill meta-pill--signal">固定版本</span> : null}
+            {pinnedRelease && active?.id === pinnedRelease.id ? <span className="meta-pill meta-pill--signal">{t('desktop.pinnedVersion')}</span> : null}
           </div>
 
           {recDesktopVariant && recDesktopRel ? (
@@ -251,12 +256,12 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
                 {recDesktopDone ? <CheckDrawIcon size={17} /> : <PlatformIcon platform={recDesktopVariant.platform} size={17} />}
                 <span>
                   {probingKey === recDesktopKey
-                    ? '正在选择最快线路…'
+                    ? t('desktop.probingFastest')
                     : recDesktopDone
-                      ? (lanAttempt === recDesktopRel.id ? '已开始下载 · 改用公网' : '已开始下载')
+                      ? (lanAttempt === recDesktopRel.id ? t('desktop.startedSwitchPublic') : t('desktop.startedDownload'))
                       : recDesktopOfficeOnly
-                        ? '同步公网中，仅办公室网络可下载'
-                        : `下载 ${platformLabel(recDesktopVariant.platform)} (${downloadNameLabel(recDesktopVariant.platform, recDesktopVariant)})`}
+                        ? t('desktop.officeOnlyHero')
+                        : t('desktop.downloadFor', { platform: platformLabel(recDesktopVariant.platform), arch: downloadNameLabel(recDesktopVariant.platform, recDesktopVariant) })}
                 </span>
                 {!recDesktopDone && !recDesktopOfficeOnly && probingKey !== recDesktopKey ? (
                   <span className="hero-dl-meta">
@@ -268,7 +273,7 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
           ) : null}
         </section>
 
-        <section className="platforms" aria-label="全部平台安装包">
+        <section className="platforms" aria-label={t('desktop.allPlatformsAria')}>
           {desktopGroups.length > 0 ? (
             <div className="grid-3">
               {desktopGroups.map(([platform, pvs], idx) => {
@@ -281,7 +286,7 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
                         <span className="plat-os-icon"><PlatformIcon platform={platform} size={18} /></span>
                         <h2 className="plat-title">{platformLabel(platform)}</h2>
                       </div>
-                      {client.platform === platform ? <span className="your-os">你的系统</span> : null}
+                      {client.platform === platform ? <span className="your-os">{t('desktop.yourOS')}</span> : null}
                     </div>
                     <p className="plat-req">{requirementsLabel(platform, pvs[0].min_os, firstRel?.min_os, undefined, pvs[0].arch)}</p>
                     <div className="dl-list">
@@ -304,11 +309,11 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
                               <span className="dl-label-wrap">
                                 <span>{downloadNameLabel(platform, v)}</span>
                                 <span className="dl-ext">{[extLabel(v, rel), releaseLabel(rel)].filter(Boolean).join(' · ')}</span>
-                                {rel?.notarized ? <span className="dl-ext">· 已公证</span> : null}
+                                {rel?.notarized ? <span className="dl-ext">{t('desktop.notarized')}</span> : null}
                               </span>
                             </span>
                             <span className="dl-size">
-                              {probing ? '检测线路…' : done ? (lanAttempt === rel?.id ? '改用公网' : '已开始') : showOfficeOnly ? '仅办公室可下' : releaseSize(rel)}
+                              {probing ? t('desktop.probingShort') : done ? (lanAttempt === rel?.id ? t('desktop.switchPublicShort') : t('desktop.startedShort')) : showOfficeOnly ? t('desktop.officeOnlyShort') : releaseSize(rel)}
                             </span>
                           </button>
                         )
@@ -327,20 +332,23 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
                   platform="ios"
                   index={desktopGroups.length}
                   title={iosPlatformLabel(iosRel?.device_family)}
-                  badge={client.ipad && iosRel ? '推荐' : undefined}
+                  badge={client.ipad && iosRel ? t('desktop.recommended') : undefined}
                   danger={isProfileExpired(iosRel?.provisioning_profile)}
-                  sizeText={isProfileExpired(iosRel?.provisioning_profile) ? '签名已过期' : releaseSize(iosRel)}
+                  sizeText={isProfileExpired(iosRel?.provisioning_profile) ? t('desktop.profileExpired') : releaseSize(iosRel)}
                   req={[
                     requirementsLabel('ios', iosVariant.min_os, iosRel?.min_os, iosRel?.provisioning_profile, undefined, iosRel?.device_family),
                     releaseLabel(iosRel),
                   ].filter(Boolean).join(' · ')}
                   qr={iosQr}
-                  qrAlt="iOS 扫码安装二维码"
+                  qrAlt={t('desktop.iosQrAlt')}
+                  scanLabel={t('desktop.scanToInstall')}
+                  zoomHint={t('desktop.zoomQrHint')}
+                  onZoomQr={() => iosQr && setZoomQr({ title: `${data.product.name} · ${iosPlatformLabel(iosRel?.device_family)}`, url: iosUrl, qr: iosQr })}
                   action={
                     client.ipad && iosRel ? (
                       <a className="mob-pill mob-pill--rec cta-sheen" href={iosUrl} onClick={() => track(iosVariant, iosRel, iosUrl)}>
                         <Icon name="download" size={14} />
-                        <span>立即安装</span>
+                        <span>{t('desktop.installNow')}</span>
                       </a>
                     ) : (
                       <button
@@ -355,7 +363,7 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
                         }}
                       >
                         {Boolean(iosCopyKey) && copiedKey === iosCopyKey ? <CheckDrawIcon size={14} /> : <Icon name="copy" size={14} />}
-                        <span>{Boolean(iosCopyKey) && copiedKey === iosCopyKey ? '已复制链接' : '复制安装链接'}</span>
+                        <span>{Boolean(iosCopyKey) && copiedKey === iosCopyKey ? t('desktop.copiedLink') : t('desktop.copyInstallLink')}</span>
                       </button>
                     )
                   }
@@ -373,7 +381,10 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
                     releaseLabel(androidRel),
                   ].filter(Boolean).join(' · ')}
                   qr={androidQr}
-                  qrAlt="Android 扫码安装二维码"
+                  qrAlt={t('desktop.androidQrAlt')}
+                  scanLabel={t('desktop.scanToInstall')}
+                  zoomHint={t('desktop.zoomQrHint')}
+                  onZoomQr={() => androidQr && setZoomQr({ title: `${data.product.name} · Android`, url: androidUrl, qr: androidQr })}
                   action={
                     <button
                       type="button"
@@ -384,12 +395,12 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
                       {androidDone ? <CheckDrawIcon size={14} /> : <Icon name="download" size={14} />}
                       <span>
                         {probingKey === androidKey
-                          ? '正在检测线路…'
+                          ? t('desktop.probingRoute')
                           : androidDone
-                            ? (lanAttempt === androidRel?.id ? '改用公网下载' : '已开始下载')
+                            ? (lanAttempt === androidRel?.id ? t('desktop.switchPublicDownload') : t('desktop.startedDownload'))
                             : androidOfficeOnly
-                              ? '上传中，仅办公室可下'
-                              : '下载 .apk'}
+                              ? t('desktop.uploadingOfficeOnly')
+                              : t('desktop.downloadApk')}
                       </span>
                     </button>
                   }
@@ -399,23 +410,23 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
           ) : null}
         </section>
 
-        <section className="bottom-grid" aria-label="更新内容与历史版本">
+        <section className="bottom-grid" aria-label={t('desktop.notesHistoryAria')}>
           <div className="info-card">
             <div className="info-card-head">
-              <h2 className="sec-h">更新内容</h2>
+              <h2 className="sec-h">{t('desktop.releaseNotes')}</h2>
               {active?.version ? <span className="sec-meta">v{active.version}{active.build ? ` (${active.build})` : ''}</span> : null}
             </div>
             {lines.length > 0 ? (
               <ul className="notes">{lines.map((l, i) => <li key={`${i}-${l.slice(0, 12)}`}>{l}</li>)}</ul>
             ) : (
-              <p className="notes-empty">此版本暂无更新说明。</p>
+              <p className="notes-empty">{t('desktop.noReleaseNotes')}</p>
             )}
           </div>
 
           <div className="info-card">
             <div className="info-card-head">
-              <h2 className="sec-h">历史版本</h2>
-              <span className="sec-meta">{versionGroups.length} 个构建</span>
+              <h2 className="sec-h">{t('desktop.versionHistory')}</h2>
+              <span className="sec-meta">{t('desktop.buildCount', { count: versionGroups.length })}</span>
             </div>
             <div className="ver-list">
               {versionGroups.map((g) => {
@@ -424,11 +435,11 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
                 return (
                   <button key={k} type="button" className={joinClasses('ver-row', isOn && 'ver-row--on')} onClick={() => setSelectedID(g.id)}>
                     <span className="ver-row-title">
-                      <span>{g.version ? `v${g.version}` : '未填写版本号'}</span>
+                      <span>{g.version ? `v${g.version}` : t('desktop.unnamedVersion')}</span>
                       {g.build ? <span className="ver-row-build">Build {g.build}</span> : null}
                     </span>
                     <span className="release-history-meta">
-                      {isProfileExpired(g.provisioning_profile) ? <span className="text-danger">已过期</span> : null}
+                      {isProfileExpired(g.provisioning_profile) ? <span className="text-danger">{t('desktop.expiredShort')}</span> : null}
                       <time dateTime={g.created_at}>{formatReleaseTime(g.created_at)}</time>
                     </span>
                   </button>
@@ -438,6 +449,40 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
           </div>
         </section>
       </main>
+
+      <Dialog.Root open={Boolean(zoomQr)} onOpenChange={(open) => { if (!open) setZoomQr(null) }}>
+        <Dialog.Portal>
+          <Dialog.Overlay className="front-dialog-mask" />
+          <Dialog.Content className="front-dialog">
+            <div className="front-dialog-head">
+              <div>
+                <Dialog.Title className="front-dialog-title">{zoomQr?.title}</Dialog.Title>
+                <Dialog.Description className="front-dialog-sub">{t('desktop.qrDialogSub')}</Dialog.Description>
+              </div>
+              <Dialog.Close asChild>
+                <button type="button" className="sheet-close" aria-label={t('common.close')}>
+                  <Icon name="x" size={16} />
+                </button>
+              </Dialog.Close>
+            </div>
+            {zoomQr ? (
+              <div className="front-dialog-body">
+                <div className="qr-wrap">
+                  <img src={zoomQr.qr} width={220} height={220} alt={zoomQr.title} />
+                </div>
+                <button
+                  type="button"
+                  className={joinClasses('cta', copiedKey === 'zoom' ? 'cta--done' : 'cta--primary', 'cta--wide cta-sheen')}
+                  onClick={async () => { if (await copyText(zoomQr.url)) setCopiedKey('zoom') }}
+                >
+                  {copiedKey === 'zoom' ? <CheckDrawIcon size={16} /> : <Icon name="copy" size={16} />}
+                  <span>{copiedKey === 'zoom' ? t('desktop.copiedLink') : t('desktop.copyInstallLink')}</span>
+                </button>
+              </div>
+            ) : null}
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
     </div>
   )
 }

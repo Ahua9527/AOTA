@@ -1,3 +1,4 @@
+import i18n from '../i18n'
 import type { Platform, VariantItem } from '../types'
 
 export type Arch = 'arm64' | 'x64' | 'x86' | 'unknown'
@@ -5,7 +6,7 @@ export interface ClientInfo { platform: Platform | ''; arch: Arch; mobile: boole
 interface NavUA extends Navigator { userAgentData?: { mobile?: boolean; getHighEntropyValues?: (h: string[]) => Promise<{ architecture?: string; bitness?: string }> } }
 
 const IN_APP: Array<[RegExp, string]> = [[/micromessenger/i, 'wechat'], [/feishu|lark/i, 'feishu'], [/dingtalk/i, 'dingtalk'], [/qq\//i, 'qq']]
-const ARCH_LABELS: Record<string, string> = { arm64: 'ARM64', 'arm64-v8a': 'ARM64', aarch64: 'ARM64', x64: 'x64', x86_64: 'x64', x86: 'x86', intel: 'Intel', amd64: 'x64', universal: '通用' }
+const ARCH_LABELS: Record<string, string> = { arm64: 'ARM64', 'arm64-v8a': 'ARM64', aarch64: 'ARM64', x64: 'x64', x86_64: 'x64', x86: 'x86', intel: 'Intel', amd64: 'x64' }
 
 function detectInAppBrowser(): string {
   const forced = new URLSearchParams(window.location.search).get('inapp')
@@ -39,7 +40,13 @@ export async function refineClientArch(client: ClientInfo): Promise<ClientInfo> 
   } catch { return client }
 }
 
-export const archLabel = (arch?: string) => (arch ? ARCH_LABELS[arch.toLowerCase()] || arch : '')
+export function archLabel(arch?: string): string {
+  if (!arch) return ''
+  const low = arch.toLowerCase()
+  if (low === 'universal') return i18n.t('common.universal')
+  return ARCH_LABELS[low] || arch
+}
+
 export const isAppleSiliconArch = (a?: string) => ['arm64', 'aarch64', 'apple-silicon'].includes((a || '').toLowerCase())
 export const isIntelArch = (a?: string) => ['x64', 'x86_64', 'intel', 'amd64', 'x86'].includes((a || '').toLowerCase())
 

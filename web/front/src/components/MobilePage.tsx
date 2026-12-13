@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useTranslation } from 'react-i18next'
 import { AppIcon } from './AppIcon'
 import { BrandMark, CheckDrawIcon, Icon, PlatformIcon } from './Icon'
+import { LanguageToggle } from './LanguageToggle'
 import { Sheet } from './Sheet'
 import { markProfileStarted, profileStartedRecently, useQrCode, useUdidStatus } from '../hooks'
 import { copyText, lanLink, postEvent, probeLAN, triggerDownload } from '../lib/api'
@@ -24,14 +26,15 @@ const initialPhase = (variant: VariantItem, release: ReleaseItem): Phase =>
   variant.platform !== 'ios' || release.provisioning_profile?.provisions_all_devices ? 'ready'
     : profileStartedRecently() ? 'profile' : 'unbound'
 
-/** Dinggao-inspired 3-step optical progress stepper for iOS Ad-Hoc UDID registration. */
+/** 3-step optical progress stepper for iOS Ad-Hoc UDID registration. */
 function IOSStepper({ phase }: { phase: Phase }) {
+  const { t } = useTranslation()
   const stepIndex = phase === 'unbound' ? 0 : phase === 'profile' || phase === 'waiting' ? 1 : phase === 'ready' ? 2 : 3
-  const steps = ['登记设备', '描述文件', '安装应用']
+  const steps = [t('mobile.stepEnroll'), t('mobile.stepProfile'), t('mobile.stepInstall')]
   const pct = stepIndex === 0 ? 0 : stepIndex === 1 ? 50 : 100
 
   return (
-    <div className="stepper" aria-label="iOS 安装步骤">
+    <div className="stepper" aria-label={t('mobile.stepperAria')}>
       <div className="stepper-track" aria-hidden="true">
         <div className="stepper-fill" style={{ width: `${pct}%` }} />
       </div>
@@ -39,7 +42,7 @@ function IOSStepper({ phase }: { phase: Phase }) {
         const completed = i < stepIndex
         const current = i === stepIndex
         return (
-          <div className={joinClasses('stepper-node', completed && 'stepper-node--done', current && 'stepper-node--now')} key={label}>
+          <div className={joinClasses('stepper-node', completed && 'stepper-node--done', current && 'stepper-node--now')} key={i}>
             <span className="stepper-circle">
               {completed ? <CheckDrawIcon size={12} /> : <span>{i + 1}</span>}
               {current ? <span className="stepper-pulse" aria-hidden="true" /> : null}
@@ -69,7 +72,10 @@ function StateBody({
           <BrandMark size={20} />
           <span className="wordmark">AOTA</span>
         </span>
-        {topRight || <span />}
+        <div className="m-top-right">
+          {topRight}
+          <LanguageToggle variant="icon" />
+        </div>
       </header>
       <main className="state-stage">
         <div className="state-card">
@@ -94,21 +100,18 @@ export function MobilePage({
   pinned: boolean
   client: ClientInfo
 }) {
+  const { t } = useTranslation()
   const [sheet, setSheet] = useState<SheetKind>('')
   const [copied, setCopied] = useState(false)
   const [phase, setPhase] = useState<Phase>(() => initialPhase(variant, release))
   const [started, setStarted] = useState(false)
-  // The build a manual check runs for, so a check left over from the previous build cannot end the new one's.
   const [progressFor, setProgressFor] = useState('')
   const [preparedLAN, setPreparedLAN] = useState<string | null>(null)
   const [probingLAN, setProbingLAN] = useState(false)
   const [usedLAN, setUsedLAN] = useState(false)
-  // A build still uploading to S3 can only be installed through the office cache.
   const [officeOnly, setOfficeOnly] = useState(false)
   const [deviceName, setDeviceName] = useState('')
   const lanProbe = useRef<AbortController | null>(null)
-  // A re-check that brings a different build starts its install state afresh, while an open
-  // sheet and a typed device name stay. The same build going from uploading to public keeps it all.
   const build = `${variant.id}:${release.id}`
   const [shownBuild, setShownBuild] = useState(build)
   if (shownBuild !== build) {
@@ -141,14 +144,14 @@ export function MobilePage({
 
   useEffect(() => {
     if (!needsReg || expired || webview || (phase !== 'profile' && phase !== 'waiting')) return
-    const t = window.setInterval(() => void udid.refresh(), 3000)
-    return () => window.clearInterval(t)
+    const timer = window.setInterval(() => void udid.refresh(), 3000)
+    return () => window.clearInterval(timer)
   }, [needsReg, expired, webview, phase, udid.refresh])
 
   useEffect(() => {
     if (!copied) return
-    const t = window.setTimeout(() => setCopied(false), 1800)
-    return () => window.clearTimeout(t)
+    const timer = window.setTimeout(() => setCopied(false), 1800)
+    return () => window.clearTimeout(timer)
   }, [copied])
 
   const shareUrl = buildUrl({}, true)
@@ -196,11 +199,8 @@ export function MobilePage({
       : href
   }
 
-  // Kept in a fixed sibling slot of the single root container below, so
-  // switching between the normal page and a state page never remounts an open
-  // sheet or drops keyboard focus.
   const sheets = sheet === 'history' ? (
-    <Sheet title="历史版本" onClose={() => setSheet('')}>
+    <Sheet title={t('mobile.historyTitle')} onClose={() => setSheet('')}>
       <div className="sheet-list">
         {variant.releases.map((item) => {
           const exp = isProfileExpired(item.provisioning_profile), cur = item.id === release.id
@@ -214,10 +214,10 @@ export function MobilePage({
               <span className="sheet-row-main">
                 <span className="sheet-row-title">
                   {item.version}{item.build ? ` · Build ${item.build}` : ''}
-                  {cur ? <span className="sheet-pill sheet-pill--current">当前</span> : null}
+                  {cur ? <span className="sheet-pill sheet-pill--current">{t('mobile.currentTag')}</span> : null}
                 </span>
                 <span className={joinClasses('sheet-row-sub', exp && 'text-danger')}>
-                  {exp ? '签名已过期' : firstLine(item.changelog) || releaseMeta(item)}
+                  {exp ? t('mobile.profileExpired') : firstLine(item.changelog) || releaseMeta(item)}
                 </span>
               </span>
               <time className="sheet-time" dateTime={item.created_at}>{formatReleaseTime(item.created_at)}</time>
@@ -227,7 +227,7 @@ export function MobilePage({
       </div>
     </Sheet>
   ) : sheet === 'platforms' ? (
-    <Sheet title="切换平台" onClose={() => setSheet('')}>
+    <Sheet title={t('mobile.switchPlatformTitle')} onClose={() => setSheet('')}>
       <div className="sheet-list">
         {data.variants.map((other) => {
           const rel = other.releases.find((i) => i.id === release.id) || other.latest_release || other.releases[0] || null
@@ -246,19 +246,19 @@ export function MobilePage({
                   <span className="sheet-row-sub">{[releaseLabel(rel), archLabel(other.arch), extLabel(other, rel), releaseSize(rel)].filter(Boolean).join(' · ')}</span>
                 </span>
               </span>
-              {cur ? <span className="sheet-pill sheet-pill--current">当前</span> : <Icon name="chevron" size={16} className="sheet-arrow" />}
+              {cur ? <span className="sheet-pill sheet-pill--current">{t('mobile.currentTag')}</span> : <Icon name="chevron" size={16} className="sheet-arrow" />}
             </button>
           )
         })}
       </div>
     </Sheet>
   ) : sheet === 'share' ? (
-    <Sheet title="分享安装页" onClose={() => setSheet('')}>
-      <div className="qr-wrap">{qr ? <img src={qr} width={176} height={176} alt="安装页二维码" /> : null}</div>
-      <p className="sheet-share-hint">扫码或复制链接，直接分享给团队成员安装。</p>
+    <Sheet title={t('mobile.shareTitle')} onClose={() => setSheet('')}>
+      <div className="qr-wrap">{qr ? <img src={qr} width={176} height={176} alt={t('mobile.shareQrAlt')} /> : null}</div>
+      <p className="sheet-share-hint">{t('mobile.shareHint')}</p>
       <button type="button" className={joinClasses('cta', copied ? 'cta--done' : 'cta--primary', 'cta--wide cta-sheen')} onClick={() => void handleCopy(shareUrl)}>
         {copied ? <CheckDrawIcon size={17} /> : <Icon name="copy" size={16} />}
-        <span>{copied ? '已复制链接' : '复制安装链接'}</span>
+        <span>{copied ? t('mobile.copiedLink') : t('mobile.copyInstallLink')}</span>
       </button>
     </Sheet>
   ) : null
@@ -274,15 +274,15 @@ export function MobilePage({
         meta={releaseMeta(release)}
         topRight={
           <span className="safari-cue">
-            <span>点右上角「···」在 Safari 打开</span>
+            <span>{t('mobile.safariCue')}</span>
             <Icon name="arrow-up-right" size={15} />
           </span>
         }
       >
-        <p className="state-hint">内置浏览器无法安装 iOS 应用，请在 Safari 中打开继续。</p>
+        <p className="state-hint">{t('mobile.webviewHint')}</p>
         <button type="button" className={joinClasses('cta', copied ? 'cta--done' : 'cta--primary', 'cta--wide cta-sheen')} onClick={() => void handleCopy(shareUrl)}>
           {copied ? <CheckDrawIcon size={17} /> : <Icon name="copy" size={16} />}
-          <span>{copied ? '已复制安装链接' : '复制安装链接'}</span>
+          <span>{copied ? t('mobile.copiedInstallLink') : t('mobile.copyInstallLink')}</span>
         </button>
       </StateBody>
     )
@@ -292,11 +292,11 @@ export function MobilePage({
       <StateBody data={data} meta={releaseMeta(release)}>
         <div className="status-pill status-pill--warn" role="status">
           <span className="dot" aria-hidden="true" />
-          <span>此应用仅支持 iPad</span>
+          <span>{t('mobile.ipadOnlyPill')}</span>
         </div>
         <button type="button" className={joinClasses('cta', copied ? 'cta--done' : 'cta--primary', 'cta--wide cta-sheen')} onClick={() => void handleCopy(shareUrl)}>
           {copied ? <CheckDrawIcon size={17} /> : <Icon name="copy" size={16} />}
-          <span>{copied ? '已复制链接' : '复制链接，在 iPad 上打开'}</span>
+          <span>{copied ? t('mobile.copiedLink') : t('mobile.copyForIpad')}</span>
         </button>
       </StateBody>
     )
@@ -311,16 +311,16 @@ export function MobilePage({
         meta={releaseMeta(release)}
         footer={
           <button type="button" className="foot-link" onClick={() => void handleCopy(release.id)}>
-            {copied ? `已复制构建号 ${release.id}` : '复制构建号反馈给开发者'}
+            {copied ? t('mobile.copiedBuildId', { id: release.id }) : t('mobile.copyBuildIdFeedback')}
           </button>
         }
       >
         <div className="status-pill status-pill--danger" role="alert">
           <span className="dot" aria-hidden="true" />
-          <span>描述文件已于 {formatDate(release.provisioning_profile?.expiration_date)} 过期</span>
+          <span>{t('mobile.profileExpiredAt', { date: formatDate(release.provisioning_profile?.expiration_date) })}</span>
         </div>
         <a className="cta cta--primary cta--wide cta-sheen" href={href}>
-          <span>{fb?.version ? `前往可用版本 ${fb.version}` : '查看最新版本'}</span>
+          <span>{fb?.version ? t('mobile.goAvailableVersion', { version: fb.version }) : t('mobile.viewLatestVersion')}</span>
         </a>
       </StateBody>
     )
@@ -329,45 +329,45 @@ export function MobilePage({
     body = (
       <StateBody
         data={data}
-        meta={udid.bound ? '设备已登记 · 等待专属签名包就绪' : '当前版本暂无法直接安装'}
-        footer={<a className="foot-link" href={buildUrl({ r: pinned ? release.id : null, platform: 'ios' })}>返回主安装页</a>}
+        meta={udid.bound ? t('mobile.waitingBoundMeta') : t('mobile.waitingUnavailableMeta')}
+        footer={<a className="foot-link" href={buildUrl({ r: pinned ? release.id : null, platform: 'ios' })}>{t('mobile.backToMain')}</a>}
       >
         {needsReg ? <IOSStepper phase="waiting" /> : null}
         <div className="status-pill status-pill--warn" role="status" aria-live="polite">
           <span className="dot-beacon"><span className="dot" /><span className="beacon-ring" /></span>
-          <span>正在等待重签完成，页面会自动刷新</span>
+          <span>{t('mobile.waitingResignPill')}</span>
         </div>
         <button type="button" className="cta cta--primary cta--wide cta-sheen" onClick={() => refreshWithProgress(500)} disabled={progress || udid.checking}>
           <Icon name="refresh" size={16} />
-          <span>{progress || udid.checking ? '正在检查…' : '立即重新检查'}</span>
+          <span>{progress || udid.checking ? t('mobile.checking') : t('mobile.recheckNow')}</span>
         </button>
       </StateBody>
     )
   } else {
     const isDone = (!isAndroid && phase === 'done') || (isAndroid && started)
     const statusText = officeOnly && release.uploading
-      ? '新版本同步公网中，当前仅办公室网络可安装'
+      ? t('mobile.officeOnlyStatus')
       : isAndroid
-        ? (started ? '下载完成后点击通知栏安装包即可安装' : '')
+        ? (started ? t('mobile.androidDownloadStatus') : '')
         : phase === 'profile'
-          ? '前往「设置」→ 已下载描述文件 → 安装'
+          ? t('mobile.profileStepStatus')
           : phase === 'done'
-            ? '已下发至系统，返回主屏幕查看安装进度'
+            ? t('mobile.iosDoneStatus')
             : ''
     const statusTone = officeOnly && release.uploading ? 'warn' : isAndroid || phase === 'done' ? 'ready' : phase === 'profile' ? 'signal' : 'muted'
     const ctaLabel = probingLAN
-      ? '正在选择最快线路…'
+      ? t('mobile.probingFastest')
       : isAndroid
-        ? (started ? '已开始下载' : '下载安装包')
+        ? (started ? t('mobile.startedDownload') : t('mobile.downloadPackage'))
         : phase === 'unbound'
-          ? (checkingReg ? '正在识别设备…' : '登记此设备')
+          ? (checkingReg ? t('mobile.identifyingDevice') : t('mobile.enrollDevice'))
           : phase === 'profile'
-            ? (progress ? '正在检查状态…' : '我已安装描述文件')
+            ? (progress ? t('mobile.checkingStatus') : t('mobile.profileInstalledBtn'))
             : phase === 'done'
-              ? '已发起安装'
+              ? t('mobile.installDispatched')
               : canInstall
-                ? (preparedLAN === null ? '安装应用' : '继续安装')
-                : '暂不可安装'
+                ? (preparedLAN === null ? t('mobile.installApp') : t('mobile.continueInstall'))
+                : t('mobile.notInstallable')
     const ctaClass = joinClasses(
       'cta',
       isDone && 'cta--done',
@@ -375,7 +375,7 @@ export function MobilePage({
       ((!isAndroid && (phase === 'unbound' || (phase === 'ready' && canInstall))) || (isAndroid && !started)) && 'cta--primary cta-sheen',
       probingLAN && 'cta--probing',
     )
-    const subLabel = isAndroid && started ? '重新下载' : phase === 'profile' ? '重新下载描述文件' : phase === 'done' ? '重新发起安装' : ''
+    const subLabel = isAndroid && started ? t('mobile.redownload') : phase === 'profile' ? t('mobile.redownloadProfile') : phase === 'done' ? t('mobile.retryInstall') : ''
 
     async function startDownload() {
       const start = isAndroid ? downloadAndroid : installIOS
@@ -397,7 +397,6 @@ export function MobilePage({
       setProbingLAN(false)
       setOfficeOnly(Boolean(release.uploading && !ticket))
       if (release.uploading && !ticket) return
-      // Some browsers require a fresh tap to open the iOS system installer.
       if (!isAndroid && navigator.userActivation?.isActive !== true) setPreparedLAN(ticket)
       else start(ticket)
     }
@@ -418,9 +417,10 @@ export function MobilePage({
           </span>
           <div className="m-top-right">
             {pinned && latestLinkRelease ? (
-              <a className="latest-pill" href={buildUrl({ r: null })}>最新 v{latestLinkRelease.version} →</a>
+              <a className="latest-pill" href={buildUrl({ r: null })}>{t('mobile.latestPill', { version: latestLinkRelease.version })}</a>
             ) : null}
-            <button type="button" className="icon-btn" onClick={() => setSheet('share')} aria-label="分享与二维码">
+            <LanguageToggle variant="icon" />
+            <button type="button" className="icon-btn" onClick={() => setSheet('share')} aria-label={t('mobile.shareAria')}>
               <Icon name="share" size={18} />
             </button>
           </div>
@@ -431,7 +431,7 @@ export function MobilePage({
           <h1 className="m-app-name">{data.product.name}</h1>
           {data.product.description ? <p className="m-desc">{data.product.description}</p> : null}
           <div className="m-meta-row">
-            {pinned ? <span className="mini-badge mini-badge--signal">固定版本</span> : null}
+            {pinned ? <span className="mini-badge mini-badge--signal">{t('desktop.pinnedVersion')}</span> : null}
             <span className="m-meta">{metaParts.join(' · ')}</span>
           </div>
 
@@ -448,15 +448,14 @@ export function MobilePage({
           ) : null}
 
           <div className="m-action-area">
-            {/* A typed name stays on screen while a newer build is being checked. */}
             {isIOS && phase === 'unbound' && (!checkingReg || deviceName) ? (
               <input
                 className="gate-input gate-input--compact"
                 value={deviceName}
                 onChange={(e) => setDeviceName(e.target.value)}
                 maxLength={64}
-                placeholder="设备备注名（选填，如：张三的 iPhone）"
-                aria-label="设备名称（选填）"
+                placeholder={t('mobile.deviceNamePlaceholder')}
+                aria-label={t('mobile.deviceNameAria')}
                 autoComplete="off"
               />
             ) : null}
@@ -473,7 +472,7 @@ export function MobilePage({
 
             {usedLAN && isDone && !release.uploading ? (
               <button type="button" className="sub-action" onClick={() => (isAndroid ? downloadAndroid() : installIOS())}>
-                改用公网重新下载
+                {t('mobile.switchPublicRedownload')}
               </button>
             ) : subLabel ? (
               <button
@@ -487,29 +486,29 @@ export function MobilePage({
           </div>
         </section>
 
-        <section className="notes-wrap" aria-label="更新内容">
+        <section className="notes-wrap" aria-label={t('mobile.notesAria')}>
           <div className="notes-head-bar">
-            <span className="notes-head-title">更新内容</span>
+            <span className="notes-head-title">{t('desktop.releaseNotes')}</span>
             {release.created_at ? <time className="notes-head-time" dateTime={release.created_at}>{formatReleaseTime(release.created_at)}</time> : null}
           </div>
           <div className="notes-scroll">
             {lines.length > 0 ? (
               <ul className="notes-list">{lines.map((l, i) => <li key={`${i}-${l.slice(0, 12)}`}>{l}</li>)}</ul>
             ) : (
-              <p className="notes-empty">此版本暂无更新说明。</p>
+              <p className="notes-empty">{t('desktop.noReleaseNotes')}</p>
             )}
           </div>
           <div className="notes-fade" aria-hidden="true" />
         </section>
 
-        <nav className="m-foot" aria-label="历史版本与其他平台">
+        <nav className="m-foot" aria-label={t('mobile.footAria')}>
           <button type="button" className="foot-pill" onClick={() => setSheet('history')}>
             <Icon name="clock" size={14} />
-            <span>历史版本 ({variant.releases.length})</span>
+            <span>{t('mobile.footHistory', { count: variant.releases.length })}</span>
           </button>
           <button type="button" className="foot-pill" onClick={() => setSheet('platforms')}>
             <Icon name="layers" size={14} />
-            <span>切换平台 ({data.variants.length})</span>
+            <span>{t('mobile.footPlatforms', { count: data.variants.length })}</span>
           </button>
         </nav>
       </>
