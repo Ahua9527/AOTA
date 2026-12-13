@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from 'react'
 import { flushSync } from 'react-dom'
-import { DesktopPage, mobilePlatformFromQuery } from './components/DesktopPage'
 import { AccessGate } from './components/AccessGate'
+import { DesktopPage, mobilePlatformFromQuery } from './components/DesktopPage'
+import { BrandMark } from './components/Icon'
 import { MobilePage } from './components/MobilePage'
 import { useClientInfo, useMediaQuery } from './hooks'
 import { AccessRequiredError, fetchProduct, unlockProduct } from './lib/api'
@@ -80,12 +81,33 @@ export function App() {
     return () => { ac.abort(); window.clearTimeout(timer); document.removeEventListener('visibilitychange', onVisible) }
   }, [key, uploading])
 
-  if (loading) return <div className="state-panel"><div className="spinner" aria-hidden="true" /><p>正在打开安装页…</p></div>
-  if (gate) return <AccessGate productKey={key} product={gate.product} mode={gate.mode} shareInvalid={shareInvalid} onUnlocked={() => setUnlocks((n) => n + 1)} />
+  if (loading) {
+    return (
+      <div className="state-panel">
+        <div className="ambient-glow" aria-hidden="true" />
+        <div className="spinner" aria-hidden="true" />
+        <p>正在打开安装页…</p>
+      </div>
+    )
+  }
+  if (gate) {
+    return (
+      <AccessGate
+        productKey={key}
+        product={gate.product}
+        mode={gate.mode}
+        shareInvalid={shareInvalid}
+        onUnlocked={() => setUnlocks((n) => n + 1)}
+      />
+    )
+  }
   if (error || !data) {
     return (
       <div className="state-panel state-panel--error">
-        <span className="wordmark">AOTA</span><h1>无法打开此安装页</h1><p>{error || '产品不存在或尚未公开'}</p>
+        <div className="ambient-glow" aria-hidden="true" />
+        <span className="brand-lockup"><BrandMark size={22} /><span className="wordmark">AOTA</span></span>
+        <h1>无法打开此安装页</h1>
+        <p>{error || '产品不存在或尚未公开'}</p>
       </div>
     )
   }
@@ -101,7 +123,10 @@ export function App() {
   if (!release) {
     return (
       <div className="state-panel state-panel--error">
-        <span className="wordmark">AOTA</span><h1>暂无可安装版本</h1><p>此平台还没有发布安装包。</p>
+        <div className="ambient-glow" aria-hidden="true" />
+        <span className="brand-lockup"><BrandMark size={22} /><span className="wordmark">AOTA</span></span>
+        <h1>暂无可安装版本</h1>
+        <p>此平台还没有发布安装包。</p>
       </div>
     )
   }

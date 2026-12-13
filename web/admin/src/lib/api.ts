@@ -1,4 +1,8 @@
-import type { AccessMode, AccessToken, AdminRelease, AdminVariant, BackupResult, BatchRegisterResult, EventItem, IOSDevice, IOSVariantOption, ProductDetail, ProductSummary, ProductWebhook, ReleaseUpdateInput, ShareLink, SigningSecret, SystemSettings, VariantOption, VariantSigning, WebhookKind, WhoAmI } from '../types'
+import type {
+  AccessMode, AccessToken, AdminRelease, AdminVariant, BackupResult, BatchRegisterResult, EventItem,
+  IOSDevice, IOSVariantOption, ManualResignResult, ProductDetail, ProductSummary, ProductWebhook,
+  ReleaseUpdateInput, ShareLink, SigningSecret, SystemSettings, VariantOption, VariantSigning, WebhookKind, WhoAmI,
+} from '../types'
 
 const TOKEN_KEY = 'aota_admin_token'
 export const AUTH_ERROR_EVENT = 'aota:auth-error'
@@ -39,6 +43,9 @@ export function translateApiMessage(message?: string, code?: string): string {
   const raw = message || ''
   if (code === 'PARSE_ERROR' || /parse error/i.test(raw)) return '安装包解析失败，请确认文件完整'
   if (code === 'SIGNING_FAILED') return `签名或公证失败，版本未发布。${raw}`
+  if (code === 'SIGNING_NOT_CONFIGURED') return '此 iOS 平台尚未启用服务端自动签名，请先配置团队 iOS 分发证书或在平台设置中开启签名。'
+  if (code === 'LAN_ONLY') return '此版本仍在从办公室缓存同步到公网，暂只能通过办公室缓存执行重签。'
+  if (code === 'INVALID_PLATFORM') return '仅支持对 iOS 安装包执行服务端重新签名。'
   if (code === 'NOT_NOTARIZED') return '只接受已公证的 macOS 安装包，版本未发布。请用 Developer ID 给 dmg / pkg / App 本身签名，提交公证并装订（xcrun notarytool submit --wait，再 xcrun stapler staple）后重新上传，或在后台为这个平台开启自动签名公证。如果确认已公证，可能是暂时连不上 Apple，请重试。'
   if (code === 'WEBHOOK_FAILED') return `测试消息发送失败：${raw}`
   if (code === 'SECRET_KEY_MISSING') return '服务器没有设置 AOTA_SECRET_KEY，无法保存签名材料'
@@ -81,6 +88,7 @@ export const createVariant = (pid: string, input: Partial<AdminVariant> & { plat
 export const updateVariant = (id: string, input: Partial<AdminVariant>) => jsonReq<{ variant: AdminVariant }>(`/admin/api/variants/${enc(id)}`, 'PUT', input)
 export const deleteVariant = (id: string) => jsonReq<void>(`/admin/api/variants/${enc(id)}`, 'DELETE')
 export const updateRelease = (id: string, input: ReleaseUpdateInput) => jsonReq<{ release: AdminRelease }>(`/admin/api/releases/${enc(id)}`, 'PUT', input)
+export const resignRelease = (id: string, input?: { no_lan_cache?: boolean }) => jsonReq<ManualResignResult>(`/admin/api/releases/${enc(id)}/resign`, 'POST', input)
 export const deleteRelease = (id: string) => jsonReq<void>(`/admin/api/releases/${enc(id)}`, 'DELETE')
 export const getProductWebhook = (pid: string) => api<ProductWebhook>(`/admin/api/products/${enc(pid)}/webhook`)
 export const saveProductWebhook = (pid: string, input: { kind: WebhookKind; url?: string; secret?: string }) => jsonReq<ProductWebhook>(`/admin/api/products/${enc(pid)}/webhook`, 'PUT', input)
@@ -90,7 +98,11 @@ export const createShareLink = (pid: string, input: { days: number; label?: stri
 export const deleteShareLink = (pid: string, id: string) => jsonReq<void>(`/admin/api/products/${enc(pid)}/share-links/${enc(id)}`, 'DELETE')
 export const testProductWebhook = (pid: string) => jsonReq<{ sent: boolean }>(`/admin/api/products/${enc(pid)}/webhook/test`, 'POST')
 
-export interface ParseResult { app_name?: string; bundle_id?: string; package_name?: string; version?: string; version_name?: string; build?: string | number; version_code?: number; min_os?: string; min_sdk?: string; platform?: string }
+export interface ParseResult {
+  app_name?: string; bundle_id?: string; package_name?: string; version?: string; version_name?: string
+  build?: string | number; version_code?: number; min_os?: string; min_sdk?: string; platform?: string
+}
+
 // File uploads go to the upload domain from system settings when one is set.
 async function uploadBase(): Promise<string> {
   const d = ((await api<{ upload_domain?: string }>('/admin/api/upload-config')).upload_domain || '').trim().replace(/\/+$/, '')
