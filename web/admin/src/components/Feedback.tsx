@@ -6,6 +6,7 @@ import { Toaster, toast } from 'sonner'
 import { useTranslation } from 'react-i18next'
 import { Icon } from './Icon'
 import { joinClasses } from '../lib/format'
+import { useTheme } from '../lib/theme'
 
 interface ConfirmOptions {
   title: string
@@ -29,6 +30,7 @@ export function useFeedback(): FeedbackValue {
 
 export function FeedbackProvider({ children }: { children: ReactNode }) {
   const { t } = useTranslation()
+  const { resolved } = useTheme()
   const [confirmOpt, setConfirmOpt] = useState<ConfirmOptions | null>(null)
   const resolverRef = useRef<((v: boolean) => void) | null>(null)
 
@@ -56,6 +58,7 @@ export function FeedbackProvider({ children }: { children: ReactNode }) {
         {children}
 
         <Toaster
+          theme={resolved}
           position="bottom-right"
           toastOptions={{
             className: 'aota-toast',

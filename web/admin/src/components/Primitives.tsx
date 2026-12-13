@@ -13,6 +13,7 @@ import { CheckDrawIcon, Icon, type IconName } from './Icon'
 import { getLocale, setLocale, type Locale } from '../i18n'
 import { copyText } from '../lib/api'
 import { joinClasses } from '../lib/format'
+import { useTheme, type ThemeMode } from '../lib/theme'
 
 /**
  * Continuous sliding pill segmented control powered by Radix Tabs.
@@ -196,6 +197,163 @@ export function LanguageMenu({ compact = false }: { compact?: boolean }) {
         </DropdownMenu.Content>
       </DropdownMenu.Portal>
     </DropdownMenu.Root>
+  )
+}
+
+/** Compact theme dropdown menu for standalone screens such as Login. */
+export function ThemeMenu({ compact = false }: { compact?: boolean }) {
+  const { t } = useTranslation()
+  const { mode, resolved, setMode } = useTheme()
+
+  return (
+    <DropdownMenu.Root>
+      <DropdownMenu.Trigger asChild>
+        <button
+          type="button"
+          className={joinClasses('btn btn--soft btn--sm lang-btn', compact && 'lang-btn--compact')}
+          aria-label={t('common.appearance')}
+        >
+          <Icon name={resolved === 'dark' ? 'moon' : 'sun'} size={14} />
+        </button>
+      </DropdownMenu.Trigger>
+      <DropdownMenu.Portal>
+        <DropdownMenu.Content className="radix-menu-content" align="end" sideOffset={6}>
+          <DropdownMenu.RadioGroup value={mode} onValueChange={(v) => setMode(v as ThemeMode)}>
+            <DropdownMenu.RadioItem value="system" className="radix-menu-item">
+              <span className="radix-menu-item-lead"><Icon name="monitor" size={14} /><span>{t('common.themeSystem')}</span></span>
+              <DropdownMenu.ItemIndicator className="radix-menu-check"><Icon name="check" size={14} /></DropdownMenu.ItemIndicator>
+            </DropdownMenu.RadioItem>
+            <DropdownMenu.RadioItem value="light" className="radix-menu-item">
+              <span className="radix-menu-item-lead"><Icon name="sun" size={14} /><span>{t('common.themeLight')}</span></span>
+              <DropdownMenu.ItemIndicator className="radix-menu-check"><Icon name="check" size={14} /></DropdownMenu.ItemIndicator>
+            </DropdownMenu.RadioItem>
+            <DropdownMenu.RadioItem value="dark" className="radix-menu-item">
+              <span className="radix-menu-item-lead"><Icon name="moon" size={14} /><span>{t('common.themeDark')}</span></span>
+              <DropdownMenu.ItemIndicator className="radix-menu-check"><Icon name="check" size={14} /></DropdownMenu.ItemIndicator>
+            </DropdownMenu.RadioItem>
+          </DropdownMenu.RadioGroup>
+        </DropdownMenu.Content>
+      </DropdownMenu.Portal>
+    </DropdownMenu.Root>
+  )
+}
+
+/**
+ * Integrated sidebar footer account menu: Language + Appearance (Light/Dark/System) + Sign Out.
+ */
+export function AccountMenu({
+  displayName, roleLabel, avatarText, onLogout,
+}: {
+  displayName: string
+  roleLabel: string
+  avatarText: string
+  onLogout: () => void
+}) {
+  const { t, i18n } = useTranslation()
+  const currentLocale: Locale = i18n.language === 'en' ? 'en' : getLocale()
+  const { mode, setMode } = useTheme()
+
+  return (
+    <DropdownMenu.Root>
+      <DropdownMenu.Trigger asChild>
+        <button type="button" className="rail-account" aria-label={displayName}>
+          <span className="rail-account-avatar" aria-hidden="true">{avatarText}</span>
+          <span className="rail-account-meta">
+            <span className="rail-account-name">{displayName}</span>
+            <span className="rail-account-role">{roleLabel}</span>
+          </span>
+          <Icon name="chevrons-up-down" size={14} className="rail-account-caret" />
+        </button>
+      </DropdownMenu.Trigger>
+      <DropdownMenu.Portal>
+        <DropdownMenu.Content className="radix-menu-content account-menu-content" side="top" align="start" sideOffset={8}>
+          <div className="account-menu-head">
+            <span className="account-menu-name">{displayName}</span>
+            <span className="account-menu-role">{roleLabel}</span>
+          </div>
+          <DropdownMenu.Separator className="radix-menu-sep" />
+
+          <DropdownMenu.Label className="radix-menu-label">{t('common.language')}</DropdownMenu.Label>
+          <DropdownMenu.RadioGroup value={currentLocale} onValueChange={(v) => setLocale(v as Locale)}>
+            <DropdownMenu.RadioItem value="zh-CN" className="radix-menu-item">
+              <span className="radix-menu-item-lead"><Icon name="globe" size={14} /><span>{t('common.langZh')}</span></span>
+              <DropdownMenu.ItemIndicator className="radix-menu-check"><Icon name="check" size={14} /></DropdownMenu.ItemIndicator>
+            </DropdownMenu.RadioItem>
+            <DropdownMenu.RadioItem value="en" className="radix-menu-item">
+              <span className="radix-menu-item-lead"><Icon name="globe" size={14} /><span>{t('common.langEn')}</span></span>
+              <DropdownMenu.ItemIndicator className="radix-menu-check"><Icon name="check" size={14} /></DropdownMenu.ItemIndicator>
+            </DropdownMenu.RadioItem>
+          </DropdownMenu.RadioGroup>
+
+          <DropdownMenu.Separator className="radix-menu-sep" />
+
+          <DropdownMenu.Label className="radix-menu-label">{t('common.appearance')}</DropdownMenu.Label>
+          <DropdownMenu.RadioGroup value={mode} onValueChange={(v) => setMode(v as ThemeMode)}>
+            <DropdownMenu.RadioItem value="system" className="radix-menu-item">
+              <span className="radix-menu-item-lead"><Icon name="monitor" size={14} /><span>{t('common.themeSystem')}</span></span>
+              <DropdownMenu.ItemIndicator className="radix-menu-check"><Icon name="check" size={14} /></DropdownMenu.ItemIndicator>
+            </DropdownMenu.RadioItem>
+            <DropdownMenu.RadioItem value="light" className="radix-menu-item">
+              <span className="radix-menu-item-lead"><Icon name="sun" size={14} /><span>{t('common.themeLight')}</span></span>
+              <DropdownMenu.ItemIndicator className="radix-menu-check"><Icon name="check" size={14} /></DropdownMenu.ItemIndicator>
+            </DropdownMenu.RadioItem>
+            <DropdownMenu.RadioItem value="dark" className="radix-menu-item">
+              <span className="radix-menu-item-lead"><Icon name="moon" size={14} /><span>{t('common.themeDark')}</span></span>
+              <DropdownMenu.ItemIndicator className="radix-menu-check"><Icon name="check" size={14} /></DropdownMenu.ItemIndicator>
+            </DropdownMenu.RadioItem>
+          </DropdownMenu.RadioGroup>
+
+          <DropdownMenu.Separator className="radix-menu-sep" />
+
+          <DropdownMenu.Item className="radix-menu-item radix-menu-item--danger" onSelect={onLogout}>
+            <span className="radix-menu-item-lead"><Icon name="logout" size={14} /><span>{t('nav.logout')}</span></span>
+          </DropdownMenu.Item>
+        </DropdownMenu.Content>
+      </DropdownMenu.Portal>
+    </DropdownMenu.Root>
+  )
+}
+
+/** Clickable URL field that copies its own URL on click with inline morph feedback. */
+export function ClickToCopyUrl({
+  value, onFailed,
+}: {
+  value: string
+  onFailed?: () => void
+}) {
+  const { t } = useTranslation()
+  const [copied, setCopied] = useState(false)
+  const timerRef = useRef<number | null>(null)
+
+  useEffect(() => () => { if (timerRef.current) window.clearTimeout(timerRef.current) }, [])
+
+  async function handleCopy() {
+    if (!value) return
+    const ok = await copyText(value)
+    if (ok) {
+      setCopied(true)
+      if (timerRef.current) window.clearTimeout(timerRef.current)
+      timerRef.current = window.setTimeout(() => setCopied(false), 1800)
+    } else {
+      onFailed?.()
+    }
+  }
+
+  return (
+    <Tooltip content={copied ? t('common.copied') : t('workbench.clickToCopyUrl')}>
+      <button
+        type="button"
+        onClick={() => void handleCopy()}
+        className={joinClasses('url-code-btn', copied && 'url-code-btn--done')}
+        aria-label={t('workbench.clickToCopyUrl')}
+      >
+        <code className="url-code-btn-text">{value}</code>
+        <span className="url-code-btn-badge">
+          {copied ? <CheckDrawIcon size={13} /> : <Icon name="copy" size={13} />}
+          <span>{copied ? t('common.copied') : t('common.copy')}</span>
+        </span>
+      </button>
+    </Tooltip>
   )
 }
 

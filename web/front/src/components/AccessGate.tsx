@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next'
 import { AppIcon } from './AppIcon'
 import { BrandMark, Icon } from './Icon'
 import { LanguageToggle } from './LanguageToggle'
+import { ThemeToggle } from './ThemeToggle'
 import { unlockProduct } from '../lib/api'
 import { joinClasses } from '../lib/format'
 import type { AccessMode, ProductInfo } from '../types'
@@ -55,6 +56,7 @@ export function AccessGate({
             <Icon name="lock" size={12} />
             <span>{t('gate.protectedBadge')}</span>
           </span>
+          <ThemeToggle variant="icon" />
           <LanguageToggle variant="icon" />
         </div>
       </header>

@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next'
 import { Icon } from './Icon'
 import { getLocale, setLocale } from '../i18n'
 import { navigate } from '../lib/router'
+import { useTheme } from '../lib/theme'
 import type { ProductSummary } from '../types'
 
 export function CommandPalette({
@@ -16,7 +17,9 @@ export function CommandPalette({
   onLogout: () => void
 }) {
   const { t, i18n } = useTranslation()
+  const { resolved, setMode } = useTheme()
   const nextLocale = (i18n.language === 'en' ? 'en' : getLocale()) === 'en' ? 'zh-CN' : 'en'
+  const nextTheme = resolved === 'dark' ? 'light' : 'dark'
 
   const run = (fn: () => void) => {
     onClose()
@@ -130,7 +133,7 @@ export function CommandPalette({
                 <span className="palette-row-icon"><Icon name="box" size={15} /></span>
                 <span className="palette-row-label">{p.name}</span>
                 <span className="palette-row-hint">
-                  /products/{p.slug}{p.latest_version ? ` · v${p.latest_version}` : ''}
+                  {p.latest_version ? `v${p.latest_version}` : (p.published ? t('library.filterPublished') : t('library.filterDraft'))}
                 </span>
               </Command.Item>
             ))}
@@ -138,6 +141,15 @@ export function CommandPalette({
         ) : null}
 
         <Command.Group heading={t('palette.groupAccount')} className="palette-group">
+          <Command.Item
+            value={`${t('palette.switchTheme')} theme dark light appearance mode`}
+            className="palette-row"
+            onSelect={() => run(() => setMode(nextTheme))}
+          >
+            <span className="palette-row-icon"><Icon name={resolved === 'dark' ? 'sun' : 'moon'} size={15} /></span>
+            <span className="palette-row-label">{resolved === 'dark' ? t('palette.switchToLight') : t('palette.switchToDark')}</span>
+            <span className="palette-row-hint">{resolved === 'dark' ? t('common.themeDark') : t('common.themeLight')}</span>
+          </Command.Item>
           <Command.Item
             value={`${t('palette.switchLang')} language locale english chinese`}
             className="palette-row"

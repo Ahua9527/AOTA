@@ -4,7 +4,7 @@ import { CommandPalette } from './components/CommandPalette'
 import { CreateProductModal } from './components/CreateProductModal'
 import { FeedbackProvider } from './components/Feedback'
 import { BrandMark, Icon, type IconName } from './components/Icon'
-import { LanguageMenu, Tooltip } from './components/Primitives'
+import { AccountMenu, Tooltip } from './components/Primitives'
 import { AUTH_ERROR_EVENT, clearToken, getToken, listIOSDevices, listProducts, whoAmI } from './lib/api'
 import { glyphColor, joinClasses } from './lib/format'
 import { navigate, parseRoute, useHashRoute } from './lib/router'
@@ -122,11 +122,6 @@ export function App() {
       : `${viewTitles[route.name] || t('nav.adminTitle')} · AOTA`
   }, [authed, activeProduct, route.name, viewTitles, t])
 
-  const installHref = useMemo(() => {
-    const target = activeProduct || products.find((p) => p.published) || products[0]
-    return target ? `${window.location.origin}/products/${target.slug}` : ''
-  }, [activeProduct, products])
-
   const whoDisplay = isAdmin ? t('nav.adminUser') : (whoName || t('nav.roleMember'))
 
   if (!authed) {
@@ -234,18 +229,12 @@ export function App() {
           </div>
 
           <div className="rail-foot">
-            <div className="rail-account">
-              <span className="rail-account-avatar" aria-hidden="true">{isAdmin ? 'A' : (whoDisplay.slice(0, 1).toUpperCase() || 'M')}</span>
-              <div className="rail-account-meta">
-                <span className="rail-account-name">{whoDisplay || t('nav.signedIn')}</span>
-                <span className="rail-account-role">{isAdmin ? t('nav.roleAdmin') : t('nav.roleMember')}</span>
-              </div>
-              <Tooltip content={t('nav.logout')}>
-                <button type="button" className="rail-logout" onClick={() => logout('')} aria-label={t('nav.logout')}>
-                  <Icon name="logout" size={15} />
-                </button>
-              </Tooltip>
-            </div>
+            <AccountMenu
+              displayName={whoDisplay || t('nav.signedIn')}
+              roleLabel={isAdmin ? t('nav.roleAdmin') : t('nav.roleMember')}
+              avatarText={isAdmin ? 'A' : (whoDisplay.slice(0, 1).toUpperCase() || 'M')}
+              onLogout={() => logout('')}
+            />
           </div>
         </aside>
 
@@ -281,13 +270,6 @@ export function App() {
             </button>
 
             <div className="topbar-right">
-              <LanguageMenu compact />
-              {installHref ? (
-                <a className="btn btn--soft btn--sm topbar-install-btn" href={installHref} target="_blank" rel="noreferrer">
-                  <span>{t('nav.installPage')}</span>
-                  <Icon name="external" size={13} />
-                </a>
-              ) : null}
               <button type="button" className="btn btn--primary btn--sm cta-sheen" onClick={() => setCreatingProduct(true)}>
                 <Icon name="plus" size={14} />
                 <span>{t('nav.newProduct')}</span>

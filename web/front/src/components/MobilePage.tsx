@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next'
 import { AppIcon } from './AppIcon'
 import { BrandMark, CheckDrawIcon, Icon, PlatformIcon } from './Icon'
 import { LanguageToggle } from './LanguageToggle'
+import { ThemeToggle } from './ThemeToggle'
 import { Sheet } from './Sheet'
 import { markProfileStarted, profileStartedRecently, useQrCode, useUdidStatus } from '../hooks'
 import { copyText, lanLink, postEvent, probeLAN, triggerDownload } from '../lib/api'
@@ -419,6 +420,7 @@ export function MobilePage({
             {pinned && latestLinkRelease ? (
               <a className="latest-pill" href={buildUrl({ r: null })}>{t('mobile.latestPill', { version: latestLinkRelease.version })}</a>
             ) : null}
+            <ThemeToggle variant="icon" />
             <LanguageToggle variant="icon" />
             <button type="button" className="icon-btn" onClick={() => setSheet('share')} aria-label={t('mobile.shareAria')}>
               <Icon name="share" size={18} />

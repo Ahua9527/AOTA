@@ -1,7 +1,7 @@
 import { useRef, useState, type FormEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import { BrandMark, Icon } from '../components/Icon'
-import { LanguageMenu } from '../components/Primitives'
+import { LanguageMenu, ThemeMenu } from '../components/Primitives'
 import { ApiError, setToken, verifyToken } from '../lib/api'
 import { joinClasses } from '../lib/format'
 
@@ -63,6 +63,7 @@ export function LoginPage({ onLogin, notice }: { onLogin: () => void; notice?: s
         </div>
         <div className="login-top-right">
           <span className="login-top-badge">{t('login.badge')}</span>
+          <ThemeMenu compact />
           <LanguageMenu compact />
         </div>
       </header>
