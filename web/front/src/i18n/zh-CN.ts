@@ -2,6 +2,8 @@ const zhCN = {
   common: {
     close: '关闭',
     language: '语言',
+    switchToDark: '切换深色模式',
+    switchToLight: '切换浅色模式',
     uploading: '同步中',
     universal: '通用架构',
     download: '下载',

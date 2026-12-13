@@ -160,7 +160,6 @@ export function LibraryPage({
                     </span>
                     <span className="prod-names">
                       <span className="prod-name">{p.name}</span>
-                      <span className="prod-slug">/products/{p.slug}</span>
                     </span>
                   </a>
                   <StatusPill tone={p.published ? 'ready' : 'muted'} label={p.published ? t('library.filterPublished') : t('library.filterDraft')} />

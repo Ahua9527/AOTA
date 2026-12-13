@@ -1,6 +1,7 @@
 import {
   AlertTriangle, ArrowUpRight, Check, ChevronRight, Clock, Copy, Download, Eye, EyeOff,
-  Globe, Layers, Lock, Monitor, RefreshCw, Share, ShieldCheck, Terminal, X, type LucideIcon,
+  Globe, Layers, Lock, Monitor, Moon, RefreshCw, Share, ShieldCheck, Sun, Terminal, X,
+  type LucideIcon,
 } from 'lucide-react'
 import type { Platform } from '../types'
 
@@ -8,6 +9,7 @@ export type IconName =
   | 'share' | 'download' | 'check' | 'safari' | 'chevron' | 'copy' | 'lock' | 'shield'
   | 'clock' | 'external' | 'refresh' | 'alert' | 'x' | 'eye' | 'eye-off' | 'layers'
   | 'apple' | 'android' | 'macos' | 'windows' | 'linux' | 'arrow-up-right' | 'globe'
+  | 'sun' | 'moon'
 
 const LUCIDE_MAP: Partial<Record<IconName, LucideIcon>> = {
   share: Share,
@@ -30,6 +32,8 @@ const LUCIDE_MAP: Partial<Record<IconName, LucideIcon>> = {
   linux: Terminal,
   'arrow-up-right': ArrowUpRight,
   globe: Globe,
+  sun: Sun,
+  moon: Moon,
 }
 
 const OS_PATHS: Record<'apple' | 'android' | 'windows', { d: string; sw?: number }> = {
@@ -68,7 +72,7 @@ export function BrandMark({ size = 21 }: { size?: number }) {
   return (
     <svg width={size} height={size} viewBox="0 0 28 28" fill="none" aria-hidden="true" className="brand-mark-svg">
       <rect x="1.5" y="1.5" width="25" height="25" rx="7.5" fill="currentColor" />
-      <path d="M14 6.8 20.6 20.5h-3.1l-1.35-3.05h-4.3L10.5 20.5H7.4L14 6.8Zm1.15 8.2L14 12.15 12.85 15h2.3Z" fill="#ffffff" />
+      <path d="M14 6.8 20.6 20.5h-3.1l-1.35-3.05h-4.3L10.5 20.5H7.4L14 6.8Zm1.15 8.2L14 12.15 12.85 15h2.3Z" fill="var(--brand-mark-cutout, #ffffff)" />
     </svg>
   )
 }

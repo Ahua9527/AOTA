@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next'
 import { AppIcon } from './AppIcon'
 import { BrandMark, CheckDrawIcon, Icon, PlatformIcon } from './Icon'
 import { LanguageToggle } from './LanguageToggle'
+import { ThemeToggle } from './ThemeToggle'
 import { useQrCode } from '../hooks'
 import { copyText, lanLink, postEvent, probeLAN, triggerDownload } from '../lib/api'
 import { archLabel, isAppleSiliconArch, isIntelArch, pickVariant, variantMatchesArch, type ClientInfo } from '../lib/platform'
@@ -216,6 +217,7 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
             <span className="d-wordmark">AOTA</span>
           </a>
           <nav className="d-nav" aria-label={t('desktop.navAria')}>
+            <ThemeToggle variant="pill" />
             <LanguageToggle variant="pill" />
             <button
               type="button"

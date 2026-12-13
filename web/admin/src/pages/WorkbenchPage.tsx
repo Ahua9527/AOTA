@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type
 import { useTranslation } from 'react-i18next'
 import { Field, Modal, useFeedback } from '../components/Feedback'
 import { Icon, PlatformIcon } from '../components/Icon'
-import { CopyButton, EmptyState, QrCodeImage, SegmentedControl, SelectField, SpecularCard, StatusPill, Switch, Tooltip } from '../components/Primitives'
+import { ClickToCopyUrl, CopyButton, EmptyState, QrCodeImage, SegmentedControl, SelectField, SpecularCard, StatusPill, Switch, Tooltip, type SelectOption } from '../components/Primitives'
 import {
   copyText, createShareLink, createVariant, deleteProduct, deleteProductWebhook, deleteRelease, deleteShareLink,
   deleteVariant, getProduct, getProductWebhook, getVariantSigning, listShareLinks, parseApp, resignRelease,
@@ -27,6 +27,60 @@ const PLATFORM_DEFAULTS: Record<Platform, { arch: string; installer: string; min
   macos: { arch: 'arm64', installer: 'dmg', minOS: '14.0', accept: '.dmg,.pkg,.zip' },
   windows: { arch: 'x64', installer: 'msi', minOS: '11', accept: '.exe,.msi,.zip' },
   linux: { arch: 'x64', installer: 'deb', minOS: '', accept: '.deb,.rpm,.AppImage,.tar.gz,.zip' },
+}
+const PLATFORM_ARCH_OPTIONS: Record<Platform, SelectOption[]> = {
+  ios: [
+    { value: 'arm64', label: 'ARM64' },
+    { value: 'universal', label: 'Universal' },
+  ],
+  android: [
+    { value: 'arm64', label: 'ARM64 (v8a)' },
+    { value: 'universal', label: 'Universal' },
+    { value: 'armeabi-v7a', label: 'ARMv7 (v7a)' },
+    { value: 'x86_64', label: 'x86_64' },
+  ],
+  macos: [
+    { value: 'arm64', label: 'Apple Silicon' },
+    { value: 'x64', label: 'Intel (x64)' },
+    { value: 'universal', label: 'Universal' },
+  ],
+  windows: [
+    { value: 'x64', label: 'x64 (64-bit)' },
+    { value: 'arm64', label: 'ARM64' },
+    { value: 'x86', label: 'x86 (32-bit)' },
+  ],
+  linux: [
+    { value: 'x64', label: 'x64 (amd64)' },
+    { value: 'arm64', label: 'ARM64 (aarch64)' },
+    { value: 'universal', label: 'Universal' },
+  ],
+}
+const PLATFORM_INSTALLER_OPTIONS: Record<Platform, SelectOption[]> = {
+  ios: [{ value: 'ipa', label: '.ipa' }],
+  android: [{ value: 'apk', label: '.apk' }],
+  macos: [
+    { value: 'dmg', label: '.dmg' },
+    { value: 'pkg', label: '.pkg' },
+    { value: 'zip', label: '.zip' },
+  ],
+  windows: [
+    { value: 'msi', label: '.msi' },
+    { value: 'exe', label: '.exe' },
+    { value: 'zip', label: '.zip' },
+  ],
+  linux: [
+    { value: 'deb', label: '.deb' },
+    { value: 'rpm', label: '.rpm' },
+    { value: 'AppImage', label: '.AppImage' },
+    { value: 'tar.gz', label: '.tar.gz' },
+    { value: 'zip', label: '.zip' },
+  ],
+}
+const RELEASE_CHANNEL_KEYS = ['', 'stable', 'rc', 'beta', 'alpha', 'canary', 'nightly'] as const
+const withCurrentOption = (options: SelectOption[], current: string, formatFallback?: (v: string) => string): SelectOption[] => {
+  const val = current.trim()
+  if (!val || options.some((o) => o.value === val)) return options
+  return [...options, { value: val, label: formatFallback ? formatFallback(val) : val }]
 }
 const SHARE_DAYS = [1, 7, 30]
 
@@ -169,23 +223,23 @@ export function WorkbenchPage({ productID, isAdmin, onChanged }: { productID: st
                 ) : null}
               </div>
               {product.description ? <p className="wb-desc">{product.description}</p> : null}
-              <div className="wb-meta-line">
-                <code>/products/{product.slug}</code>
-                {detail.usage ? (
-                  <>
-                    <span className="meta-dot" aria-hidden="true" />
-                    <span>{formatBytes(detail.usage.size_bytes) || '0 B'}</span>
-                    <span className="meta-dot" aria-hidden="true" />
-                    <span>{t('workbench.releaseCount', { count: detail.usage.release_count })}</span>
-                  </>
-                ) : null}
-                {product.retain_releases ? (
-                  <>
-                    <span className="meta-dot" aria-hidden="true" />
-                    <span>{t('workbench.retainLabel', { count: product.retain_releases })}</span>
-                  </>
-                ) : null}
-              </div>
+              {(detail.usage || product.retain_releases) ? (
+                <div className="wb-meta-line">
+                  {detail.usage ? (
+                    <>
+                      <span>{formatBytes(detail.usage.size_bytes) || '0 B'}</span>
+                      <span className="meta-dot" aria-hidden="true" />
+                      <span>{t('workbench.releaseCount', { count: detail.usage.release_count })}</span>
+                    </>
+                  ) : null}
+                  {product.retain_releases ? (
+                    <>
+                      {detail.usage ? <span className="meta-dot" aria-hidden="true" /> : null}
+                      <span>{t('workbench.retainLabel', { count: product.retain_releases })}</span>
+                    </>
+                  ) : null}
+                </div>
+              ) : null}
             </div>
           </div>
 
@@ -726,9 +780,8 @@ function DistributionTab({
           <QrCodeImage value={installUrl} size={132} alt={t('library.qrImgAlt', { name: product.name })} />
           <div className="install-entry-copy">
             <span className="drawer-label">{t('workbench.publicUrlLabel')}</span>
-            <code className="url-code url-code--left">{installUrl}</code>
+            <ClickToCopyUrl value={installUrl} onFailed={() => notify(t('common.copyFailed'), 'danger')} />
             <div className="row-actions">
-              <CopyButton value={installUrl} label={t('library.copyLink')} copiedLabel={t('common.copied')} variant="primary" size="sm" />
               <a className="btn btn--soft btn--sm" href={installUrl} target="_blank" rel="noreferrer">
                 <span>{t('workbench.previewBtn')}</span>
                 <Icon name="external" size={13} />
@@ -1040,13 +1093,28 @@ function EditReleaseModal({
     }
   }
 
+  const channelOptions = withCurrentOption(
+    RELEASE_CHANNEL_KEYS.map((k) => ({
+      value: k,
+      label: k === '' ? t('workbench.channelNone') : t(`workbench.channel_${k}` as never),
+    })),
+    channel,
+  )
+
   return (
     <Modal title={t('workbench.editReleaseTitle', { label: releaseLabel(release.version, release.build) })} subtitle={t('workbench.editReleaseSub')} onClose={() => { if (!saving) onClose() }} size="wide">
       <form className="form-stack" onSubmit={submit}>
         <div className="field-row">
-          <Field label={t('workbench.channelLabel')}>
-            <input className="input" value={channel} onChange={(e) => setChannel(e.target.value)} placeholder={t('workbench.channelPlaceholder')} disabled={saving} />
-          </Field>
+          <div className="field">
+            <span className="field-label-text">{t('workbench.channelLabel')}</span>
+            <SelectField
+              value={channel}
+              onChange={setChannel}
+              options={channelOptions}
+              disabled={saving}
+              ariaLabel={t('workbench.channelLabel')}
+            />
+          </div>
           <Field label={t('workbench.minOSLabel')}>
             <input className="input" value={minOS} onChange={(e) => setMinOS(e.target.value)} placeholder={t('workbench.minOSPlaceholder')} disabled={saving} />
           </Field>
@@ -1178,6 +1246,13 @@ function VariantModal({
     }
   }
 
+  const archOptions = withCurrentOption(PLATFORM_ARCH_OPTIONS[f.platform], f.arch)
+  const installerOptions = withCurrentOption(
+    PLATFORM_INSTALLER_OPTIONS[f.platform],
+    f.installer.replace(/^\./, ''),
+    (v) => `.${v}`,
+  )
+
   return (
     <Modal title={variant ? t('workbench.editVariantTitle') : t('workbench.addVariantTitle')} onClose={() => { if (!saving) onClose() }}>
       <form className="form-stack" onSubmit={submit}>
@@ -1192,8 +1267,26 @@ function VariantModal({
           />
         </div>
         <div className="field-row">
-          <Field label={t('workbench.archLabel')}><input className="input" value={f.arch} onChange={(e) => setF({ ...f, arch: e.target.value })} placeholder="arm64 / x64" /></Field>
-          <Field label={t('workbench.installerLabel')}><input className="input" value={f.installer} onChange={(e) => setF({ ...f, installer: e.target.value })} placeholder="ipa / dmg" /></Field>
+          <div className="field">
+            <span className="field-label-text">{t('workbench.archLabel')}</span>
+            <SelectField
+              value={f.arch}
+              onChange={(arch) => setF({ ...f, arch })}
+              options={archOptions}
+              disabled={saving}
+              ariaLabel={t('workbench.archLabel')}
+            />
+          </div>
+          <div className="field">
+            <span className="field-label-text">{t('workbench.installerLabel')}</span>
+            <SelectField
+              value={f.installer.replace(/^\./, '')}
+              onChange={(installer) => setF({ ...f, installer })}
+              options={installerOptions}
+              disabled={saving}
+              ariaLabel={t('workbench.installerLabel')}
+            />
+          </div>
         </div>
         <div className="field-row">
           <Field label={t('workbench.minOSFieldLabel')}><input className="input" value={f.minOS} onChange={(e) => setF({ ...f, minOS: e.target.value })} placeholder="17.0" /></Field>
@@ -1227,6 +1320,7 @@ function PublishPanel({
   const [file, setFile] = useState<File | null>(null)
   const [version, setVersion] = useState('')
   const [build, setBuild] = useState('')
+  const [channel, setChannel] = useState('')
   const [changelog, setChangelog] = useState('')
   const [parsing, setParsing] = useState(false)
   const [parseNote, setParseNote] = useState('')
@@ -1268,6 +1362,7 @@ function PublishPanel({
     form.append('app_file', file)
     form.append('version', version.trim())
     if (build.trim()) form.append('build', build.trim())
+    if (channel.trim()) form.append('channel', channel.trim())
     if (changelog.trim()) form.append('changelog', changelog.trim())
     try {
       const res = await uploadRelease(form, setProgress)
@@ -1356,9 +1451,21 @@ function PublishPanel({
             </label>
             {parsing ? <p className="hint-line">{t('workbench.parsingMeta')}</p> : null}
             {parseNote ? <div className="callout callout--info"><Icon name="sparkles" size={14} /><span>{parseNote}</span></div> : null}
-            <div className="field-row">
+            <div className="field-row-3">
               <Field label={t('workbench.versionLabel')}><input className="input" value={version} onChange={(e) => setVersion(e.target.value)} placeholder="2.4.2" /></Field>
               <Field label={t('workbench.buildLabel')}><input className="input" value={build} onChange={(e) => setBuild(e.target.value)} placeholder="242" inputMode="numeric" /></Field>
+              <div className="field">
+                <span className="field-label-text">{t('workbench.channelLabel')}</span>
+                <SelectField
+                  value={channel}
+                  onChange={setChannel}
+                  options={RELEASE_CHANNEL_KEYS.map((k) => ({
+                    value: k,
+                    label: k === '' ? t('workbench.channelNone') : t(`workbench.channel_${k}` as never),
+                  }))}
+                  ariaLabel={t('workbench.channelLabel')}
+                />
+              </div>
             </div>
             <Field label={t('workbench.changelogLabel')}>
               <textarea className="input textarea" value={changelog} onChange={(e) => setChangelog(e.target.value)} rows={4} placeholder={t('workbench.changelogTextareaPlaceholder')} />

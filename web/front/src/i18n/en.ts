@@ -2,6 +2,8 @@ const en = {
   common: {
     close: 'Close',
     language: 'Language',
+    switchToDark: 'Switch to Dark Mode',
+    switchToLight: 'Switch to Light Mode',
     uploading: 'Syncing',
     universal: 'Universal',
     download: 'Download',

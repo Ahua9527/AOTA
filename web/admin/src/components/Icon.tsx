@@ -1,8 +1,9 @@
 import {
   Activity, AlertTriangle, ArrowLeft, ArrowUpRight, Bell, Box, Check, ChevronDown, ChevronRight,
-  Cloud, Command, Copy, Download, Eye, EyeOff, Globe, HardDrive, Info, KeyRound, LayoutGrid,
-  Link2, Lock, LogOut, Monitor, PanelLeft, Pencil, Plus, QrCode, RefreshCw, Search, Settings,
-  ShieldCheck, Smartphone, Sparkles, Terminal, Trash2, Upload, X, type LucideIcon,
+  ChevronsUpDown, Cloud, Command, Copy, Download, Eye, EyeOff, Globe, HardDrive, Info, KeyRound,
+  LayoutGrid, Link2, Lock, LogOut, Monitor, Moon, PanelLeft, Pencil, Plus, QrCode, RefreshCw,
+  Search, Settings, ShieldCheck, Smartphone, Sparkles, Sun, Terminal, Trash2, Upload, X,
+  type LucideIcon,
 } from 'lucide-react'
 import type { Platform } from '../types'
 
@@ -13,6 +14,7 @@ export type IconName =
   | 'bell' | 'chevron-right' | 'chevron-down' | 'x' | 'sidebar' | 'logout'
   | 'command' | 'sparkles' | 'cloud' | 'hard-drive' | 'apple' | 'android'
   | 'macos' | 'windows' | 'linux' | 'alert' | 'info' | 'globe'
+  | 'sun' | 'moon' | 'monitor' | 'chevrons-up-down'
 
 const LUCIDE_MAP: Partial<Record<IconName, LucideIcon>> = {
   grid: LayoutGrid,
@@ -53,6 +55,10 @@ const LUCIDE_MAP: Partial<Record<IconName, LucideIcon>> = {
   alert: AlertTriangle,
   info: Info,
   globe: Globe,
+  sun: Sun,
+  moon: Moon,
+  monitor: Monitor,
+  'chevrons-up-down': ChevronsUpDown,
 }
 
 const OS_PATHS: Record<'apple' | 'android' | 'windows', { d: string; sw?: number }> = {
