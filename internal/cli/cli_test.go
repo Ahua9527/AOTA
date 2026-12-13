@@ -585,3 +585,81 @@ func TestSkillInstallAutoDetectsExistingAgentHomes(t *testing.T) {
 		t.Fatalf("auto install with --force failed: code=%d stderr=%s", code, stderr)
 	}
 }
+
+func TestAuthLoginTokenFileAndDoctorDiagnostics(t *testing.T) {
+	t.Setenv("AOTA_SERVER", "")
+	t.Setenv("AOTA_URL", "")
+	t.Setenv("AOTA_TOKEN", "")
+	t.Setenv("AOTA_ADMIN_TOKEN", "")
+	t.Setenv("AOTA_PROFILE", "")
+
+	ts, workDir := startTestAOTAServer(t)
+	cfgPath := filepath.Join(workDir, "cli-config.json")
+
+	// 1. Login with --token-file trims trailing whitespace and authenticates cleanly.
+	tokFile := filepath.Join(workDir, "secret-token")
+	if err := os.WriteFile(tokFile, []byte("test-admin-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, env, _, stderr := runCLI(t, "", "auth", "login", "--config", cfgPath, "--server", ts.URL, "--token-file", tokFile, "--json")
+	if code != client.ExitOK {
+		t.Fatalf("auth login --token-file failed: code=%d stderr=%s", code, stderr)
+	}
+	if env["data"].(map[string]any)["scope"] != "admin" {
+		t.Fatalf("expected scope=admin, got %v", env["data"])
+	}
+
+	// 2. Empty --token-file and empty --token-stdin report clear MISSING_TOKEN errors.
+	emptyFile := filepath.Join(workDir, "empty-token")
+	if err := os.WriteFile(emptyFile, []byte("  \n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, _, stderr = runCLI(t, "", "auth", "login", "--config", cfgPath, "--server", ts.URL, "--token-file", emptyFile, "--json")
+	if code != client.ExitUsage || !strings.Contains(stderr, "is empty") {
+		t.Fatalf("expected empty token file error, got code=%d stderr=%s", code, stderr)
+	}
+	code, _, _, stderr = runCLI(t, " \n", "auth", "login", "--config", cfgPath, "--server", ts.URL, "--token-stdin", "--json")
+	if code != client.ExitUsage || !strings.Contains(stderr, "stdin token is empty") {
+		t.Fatalf("expected empty stdin token error, got code=%d stderr=%s", code, stderr)
+	}
+	code, _, _, stderr = runCLI(t, "test-admin-token", "auth", "login", "--config", cfgPath, "--server", ts.URL, "--token-stdin", "--token-file", tokFile, "--json")
+	if code != client.ExitUsage || !strings.Contains(stderr, "use only one of --token-stdin or --token-file") {
+		t.Fatalf("expected mutually exclusive flag error, got code=%d stderr=%s", code, stderr)
+	}
+
+	// 3. Doctor detects hand-edited top-level config.json fields and AOTA_ADMIN_TOKEN without leaking secret values.
+	flatCfg := filepath.Join(workDir, "flat-config.json")
+	const leakedToken = "super-secret-do-not-print"
+	const envAdminSecret = "env-admin-secret-do-not-print"
+	if err := os.WriteFile(flatCfg, []byte(`{"server":"https://ota.example.com","token":"`+leakedToken+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AOTA_ADMIN_TOKEN", envAdminSecret)
+	code, env, stdout, stderr := runCLI(t, "", "doctor", "--config", flatCfg, "--json")
+	if code == client.ExitOK {
+		t.Fatalf("expected doctor failure for flat config, got stdout=%s", stdout)
+	}
+	if strings.Contains(stdout, leakedToken) || strings.Contains(stderr, leakedToken) ||
+		strings.Contains(stdout, envAdminSecret) || strings.Contains(stderr, envAdminSecret) {
+		t.Fatalf("doctor output leaked secret value: stdout=%s stderr=%s", stdout, stderr)
+	}
+	checks := env["data"].(map[string]any)["checks"].([]any)
+	var srvMsg, tokMsg string
+	for _, item := range checks {
+		m := item.(map[string]any)
+		switch m["name"] {
+		case "config.server":
+			srvMsg = m["message"].(string)
+		case "config.token":
+			tokMsg = m["message"].(string)
+		}
+	}
+	if !strings.Contains(srvMsg, "found top-level server/url") || !strings.Contains(srvMsg, "aota auth login") {
+		t.Fatalf("expected top-level server hint, got %q", srvMsg)
+	}
+	for _, want := range []string{"AOTA_TOKEN", "any non-empty admin or personal token", `found top-level "token"`, "AOTA_ADMIN_TOKEN is set in env"} {
+		if !strings.Contains(tokMsg, want) {
+			t.Fatalf("expected token doctor message to contain %q, got %q", want, tokMsg)
+		}
+	}
+}

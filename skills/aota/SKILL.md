@@ -16,8 +16,8 @@ When a user asks you to connect or set up AOTA, complete **all 4 steps below in 
 ### Step 1: Ask the User for Server URL and Token
 - Before running setup commands, ask the user for the two missing values (if not already provided):
   1. **AOTA Server URL** (e.g., `https://ota.example.com`)
-  2. **AOTA Token** (personal `ffp_...` token or admin token)
-- **Keep secrets out of chat, prompts, and command history.** If your host supports a secure secret prompt (such as `request_secret`), collect the token through it instead of plain chat; otherwise ask the user to export `AOTA_TOKEN` or supply it once. Never echo the token back.
+  2. **AOTA Token** — **both personal tokens (`ffp_...`) and arbitrary-format admin tokens work identically across the CLI (`aota`), REST API, and Remote MCP (`/mcp`).**
+- **Keep secrets out of chat, prompts, and command history.** If your host supports a secure secret prompt (such as `request_secret`), collect the token through it instead of plain chat (use file delivery for CLI login and `secretRef` for MCP headers when supported); otherwise ask the user to export `AOTA_TOKEN` or supply it once. Never echo the token back.
 
 ### Step 2: Auto-Install `aota` CLI, Install Skill, and Log In (Auto OS/Arch)
 Run the platform installer — it automatically detects OS (`darwin`/`linux`/`windows`) and CPU architecture (`arm64`/`amd64`), downloads the matching archive from [GitHub Releases](https://github.com/Ahua9527/AOTA/releases/latest), verifies its SHA-256 against `SHA256SUMS`, installs `aota`, installs this Skill into all detected agent directories (`aota skill install --target auto --force`), and (when `AOTA_SERVER` and `AOTA_TOKEN` are set in the process environment) signs in via stdin and runs `aota doctor --json`:
@@ -31,8 +31,12 @@ Run the platform installer — it automatically detects OS (`darwin`/`linux`/`wi
   irm https://github.com/Ahua9527/AOTA/releases/latest/download/install.ps1 | iex
   ```
 
-If `AOTA_SERVER` / `AOTA_TOKEN` were not passed in the environment during install, sign in afterwards via stdin (never pass the raw token as a CLI flag):
+If `AOTA_SERVER` / `AOTA_TOKEN` were not passed in the environment during install, sign in afterwards from a secret file or stdin (never pass the raw token as a CLI flag, never hand-write `~/.config/aota/config.json`, and do not assume `export` persists across separate shell calls):
 ```sh
+# Preferred when your host delivered the token to a file (e.g. request_secret delivery="file"):
+aota auth login --server "$AOTA_SERVER" --token-file "$SECRET_FILE"
+# Or via stdin redirection / pipe in the same command:
+aota auth login --server "$AOTA_SERVER" --token-stdin < "$SECRET_FILE"
 printf '%s' "$AOTA_TOKEN" | aota auth login --server "$AOTA_SERVER" --token-stdin
 ```
 
@@ -68,6 +72,10 @@ Configure Streamable HTTP MCP pointing to `<AOTA_SERVER>/mcp` with header `Autho
 1. Run `aota doctor --json` and confirm `config.server`, `config.token`, `server.healthz`, and `auth.whoami` are all `ok: true`.
 2. If MCP is already loaded in this session, call `aota_list_products` (otherwise note that MCP tools activate in the next session/reload).
 3. Report concise status to the user (CLI version, skill path(s), token scope, server health, and MCP registration) without printing any secret.
+
+**Auth troubleshooting:**
+- If `aota doctor --json` fails `config.token`, the CLI received an **empty** token — it **never** rejects a token by format. Check that you ran `aota auth login` (not a hand-edited `config.json`), used `AOTA_TOKEN` (not `AOTA_ADMIN_TOKEN`), and that your secret file/variable is non-empty (e.g. `wc -c < "$SECRET_FILE"` — never print the secret).
+- If `/mcp` returns `401`, verify the request sends `Authorization: Bearer <token>` (or `X-Auth-Token: <token>`) and that the shell or MCP host actually interpolated a non-empty token.
 
 ---
 
