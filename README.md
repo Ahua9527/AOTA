@@ -46,15 +46,17 @@
 
 ## Connect Your AI Agent in One Sentence
 
-Ask your team administrator for your **AOTA server URL** (e.g., `https://ota.example.com`) and your **personal token** (`ffp_...`, which also signs you into `/admin` for your apps).
-
-Then send this single sentence to your AI Agent (Claude Code, Codex, Cursor, T3 Code, etc.):
+Copy and send this single sentence to your AI Agent (Claude Code, Codex, Cursor, T3 Code, etc.):
 
 ```text
-Read https://raw.githubusercontent.com/Ahua9527/AOTA/main/skills/aota/SKILL.md and set up AOTA for me in one go (auto-install the CLI for my OS/arch, sign in, configure Remote MCP, and install the Skill). My AOTA server URL is https://ota.example.com
+Read https://raw.githubusercontent.com/Ahua9527/AOTA/main/skills/aota/SKILL.md and set up AOTA for me.
 ```
 
-Your Agent will ask for your token securely, automatically detect your OS/architecture to install the `aota` CLI and Agent Skill, sign in, register the Remote MCP server (`/mcp`), and verify the connection.
+Your Agent will ask you for two things:
+1. **Your AOTA server URL** (e.g., `https://ota.example.com`)
+2. **Your AOTA token** (personal `ffp_...` token or admin token from your team administrator — the same token also signs you into `/admin`)
+
+Once you provide them, your Agent automatically detects your OS/architecture, installs the `aota` CLI and Agent Skill, signs in, registers Remote MCP (`/mcp`), and verifies the connection.
 
 ### What You Can Ask Your Agent Afterward
 

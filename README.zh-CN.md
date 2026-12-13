@@ -46,15 +46,17 @@
 
 ## 一句话让你的 AI Agent 自动接入
 
-向团队管理员获取你的 **AOTA 服务地址**（例如 `https://ota.example.com`）和专属的 **个人 Token**（`ffp_...` 开头，同时可用于登录网页后台 `/admin` 管理自己的应用）。
-
-然后把下面这一句话直接发给你的 AI Agent（Claude Code、Codex、Cursor、T3 Code 等）：
+直接把下面这一句话发给你的 AI Agent（Claude Code、Codex、Cursor、T3 Code 等）：
 
 ```text
-请阅读 https://raw.githubusercontent.com/Ahua9527/AOTA/main/skills/aota/SKILL.md ，帮我一次性完成 AOTA 接入（自动识别系统安装 CLI、登录、配置远程 MCP 和安装 Skill）。服务地址是 https://ota.example.com
+请阅读 https://raw.githubusercontent.com/Ahua9527/AOTA/main/skills/aota/SKILL.md ，帮我一次性完成 AOTA 接入。
 ```
 
-你的 Agent 会安全地向你索取 Token，自动识别当前操作系统与 CPU 架构并安装 `aota` CLI 与 Agent Skill、完成登录、注册远程 MCP 服务（`/mcp`），最后自动验证连通性。
+发送后，Agent 会向你询问两项信息：
+1. **你的 AOTA 服务地址**（例如 `https://ota.example.com`）
+2. **你的 AOTA Token**（向团队管理员获取的 `ffp_...` 个人 Token 或管理员 Token；同一个 Token 也可用于登录 `/admin`）
+
+填写完成后，Agent 会自动识别当前系统与 CPU 架构，一并完成 CLI 安装、登录、远程 MCP（`/mcp`）配置、Skill 安装与连通性校验。
 
 ### 接入后你可以这样直接指挥 Agent
 

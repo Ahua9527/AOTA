@@ -13,9 +13,11 @@ AOTA splits automation across two surfaces:
 
 When a user asks you to connect or set up AOTA, complete **all 4 steps below in one seamless flow** without asking the user to manually pick an OS/architecture or run separate install steps:
 
-### Step 1: Collect Server URL and Token Securely
-- You need the user's **AOTA server URL** (e.g., `https://ota.example.com`) and **token** (personal `ffp_...` token or admin token).
-- **Keep secrets out of chat, prompts, and command history.** If your host supports a secure secret prompt (such as `request_secret`), use it to collect the token; otherwise ask the user to export `AOTA_TOKEN` or supply it once. Never echo the token back.
+### Step 1: Ask the User for Server URL and Token
+- Before running setup commands, ask the user for the two missing values (if not already provided):
+  1. **AOTA Server URL** (e.g., `https://ota.example.com`)
+  2. **AOTA Token** (personal `ffp_...` token or admin token)
+- **Keep secrets out of chat, prompts, and command history.** If your host supports a secure secret prompt (such as `request_secret`), collect the token through it instead of plain chat; otherwise ask the user to export `AOTA_TOKEN` or supply it once. Never echo the token back.
 
 ### Step 2: Auto-Install `aota` CLI, Install Skill, and Log In (Auto OS/Arch)
 Run the platform installer — it automatically detects OS (`darwin`/`linux`/`windows`) and CPU architecture (`arm64`/`amd64`), downloads the matching archive from [GitHub Releases](https://github.com/Ahua9527/AOTA/releases/latest), verifies its SHA-256 against `SHA256SUMS`, installs `aota`, installs this Skill into all detected agent directories (`aota skill install --target auto --force`), and (when `AOTA_SERVER` and `AOTA_TOKEN` are set in the process environment) signs in via stdin and runs `aota doctor --json`:
