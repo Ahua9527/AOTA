@@ -38,8 +38,11 @@ export function releaseSize(r?: ReleaseItem | null): string {
 export const releaseLabel = (r?: ReleaseItem | null) =>
   r?.version ? (r.build ? `${r.version} (${r.build})` : r.version) : ''
 
-export const releaseMeta = (r?: ReleaseItem | null) =>
-  r ? [r.version || '', r.build ? `Build ${r.build}` : '', releaseSize(r)].filter(Boolean).join(' · ') : ''
+export const releaseMeta = (r?: ReleaseItem | null) => {
+  if (!r) return ''
+  const ver = r.version ? (r.build ? `v${r.version} (${r.build})` : `v${r.version}`) : r.build ? `(${r.build})` : ''
+  return [ver, releaseSize(r)].filter(Boolean).join(' · ')
+}
 
 export const changelogLines = (c?: string) =>
   c ? c.split(/\r?\n/).map((l) => l.replace(/^\s*[-*•]\s*/, '').trim()).filter(Boolean) : []
@@ -53,7 +56,7 @@ export function requirementsLabel(p: Platform, vMin?: string, rMin?: string, pro
   if (p === 'ios') {
     return [
       m ? t('req.orLater', { os: ios, ver: m }) : t('req.requiresOs', { os: ios }),
-      prof?.profile_type === 'ad-hoc' ? 'Ad-Hoc' : prof?.provisions_all_devices ? t('req.enterprise') : '',
+      prof?.profile_type === 'ad-hoc' ? t('req.adhoc') : prof?.provisions_all_devices ? t('req.enterprise') : '',
     ].filter(Boolean).join(' · ')
   }
   if (p === 'android') {

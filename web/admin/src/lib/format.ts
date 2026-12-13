@@ -26,7 +26,7 @@ export const eventTypeLabel = (t: string) => (KNOWN_EVENTS.has(t) ? i18n.t(`even
 export const joinClasses = (...parts: Array<string | false | null | undefined>) => parts.filter(Boolean).join(' ')
 export const slugify = (v: string) => v.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
 export const firstLine = (v?: string) => v?.split(/\r?\n/).map((s) => s.replace(/^\s*[-*•]\s*/, '').trim()).find(Boolean) || ''
-export const releaseLabel = (v?: string, b?: number) => (!v ? '' : b ? `${v} · Build ${b}` : v)
+export const releaseLabel = (v?: string, b?: number) => (!v ? '' : b ? `${v} (${b})` : v)
 export const formatShortDate = (v?: string) => { const d = parseDate(v); return d ? `${pad(d.getMonth() + 1)}-${pad(d.getDate())}` : '' }
 export const formatDateTime = (v?: string) => { const d = parseDate(v); return d ? `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}` : '' }
 export const isProfileExpired = (p?: ProvisioningProfile) => { if (!p?.expiration_date) return false; const t = new Date(p.expiration_date).getTime(); return Number.isFinite(t) && t < Date.now() }

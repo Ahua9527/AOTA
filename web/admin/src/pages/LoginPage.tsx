@@ -71,9 +71,7 @@ export function LoginPage({ onLogin, notice }: { onLogin: () => void; notice?: s
           <div className="login-card-head">
             <span className="login-eyebrow">{t('login.eyebrow')}</span>
             <h1 className="login-title">{t('login.title')}</h1>
-            <p className="login-sub">
-              {t('login.subtitlePrefix')}<code>ffp_</code>{t('login.subtitleSuffix')}
-            </p>
+            <p className="login-sub">{t('login.subtitle')}</p>
           </div>
           {notice ? (
             <div className="callout callout--warn" role="status">

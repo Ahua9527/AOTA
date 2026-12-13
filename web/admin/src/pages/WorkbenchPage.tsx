@@ -461,7 +461,7 @@ export function WorkbenchPage({ productID, isAdmin, onChanged }: { productID: st
                               ) : null}
                               {release.sha256 ? (
                                 <div className="drawer-kv">
-                                  <span>SHA-256</span>
+                                  <span>{t('workbench.sha256Label')}</span>
                                   <span className="drawer-kv-val">
                                     <code title={release.sha256}>{release.sha256.slice(0, 16)}…</code>
                                     <CopyButton value={release.sha256} label={t('common.copy')} copiedLabel={t('common.copied')} variant="ghost" size="xs" />
@@ -1283,7 +1283,7 @@ function PublishPanel({
 
   const pinnedLink = receipt ? `${window.location.origin}/products/${product.slug}?r=${receipt.release.id}` : ''
   const displaySize = formatBytes(file?.size)
-  const previewMeta = [version ? `v${version}` : t('workbench.previewVersionPlaceholder'), build ? `Build ${build}` : '', displaySize].filter(Boolean).join(' · ')
+  const previewMeta = [version ? `v${version}` : t('workbench.previewVersionPlaceholder'), build ? `(${build})` : '', displaySize].filter(Boolean).join(' · ')
 
   return (
     <div className="pub-grid">

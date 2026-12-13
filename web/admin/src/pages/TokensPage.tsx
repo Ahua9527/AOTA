@@ -75,7 +75,7 @@ export function TokensPage({ products }: { products: ProductSummary[] }) {
       <header className="page-header">
         <div>
           <h1 className="page-title">{t('tokens.title')}</h1>
-          <p className="page-desc">{t('tokens.descPrefix')}<code>ffp_</code>{t('tokens.descSuffix')}</p>
+          <p className="page-desc">{t('tokens.desc')}</p>
         </div>
         <button type="button" className="btn btn--primary cta-sheen" onClick={() => setEditing({ mode: 'create' })}>
           <Icon name="plus" size={15} />

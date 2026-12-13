@@ -266,7 +266,7 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
                   </div>
                   <div className="udid-line">
                     <code className="udid-code">{d.udid}</code>
-                    <CopyButton value={d.udid} label="UDID" copiedLabel={t('common.copied')} variant="ghost" size="xs" />
+                    <CopyButton value={d.udid} label={t('devices.copyUdid')} copiedLabel={t('common.copied')} variant="ghost" size="xs" />
                   </div>
                 </div>
               </div>
@@ -593,7 +593,7 @@ function SettingsPanel() {
               [t('settings.orgNameLabel'), 'organization', t('settings.orgNamePh')],
               [t('settings.primaryDomainLabel'), 'primaryDomain', 'https://ota.example.com'],
               [t('settings.downloadDomainLabel'), 'downloadDomain', t('settings.downloadDomainPh')],
-              [t('settings.uploadDomainLabel'), 'uploadDomain', 'https://up.example.com'],
+              [t('settings.uploadDomainLabel'), 'uploadDomain', t('settings.uploadDomainPh')],
             ] as const).map(([l, k, ph]) => (
               <Field key={k} label={l}>
                 <input className="input" value={f[k]} onChange={(e) => set(k, e.target.value)} placeholder={ph} />
@@ -620,13 +620,13 @@ function SettingsPanel() {
                 { value: 's3', label: t('settings.s3R2'), icon: <Icon name="cloud" size={14} /> },
               ]}
             />
-            <Field label="Endpoint"><input className="input input--mono" value={f.s3Endpoint} onChange={(e) => set('s3Endpoint', e.target.value)} placeholder="https://r2.cloudflarestorage.com" /></Field>
-            <Field label="Bucket"><input className="input input--mono" value={f.s3Bucket} onChange={(e) => set('s3Bucket', e.target.value)} placeholder="aota-releases" /></Field>
+            <Field label={t('settings.s3EndpointLabel')}><input className="input input--mono" value={f.s3Endpoint} onChange={(e) => set('s3Endpoint', e.target.value)} placeholder="https://r2.cloudflarestorage.com" /></Field>
+            <Field label={t('settings.s3BucketLabel')}><input className="input input--mono" value={f.s3Bucket} onChange={(e) => set('s3Bucket', e.target.value)} placeholder="aota-releases" /></Field>
             <div className="field-row">
-              <Field label="Access Key ID">
+              <Field label={t('settings.s3AccessKeyLabel')}>
                 <input className="input input--mono" value={f.s3AccessKey} onChange={(e) => set('s3AccessKey', e.target.value)} placeholder={flags.s3AccessKeySet ? t('signing.configuredKeep') : 'Access Key ID'} />
               </Field>
-              <Field label="Secret Access Key">
+              <Field label={t('settings.s3SecretKeyLabel')}>
                 <input className="input" type="password" value={f.s3SecretKey} onChange={(e) => set('s3SecretKey', e.target.value)} placeholder={flags.s3Configured ? t('signing.configuredKeep') : 'Secret Access Key'} autoComplete="new-password" />
               </Field>
             </div>
@@ -650,14 +650,14 @@ function SettingsPanel() {
           <div className="form-stack">
             <div className="field-row-3">
               {([
-                ['Key ID', 'appleKeyID', 'ABC123DEF4'],
-                ['Issuer ID', 'appleIssuerID', '00000000-0000-0000-0000-000000000000'],
-                ['Team ID', 'appleTeamID', '9X4V7K8M2P'],
+                [t('settings.appleKeyIdLabel'), 'appleKeyID', 'Key ID · ABC123DEF4'],
+                [t('settings.appleIssuerIdLabel'), 'appleIssuerID', 'Issuer ID (UUID)'],
+                [t('settings.appleTeamIdLabel'), 'appleTeamID', 'Team ID · 9X4V7K8M2P'],
               ] as const).map(([l, k, ph]) => (
                 <Field key={k} label={l}><input className="input input--mono" value={f[k]} onChange={(e) => set(k, e.target.value)} placeholder={ph} /></Field>
               ))}
             </div>
-            <Field label="Private Key (.p8)">
+            <Field label={t('settings.applePrivateKeyLabel')}>
               <textarea
                 className="input textarea input--mono"
                 value={f.applePrivateKey}

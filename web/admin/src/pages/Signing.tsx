@@ -211,7 +211,7 @@ function UploadIdentityModal({
   }
 
   return (
-    <Modal title={t('signing.uploadModalTitle', { title: meta.title })} subtitle={meta.hint} onClose={() => { if (!busy) onClose() }}>
+    <Modal title={t('signing.uploadModalTitle')} subtitle={meta.hint} onClose={() => { if (!busy) onClose() }}>
       <form className="form-stack" onSubmit={submit}>
         <Field label={t('signing.p12FileLabel')}>
           <input className="input input--file" type="file" accept=".p12,.pfx" onChange={(e) => setFile(e.target.files?.[0] || null)} disabled={busy} />
@@ -331,7 +331,7 @@ export function SigningModal({
 
           {platform === 'ios' ? (
             <>
-              <Field label="Bundle ID">
+              <Field label={t('signing.bundleIdLabel')}>
                 <input className="input input--mono" value={f.identifier} onChange={(e) => setF({ ...f, identifier: e.target.value })} placeholder="com.example.app" disabled={busy} />
               </Field>
               <p className="hint-line">{t('signing.iosBundleHint')}</p>
