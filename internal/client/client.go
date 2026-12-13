@@ -248,6 +248,10 @@ func (c *Client) UpdateRelease(ctx context.Context, releaseID string, in Release
 	w, err := doReq[releaseWrap](c, ctx, http.MethodPut, "/admin/api/releases/"+url.PathEscape(releaseID), nil, in)
 	return &w.Release, err
 }
+func (c *Client) ResignRelease(ctx context.Context, releaseID string, noLANCache bool) (*ResignReleaseResult, error) {
+	body := map[string]any{"no_lan_cache": noLANCache}
+	return doReq[ResignReleaseResult](c, ctx, http.MethodPost, "/admin/api/releases/"+url.PathEscape(releaseID)+"/resign", nil, body)
+}
 func (c *Client) DeleteRelease(ctx context.Context, releaseID string) error {
 	return c.doJSON(ctx, http.MethodDelete, "/admin/api/releases/"+url.PathEscape(releaseID), nil, nil, nil)
 }

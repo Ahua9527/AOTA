@@ -85,6 +85,7 @@ func (a *App) runSchema(_ []string) error {
 			{"path": "release upload <file>", "description": "Upload single artifact", "flags": []string{"--variant", "--product", "--platform", "--arch", "--installer-type", "--create-missing", "--version", "--build", "--channel", "--min-os", "--changelog", "--changelog-file", "--no-smart", "--dry-run", "--no-lan-cache", "--idempotency-key"}},
 			{"path": "release publish [files...]", "description": "Multi-platform batch publish with auto-detection, auto-provisioning, and dry-run", "flags": []string{"--product", "--product-name", "--description", "--version", "--build", "--channel", "--min-os", "--changelog", "--changelog-file", "--artifact", "--dir", "--manifest", "--create-missing", "--public", "--no-smart", "--dry-run", "--no-lan-cache", "--idempotency-key"}},
 			{"path": "release update <release-id>", "description": "Update release changelog, channel, or min OS (omitted fields unchanged; empty value clears)", "flags": []string{"--changelog", "--changelog-file", "--channel", "--min-os"}},
+			{"path": "release resign [<release-id>]", "description": "Manually queue an iOS release for re-signing with the latest Ad Hoc profile (specify <release-id>, --variant, or --product)", "flags": []string{"--variant", "--product", "--no-lan-cache", "--wait", "--timeout"}},
 			{"path": "release delete <release-id>", "description": "Delete release", "flags": []string{"--yes", "--force"}},
 			{"path": "device list", "description": "List bound iOS devices", "flags": []string{"--variant", "--q", "--from", "--to", "--unregistered", "--limit", "--offset"}},
 			{"path": "device register [ids...]", "description": "Register iOS devices to Apple Developer Portal", "flags": []string{"--all-unregistered", "--variant"}},
@@ -102,6 +103,7 @@ func (a *App) runSchema(_ []string) error {
 			{"path": "token delete <token-id>", "description": "Revoke a personal token immediately", "flags": []string{"--yes", "--force"}},
 			{"path": "skill print", "description": "Print embedded AOTA Agent SKILL.md", "flags": []string{"--file"}},
 			{"path": "skill install", "description": "Install embedded AOTA Agent Skill", "flags": []string{"--target", "--dir", "--force"}},
+			{"path": "update", "description": "Upgrade the aota CLI from GitHub Releases (with SHA-256 verification) and refresh installed Agent skills", "flags": []string{"--version", "--check", "--force", "--skip-skill", "--skill-target", "--skill-dir", "--repo"}},
 		},
 	})
 	return nil

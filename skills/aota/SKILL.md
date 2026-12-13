@@ -7,7 +7,7 @@ description: Complete onboarding and operating guide for AI Agents using AOTA (m
 
 AOTA splits automation across two surfaces:
 - **Remote MCP (`/mcp`)** — Streamable HTTP endpoint for creating/inspecting products and variants, updating metadata, publishing/unpublishing, deleting with confirmation, and (with admin tokens) listing iOS devices and events. **Binaries cannot be sent over MCP.**
-- **Standalone CLI (`aota`)** — Run on the build machine to parse and upload installers, run multi-platform batch publishes, verify connectivity, and run admin tasks (`device`, `settings`, `token`).
+- **Standalone CLI (`aota`)** — Run on the build machine to parse and upload installers, run multi-platform batch publishes, trigger manual iOS re-signing (`aota release resign`), verify connectivity, self-upgrade (`aota update`), and run admin tasks (`device`, `settings`, `token`).
 
 ## 0. One-Shot Setup Flow (CLI + Skill + Login + Remote MCP)
 
@@ -102,6 +102,7 @@ Always inspect live schemas instead of guessing flags or payloads:
 | Ensure variant | `aota_ensure_variant` | Idempotently finds or creates platform/arch/installer variant (`var_...`) |
 | Update variant | `aota_update_variant` | Display name, `min_os`, `published`, `sort_order` |
 | Update release | `aota_update_release` | Changelog, channel, `min_os` (omitted unchanged; empty clears) |
+| Re-sign iOS release | `aota_resign_release` | Manually queue an iOS release to re-sign with the latest Ad Hoc profile |
 | Publish / unpublish | `aota_publish_product`, `aota_unpublish_product` | Refuses publish if no published variant has a release |
 | Delete resources | `aota_delete_product`, `aota_delete_variant`, `aota_delete_release` | Requires `confirm` repeating the exact `prd_`/`var_`/`rel_` ID |
 | Admin read-only | `aota_list_events`, `aota_list_devices` | Admin token required |
