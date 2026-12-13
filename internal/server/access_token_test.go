@@ -139,31 +139,31 @@ func TestPersonalTokensScopeRESTAndMCP(t *testing.T) {
 	for _, tool := range tools.Tools {
 		names = append(names, tool.Name)
 	}
-	if slices.Contains(names, "fenfa_list_events") || slices.Contains(names, "fenfa_list_devices") || !slices.Contains(names, "fenfa_delete_product") {
+	if slices.Contains(names, "aota_list_events") || slices.Contains(names, "aota_list_devices") || !slices.Contains(names, "aota_delete_product") {
 		t.Fatalf("member tool list: %v", names)
 	}
-	if ok, out := call(member, "fenfa_list_products", nil); !ok || out["total"] != float64(2) {
+	if ok, out := call(member, "aota_list_products", nil); !ok || out["total"] != float64(2) {
 		t.Fatalf("member MCP list: %v", out)
 	}
-	if ok, _ := call(member, "fenfa_inspect_product", map[string]any{"product": "theirs"}); ok {
+	if ok, _ := call(member, "aota_inspect_product", map[string]any{"product": "theirs"}); ok {
 		t.Fatal("member inspected a foreign product over MCP")
 	}
-	if ok, out := call(member, "fenfa_create_product", map[string]any{"name": "Draft"}); !ok {
+	if ok, out := call(member, "aota_create_product", map[string]any{"name": "Draft"}); !ok {
 		t.Fatalf("member MCP create: %v", out)
-	} else if ok, _ := call(member, "fenfa_inspect_product", map[string]any{"product": out["slug"]}); !ok {
+	} else if ok, _ := call(member, "aota_inspect_product", map[string]any{"product": out["slug"]}); !ok {
 		t.Fatal("member cannot inspect the product it created over MCP")
 	}
 
 	// Publishing needs an installable release; deletes need the exact ID as confirmation.
-	if ok, _ := call(member, "fenfa_publish_product", map[string]any{"product": "mine"}); ok {
+	if ok, _ := call(member, "aota_publish_product", map[string]any{"product": "mine"}); ok {
 		t.Fatal("published a product without releases")
 	}
 	var mine store.Product
 	db.First(&mine, "slug = ?", "mine")
-	if ok, out := call(member, "fenfa_delete_product", map[string]any{"target": "mine", "confirm": "mine"}); ok {
+	if ok, out := call(member, "aota_delete_product", map[string]any{"target": "mine", "confirm": "mine"}); ok {
 		t.Fatalf("delete accepted a slug as confirmation: %v", out)
 	}
-	if ok, out := call(member, "fenfa_delete_product", map[string]any{"target": "mine", "confirm": mine.ID}); !ok || out["deleted"] != mine.ID {
+	if ok, out := call(member, "aota_delete_product", map[string]any{"target": "mine", "confirm": mine.ID}); !ok || out["deleted"] != mine.ID {
 		t.Fatalf("confirmed delete: %v", out)
 	}
 	var grants int64
@@ -179,13 +179,13 @@ func TestPersonalTokensScopeRESTAndMCP(t *testing.T) {
 	for _, tool := range tools.Tools {
 		names = append(names, tool.Name)
 	}
-	if !slices.Contains(names, "fenfa_list_events") || !slices.Contains(names, "fenfa_list_devices") {
+	if !slices.Contains(names, "aota_list_events") || !slices.Contains(names, "aota_list_devices") {
 		t.Fatalf("admin tool list: %v", names)
 	}
-	if res, err := admin.ReadResource(t.Context(), &mcp.ReadResourceParams{URI: "fenfa://skill"}); err != nil || !strings.Contains(res.Contents[0].Text, "name: fenfa") {
+	if res, err := admin.ReadResource(t.Context(), &mcp.ReadResourceParams{URI: "aota://skill"}); err != nil || !strings.Contains(res.Contents[0].Text, "name: aota") {
 		t.Fatalf("skill resource: %v", err)
 	}
-	if res, err := admin.GetPrompt(t.Context(), &mcp.GetPromptParams{Name: "fenfa_release_workflow", Arguments: map[string]string{"product": "orbit"}}); err != nil || len(res.Messages) != 1 {
+	if res, err := admin.GetPrompt(t.Context(), &mcp.GetPromptParams{Name: "aota_release_workflow", Arguments: map[string]string{"product": "orbit"}}); err != nil || len(res.Messages) != 1 {
 		t.Fatalf("workflow prompt: %v", err)
 	}
 	for _, tc := range []struct {

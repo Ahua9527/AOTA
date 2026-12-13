@@ -69,11 +69,11 @@ func bindReleaseMetaFlags(fs *flag.FlagSet, m *releaseMetaFlags) {
 
 func (a *App) runRelease(ctx context.Context, args []string) error {
 	del := func(r []string) error {
-		return a.confirmDelete(r, "release", "fenfa release delete <release-id> --yes", func(c *client.Client, id string) error { return c.DeleteRelease(ctx, id) })
+		return a.confirmDelete(r, "release", "aota release delete <release-id> --yes", func(c *client.Client, id string) error { return c.DeleteRelease(ctx, id) })
 	}
 	list := func(r []string) error { return a.runReleaseList(ctx, r) }
 	pub := func(r []string) error { return a.runReleasePublish(ctx, r) }
-	return a.dispatch(args, "release", "fenfa release <list|parse|upload|publish|update|delete> [flags]", map[string]func([]string) error{
+	return a.dispatch(args, "release", "aota release <list|parse|upload|publish|update|delete> [flags]", map[string]func([]string) error{
 		"list": list, "ls": list, "parse": func(r []string) error { return a.runReleaseParse(ctx, r) },
 		"upload": func(r []string) error { return a.runReleaseUpload(ctx, r) }, "publish": pub, "deploy": pub, "delete": del, "rm": del,
 		"update": func(r []string) error { return a.runReleaseUpdate(ctx, r) },
@@ -81,7 +81,7 @@ func (a *App) runRelease(ctx context.Context, args []string) error {
 }
 
 func (a *App) runReleaseUpdate(ctx context.Context, args []string) error {
-	const usage = "fenfa release update <release-id> [--changelog <text> | --changelog-file <path>] [--channel <name>] [--min-os <version>]"
+	const usage = "aota release update <release-id> [--changelog <text> | --changelog-file <path>] [--channel <name>] [--min-os <version>]"
 	if a.Global.Help {
 		fmt.Fprintln(a.Stdout, "Usage: "+usage+"\nOmitted fields are unchanged; an empty value (e.g. --channel \"\") clears the field.")
 		return nil
@@ -135,7 +135,7 @@ func (a *App) runReleaseUpdate(ctx context.Context, args []string) error {
 
 func (a *App) runReleaseList(ctx context.Context, args []string) error {
 	if a.Global.Help {
-		fmt.Fprintln(a.Stdout, "Usage: fenfa release list <product-id-or-slug> [--platform <p>] [--variant <id>]")
+		fmt.Fprintln(a.Stdout, "Usage: aota release list <product-id-or-slug> [--platform <p>] [--variant <id>]")
 		return nil
 	}
 	fs := flag.NewFlagSet("release list", flag.ContinueOnError)
@@ -145,7 +145,7 @@ func (a *App) runReleaseList(ctx context.Context, args []string) error {
 		return err
 	}
 	if len(pos) != 1 {
-		return &UsageError{Code: "INVALID_ARGS", Message: "usage: fenfa release list <product-id-or-slug>"}
+		return &UsageError{Code: "INVALID_ARGS", Message: "usage: aota release list <product-id-or-slug>"}
 	}
 	normPlat := ""
 	if *platFilter != "" {
@@ -191,7 +191,7 @@ func (a *App) runReleaseList(ctx context.Context, args []string) error {
 
 func (a *App) runReleaseParse(ctx context.Context, args []string) error {
 	if a.Global.Help {
-		fmt.Fprintln(a.Stdout, "Usage: fenfa release parse <file> [--local]")
+		fmt.Fprintln(a.Stdout, "Usage: aota release parse <file> [--local]")
 		return nil
 	}
 	fs := flag.NewFlagSet("release parse", flag.ContinueOnError)
@@ -201,7 +201,7 @@ func (a *App) runReleaseParse(ctx context.Context, args []string) error {
 		return err
 	}
 	if len(pos) != 1 {
-		return &UsageError{Code: "INVALID_ARGS", Message: "usage: fenfa release parse <file> [--local]"}
+		return &UsageError{Code: "INVALID_ARGS", Message: "usage: aota release parse <file> [--local]"}
 	}
 	st, err := os.Stat(pos[0])
 	if err != nil {
@@ -267,7 +267,7 @@ func applySpecOverrides(s *ArtifactSpec, platform, arch, inst, source string) er
 
 func (a *App) runReleaseUpload(ctx context.Context, args []string) error {
 	if a.Global.Help {
-		fmt.Fprintln(a.Stdout, "Usage: fenfa release upload <file> (--variant <id> | --product <id|slug>) [flags]")
+		fmt.Fprintln(a.Stdout, "Usage: aota release upload <file> (--variant <id> | --product <id|slug>) [flags]")
 		return nil
 	}
 	fs := flag.NewFlagSet("release upload", flag.ContinueOnError)
@@ -279,7 +279,7 @@ func (a *App) runReleaseUpload(ctx context.Context, args []string) error {
 		return err
 	}
 	if len(pos) != 1 {
-		return &UsageError{Code: "INVALID_ARGS", Message: "usage: fenfa release upload <file> (--variant <id> | --product <id|slug>) [flags]"}
+		return &UsageError{Code: "INVALID_ARGS", Message: "usage: aota release upload <file> (--variant <id> | --product <id|slug>) [flags]"}
 	}
 	if err := validRequestKey(meta.idempotencyKey, 128); err != nil {
 		return err
@@ -483,7 +483,7 @@ func loadPublishSpecs(manifest *ReleaseManifest, manifestBase, dirPath string, a
 
 func (a *App) runReleasePublish(ctx context.Context, args []string) error {
 	if a.Global.Help {
-		fmt.Fprintln(a.Stdout, "Usage: fenfa release publish [flags] [files...]")
+		fmt.Fprintln(a.Stdout, "Usage: aota release publish [flags] [files...]")
 		return nil
 	}
 	fs := flag.NewFlagSet("release publish", flag.ContinueOnError)
@@ -788,7 +788,7 @@ func (a *App) runReleasePublish(ctx context.Context, args []string) error {
 	if effPublic && failed == 0 && !product.Published {
 		pub := true
 		if updated, err := c.UpdateProduct(ctx, product.ID, client.ProductUpdateInput{Published: &pub}); err != nil {
-			retry := fmt.Sprintf("retry only `fenfa product publish %s`", product.ID)
+			retry := fmt.Sprintf("retry only `aota product publish %s`", product.ID)
 			if keys.receipts {
 				retry = "run the same command again: it reports the uploaded artifacts without uploading them again, then publishes the product"
 			}

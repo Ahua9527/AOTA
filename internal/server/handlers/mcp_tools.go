@@ -124,7 +124,7 @@ type mcpUpdateReleaseInput struct {
 
 type mcpDeleteInput struct {
 	Target  string `json:"target" jsonschema:"ID of the resource to delete (a product also accepts its slug)"`
-	Confirm string `json:"confirm" jsonschema:"Repeat the resource's exact ID (prd_/var_/rel_...) as returned by fenfa_inspect_product, only after the user explicitly asked to delete it"`
+	Confirm string `json:"confirm" jsonschema:"Repeat the resource's exact ID (prd_/var_/rel_...) as returned by aota_inspect_product, only after the user explicitly asked to delete it"`
 }
 
 type mcpDeleteOutput struct {
@@ -150,25 +150,25 @@ type mcpListDevicesInput struct {
 	Offset    int    `json:"offset,omitempty"`
 }
 
-const mcpInstructions = `Fenfa distributes app builds. Find products with fenfa_list_products, then read one with fenfa_inspect_product.
+const mcpInstructions = `AOTA distributes app builds. Find products with aota_list_products, then read one with aota_inspect_product.
 Binaries cannot be uploaded over MCP: create the product and variant here, upload from the build host with
-"fenfa release upload <file> --variant <id> --json", then verify with fenfa_inspect_product.
+"aota release upload <file> --variant <id> --json", then verify with aota_inspect_product.
 When the build host can reach the office cache, the CLI publishes through it: the release is listed at once with
 lan_only true, office networks can install it, and it becomes public by itself when the cache finishes uploading it
 to S3. Do not upload such a release again.
 Publishing, unpublishing, and deleting change what testers see; do them only when the user asks.
-Read the fenfa://skill resource for the complete operating rules.`
+Read the aota://skill resource for the complete operating rules.`
 
-const releaseWorkflowPrompt = `Publish a new build of the Fenfa product %q%s.
+const releaseWorkflowPrompt = `Publish a new build of the AOTA product %q%s.
 
-1. Call fenfa_list_products to check whether the product exists; create it with fenfa_create_product only if it does not.
-2. For each build file, call fenfa_ensure_variant with the platform, architecture, and installer type, and note the returned variant ID.
-3. On the build host, upload each file with: fenfa release upload <file> --variant <variant-id> --json
-   (or preview a whole batch with: fenfa release publish <files...> --product <slug> --dry-run --json).
-4. Call fenfa_inspect_product and confirm every variant has the expected version and build.
+1. Call aota_list_products to check whether the product exists; create it with aota_create_product only if it does not.
+2. For each build file, call aota_ensure_variant with the platform, architecture, and installer type, and note the returned variant ID.
+3. On the build host, upload each file with: aota release upload <file> --variant <variant-id> --json
+   (or preview a whole batch with: aota release publish <files...> --product <slug> --dry-run --json).
+4. Call aota_inspect_product and confirm every variant has the expected version and build.
    A release with lan_only true is still uploading from the office cache; tell the user that only office networks
    can download it for now, and do not upload it again.
-5. Ask the user before calling fenfa_publish_product; report the page URL it returns.`
+5. Ask the user before calling aota_publish_product; report the page URL it returns.`
 
 // mcpCreateMu serializes find-or-create so concurrent calls cannot create
 // duplicate variants.
@@ -178,36 +178,36 @@ var mcpCreateMu sync.Mutex
 // device and event tools; personal tokens see only their granted products.
 func NewMCPServer(db *gorm.DB, cfg *config.Config, principal *middleware.Principal) *mcp.Server {
 	t := &mcpProductTools{db: db, cfg: cfg, principal: principal}
-	srv := mcp.NewServer(&mcp.Implementation{Name: "fenfa", Title: "Fenfa Distribution", Version: "2"},
+	srv := mcp.NewServer(&mcp.Implementation{Name: "aota", Title: "AOTA Distribution", Version: "2"},
 		&mcp.ServerOptions{Capabilities: &mcp.ServerCapabilities{}, Instructions: mcpInstructions})
 	readOnly := &mcp.ToolAnnotations{ReadOnlyHint: true}
 	isDestructive := true
 	destructive := &mcp.ToolAnnotations{DestructiveHint: &isDestructive}
-	mcp.AddTool(srv, &mcp.Tool{Name: "fenfa_list_products", Description: "List or search products you can access, with variant counts, platforms, downloads, and the latest version.", Annotations: readOnly}, t.list)
-	mcp.AddTool(srv, &mcp.Tool{Name: "fenfa_inspect_product", Description: "Inspect a product, including empty variants and every release with download counts, channel, changelog, and links.", Annotations: readOnly}, t.inspect)
-	mcp.AddTool(srv, &mcp.Tool{Name: "fenfa_create_product", Description: "Create a new unpublished product. An occupied slug receives a numeric suffix; use the returned slug."}, t.create)
-	mcp.AddTool(srv, &mcp.Tool{Name: "fenfa_ensure_variant", Description: "Find or create a platform variant keyed by platform, architecture, installer type, and identifier. Use the returned ID to upload an artifact with the Fenfa CLI.", Annotations: &mcp.ToolAnnotations{IdempotentHint: true}}, t.ensureVariant)
-	mcp.AddTool(srv, &mcp.Tool{Name: "fenfa_update_product", Description: "Change a product's name, slug, description, or release retention. Omitted fields are kept.", Annotations: &mcp.ToolAnnotations{IdempotentHint: true}}, t.updateProduct)
-	mcp.AddTool(srv, &mcp.Tool{Name: "fenfa_update_variant", Description: "Change a variant's display name, minimum OS, visibility, or sort order. Omitted fields are kept.", Annotations: &mcp.ToolAnnotations{IdempotentHint: true}}, t.updateVariant)
-	mcp.AddTool(srv, &mcp.Tool{Name: "fenfa_update_release", Description: "Change a release's changelog, channel, or minimum OS. Omitted fields are kept; an empty string clears a field.", Annotations: &mcp.ToolAnnotations{IdempotentHint: true}}, t.updateRelease)
-	mcp.AddTool(srv, &mcp.Tool{Name: "fenfa_publish_product", Description: "Make the product's install page public; it lists published variants that have at least one release. Fails when no such variant exists. Call only after the user authorizes it.", Annotations: &mcp.ToolAnnotations{IdempotentHint: true}}, t.publish)
-	mcp.AddTool(srv, &mcp.Tool{Name: "fenfa_unpublish_product", Description: "Hide the product's install page from the public. Releases are kept.", Annotations: &mcp.ToolAnnotations{IdempotentHint: true}}, t.unpublish)
-	mcp.AddTool(srv, &mcp.Tool{Name: "fenfa_delete_product", Description: "Permanently delete a product with all variants, releases, and stored files. Irreversible: call only when the user explicitly asked, and pass the product ID again as confirm.", Annotations: destructive}, t.deleteProduct)
-	mcp.AddTool(srv, &mcp.Tool{Name: "fenfa_delete_variant", Description: "Permanently delete a variant with all its releases and stored files. Irreversible: call only when the user explicitly asked, and pass the variant ID again as confirm.", Annotations: destructive}, t.deleteVariant)
-	mcp.AddTool(srv, &mcp.Tool{Name: "fenfa_delete_release", Description: "Permanently delete one release and its stored file. Irreversible: call only when the user explicitly asked, and pass the release ID again as confirm.", Annotations: destructive}, t.deleteRelease)
+	mcp.AddTool(srv, &mcp.Tool{Name: "aota_list_products", Description: "List or search products you can access, with variant counts, platforms, downloads, and the latest version.", Annotations: readOnly}, t.list)
+	mcp.AddTool(srv, &mcp.Tool{Name: "aota_inspect_product", Description: "Inspect a product, including empty variants and every release with download counts, channel, changelog, and links.", Annotations: readOnly}, t.inspect)
+	mcp.AddTool(srv, &mcp.Tool{Name: "aota_create_product", Description: "Create a new unpublished product. An occupied slug receives a numeric suffix; use the returned slug."}, t.create)
+	mcp.AddTool(srv, &mcp.Tool{Name: "aota_ensure_variant", Description: "Find or create a platform variant keyed by platform, architecture, installer type, and identifier. Use the returned ID to upload an artifact with the AOTA CLI.", Annotations: &mcp.ToolAnnotations{IdempotentHint: true}}, t.ensureVariant)
+	mcp.AddTool(srv, &mcp.Tool{Name: "aota_update_product", Description: "Change a product's name, slug, description, or release retention. Omitted fields are kept.", Annotations: &mcp.ToolAnnotations{IdempotentHint: true}}, t.updateProduct)
+	mcp.AddTool(srv, &mcp.Tool{Name: "aota_update_variant", Description: "Change a variant's display name, minimum OS, visibility, or sort order. Omitted fields are kept.", Annotations: &mcp.ToolAnnotations{IdempotentHint: true}}, t.updateVariant)
+	mcp.AddTool(srv, &mcp.Tool{Name: "aota_update_release", Description: "Change a release's changelog, channel, or minimum OS. Omitted fields are kept; an empty string clears a field.", Annotations: &mcp.ToolAnnotations{IdempotentHint: true}}, t.updateRelease)
+	mcp.AddTool(srv, &mcp.Tool{Name: "aota_publish_product", Description: "Make the product's install page public; it lists published variants that have at least one release. Fails when no such variant exists. Call only after the user authorizes it.", Annotations: &mcp.ToolAnnotations{IdempotentHint: true}}, t.publish)
+	mcp.AddTool(srv, &mcp.Tool{Name: "aota_unpublish_product", Description: "Hide the product's install page from the public. Releases are kept.", Annotations: &mcp.ToolAnnotations{IdempotentHint: true}}, t.unpublish)
+	mcp.AddTool(srv, &mcp.Tool{Name: "aota_delete_product", Description: "Permanently delete a product with all variants, releases, and stored files. Irreversible: call only when the user explicitly asked, and pass the product ID again as confirm.", Annotations: destructive}, t.deleteProduct)
+	mcp.AddTool(srv, &mcp.Tool{Name: "aota_delete_variant", Description: "Permanently delete a variant with all its releases and stored files. Irreversible: call only when the user explicitly asked, and pass the variant ID again as confirm.", Annotations: destructive}, t.deleteVariant)
+	mcp.AddTool(srv, &mcp.Tool{Name: "aota_delete_release", Description: "Permanently delete one release and its stored file. Irreversible: call only when the user explicitly asked, and pass the release ID again as confirm.", Annotations: destructive}, t.deleteRelease)
 	if principal.Admin {
-		mcp.AddTool(srv, &mcp.Tool{Name: "fenfa_list_events", Description: "List distribution events (views, downloads, installs), newest first. Results include client IP and user agent.", Annotations: readOnly}, t.listEvents)
-		mcp.AddTool(srv, &mcp.Tool{Name: "fenfa_list_devices", Description: "List iOS devices that bound a UDID, newest first, with Apple registration status.", Annotations: readOnly}, t.listDevices)
+		mcp.AddTool(srv, &mcp.Tool{Name: "aota_list_events", Description: "List distribution events (views, downloads, installs), newest first. Results include client IP and user agent.", Annotations: readOnly}, t.listEvents)
+		mcp.AddTool(srv, &mcp.Tool{Name: "aota_list_devices", Description: "List iOS devices that bound a UDID, newest first, with Apple registration status.", Annotations: readOnly}, t.listDevices)
 	}
-	srv.AddResource(&mcp.Resource{URI: "fenfa://skill", Name: "fenfa-skill", Title: "Fenfa Agent Skill", Description: "Operating rules for Fenfa agents (SKILL.md)", MIMEType: "text/markdown"},
+	srv.AddResource(&mcp.Resource{URI: "aota://skill", Name: "aota-skill", Title: "AOTA Agent Skill", Description: "Operating rules for AOTA agents (SKILL.md)", MIMEType: "text/markdown"},
 		func(context.Context, *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-			data, err := fs.ReadFile(skills.FS, "fenfa/SKILL.md")
+			data, err := fs.ReadFile(skills.FS, "aota/SKILL.md")
 			if err != nil {
 				return nil, err
 			}
-			return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: "fenfa://skill", MIMEType: "text/markdown", Text: string(data)}}}, nil
+			return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: "aota://skill", MIMEType: "text/markdown", Text: string(data)}}}, nil
 		})
-	srv.AddPrompt(&mcp.Prompt{Name: "fenfa_release_workflow", Title: "Publish a build", Description: "Step-by-step plan to create, upload, verify, and publish a build with MCP and the Fenfa CLI.",
+	srv.AddPrompt(&mcp.Prompt{Name: "aota_release_workflow", Title: "Publish a build", Description: "Step-by-step plan to create, upload, verify, and publish a build with MCP and the AOTA CLI.",
 		Arguments: []*mcp.PromptArgument{{Name: "product", Description: "Product name or slug", Required: true}, {Name: "version", Description: "Version being released"}}},
 		func(_ context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
 			product := strings.TrimSpace(req.Params.Arguments["product"])
@@ -218,7 +218,7 @@ func NewMCPServer(db *gorm.DB, cfg *config.Config, principal *middleware.Princip
 			if v := strings.TrimSpace(req.Params.Arguments["version"]); v != "" {
 				version = " (version " + v + ")"
 			}
-			return &mcp.GetPromptResult{Description: "Publish a Fenfa build", Messages: []*mcp.PromptMessage{
+			return &mcp.GetPromptResult{Description: "Publish an AOTA build", Messages: []*mcp.PromptMessage{
 				{Role: "user", Content: &mcp.TextContent{Text: fmt.Sprintf(releaseWorkflowPrompt, product, version)}},
 			}}, nil
 		})

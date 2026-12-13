@@ -79,7 +79,7 @@ func TestMCPProductWorkflow(t *testing.T) {
 	for _, tool := range list.Tools {
 		names = append(names, tool.Name)
 	}
-	for _, name := range []string{"fenfa_create_product", "fenfa_ensure_variant", "fenfa_inspect_product", "fenfa_publish_product"} {
+	for _, name := range []string{"aota_create_product", "aota_ensure_variant", "aota_inspect_product", "aota_publish_product"} {
 		if !slices.Contains(names, name) {
 			t.Fatalf("missing MCP tool %s in %v", name, names)
 		}
@@ -105,7 +105,7 @@ func TestMCPProductWorkflow(t *testing.T) {
 		ID, Slug  string
 		Published bool
 	}
-	call("fenfa_create_product", map[string]any{"name": "Orbit", "slug": "orbit"}, &draft)
+	call("aota_create_product", map[string]any{"name": "Orbit", "slug": "orbit"}, &draft)
 	if draft.ID == "" || draft.Slug != "orbit" || draft.Published {
 		t.Fatalf("unexpected draft: %+v", draft)
 	}
@@ -115,8 +115,8 @@ func TestMCPProductWorkflow(t *testing.T) {
 		ID        string
 		Published bool
 	}
-	call("fenfa_ensure_variant", variant, &first)
-	call("fenfa_ensure_variant", variant, &second)
+	call("aota_ensure_variant", variant, &first)
+	call("aota_ensure_variant", variant, &second)
 	if first.ID == "" || !first.Published || first != second {
 		t.Fatalf("repeat ensure: %v then %v", first, second)
 	}
@@ -134,7 +134,7 @@ func TestMCPProductWorkflow(t *testing.T) {
 			}
 		}
 	}
-	call("fenfa_inspect_product", product, &info)
+	call("aota_inspect_product", product, &info)
 	if len(info.Variants) != 1 || info.Variants[0].ID != first.ID || len(info.Variants[0].Releases) != 1 {
 		t.Fatalf("wrong variant/release count: %+v", info)
 	}
@@ -153,7 +153,7 @@ func TestMCPProductWorkflow(t *testing.T) {
 		{"foreign origin", "test-admin", "https://other.invalid", http.StatusForbidden},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			body := `{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"fenfa_publish_product","arguments":{"product":"orbit"}}}`
+			body := `{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"aota_publish_product","arguments":{"product":"orbit"}}}`
 			req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
 			req.Host = ts.Listener.Addr().String()
 			req.Header.Set("Content-Type", "application/json")
@@ -179,7 +179,7 @@ func TestMCPProductWorkflow(t *testing.T) {
 		Published bool
 		PageURL   string `json:"page_url"`
 	}
-	call("fenfa_publish_product", product, &published)
+	call("aota_publish_product", product, &published)
 	if !published.Published || published.PageURL != ts.URL+"/products/orbit" {
 		t.Fatalf("unexpected publication receipt: %+v", published)
 	}

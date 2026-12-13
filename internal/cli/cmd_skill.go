@@ -12,14 +12,14 @@ import (
 )
 
 func (a *App) runSkill(args []string) error {
-	return a.dispatch(args, "skill", "fenfa skill <print|install> [flags]", map[string]func([]string) error{
+	return a.dispatch(args, "skill", "aota skill <print|install> [flags]", map[string]func([]string) error{
 		"print": a.runSkillPrint, "show": a.runSkillPrint, "install": a.runSkillInstall,
 	})
 }
 
 func (a *App) runSkillPrint(args []string) error {
 	if a.Global.Help {
-		fmt.Fprintln(a.Stdout, "Usage: fenfa skill print [--file SKILL.md]")
+		fmt.Fprintln(a.Stdout, "Usage: aota skill print [--file SKILL.md]")
 		return nil
 	}
 	fsFlags := flag.NewFlagSet("skill print", flag.ContinueOnError)
@@ -31,7 +31,7 @@ func (a *App) runSkillPrint(args []string) error {
 	if strings.HasPrefix(clean, "..") || filepath.IsAbs(clean) {
 		return &UsageError{Code: "INVALID_PATH", Message: "invalid relative skill file path"}
 	}
-	data, err := fs.ReadFile(skills.FS, "fenfa/"+clean)
+	data, err := fs.ReadFile(skills.FS, "aota/"+clean)
 	if err != nil {
 		return &UsageError{Code: "SKILL_FILE_NOT_FOUND", Message: fmt.Sprintf("embedded skill file %q not found", clean)}
 	}
@@ -40,7 +40,7 @@ func (a *App) runSkillPrint(args []string) error {
 
 func (a *App) runSkillInstall(args []string) error {
 	if a.Global.Help {
-		fmt.Fprintln(a.Stdout, "Usage: fenfa skill install [--target agents|claude|codex|cursor] [--dir <path>] [--force]")
+		fmt.Fprintln(a.Stdout, "Usage: aota skill install [--target agents|claude|codex|cursor] [--dir <path>] [--force]")
 		return nil
 	}
 	fsFlags := flag.NewFlagSet("skill install", flag.ContinueOnError)
@@ -58,17 +58,17 @@ func (a *App) runSkillInstall(args []string) error {
 		if !ok {
 			return &UsageError{Code: "INVALID_TARGET", Message: fmt.Sprintf("unknown --target %q", *target)}
 		}
-		destDir = filepath.Join(home, sub, "skills", "fenfa")
+		destDir = filepath.Join(home, sub, "skills", "aota")
 	}
 	if _, err := os.Stat(filepath.Join(destDir, "SKILL.md")); err == nil && !*force {
 		return &UsageError{Code: "ALREADY_EXISTS", Message: fmt.Sprintf("skill already installed at %s (pass --force to overwrite)", destDir)}
 	}
 	var written []string
-	err := fs.WalkDir(skills.FS, "fenfa", func(p string, d fs.DirEntry, wErr error) error {
+	err := fs.WalkDir(skills.FS, "aota", func(p string, d fs.DirEntry, wErr error) error {
 		if wErr != nil {
 			return wErr
 		}
-		rel := strings.TrimPrefix(strings.TrimPrefix(p, "fenfa"), "/")
+		rel := strings.TrimPrefix(strings.TrimPrefix(p, "aota"), "/")
 		if rel == "" || d.IsDir() {
 			return os.MkdirAll(filepath.Join(destDir, filepath.FromSlash(rel)), 0o755)
 		}
@@ -89,5 +89,5 @@ func (a *App) runSkillInstall(args []string) error {
 	if err != nil {
 		return fmt.Errorf("install skill: %w", err)
 	}
-	return a.emit(map[string]any{"installed_dir": destDir, "files": written}, "Installed Fenfa skill to %s (%d files)\n", destDir, len(written))
+	return a.emit(map[string]any{"installed_dir": destDir, "files": written}, "Installed AOTA skill to %s (%d files)\n", destDir, len(written))
 }

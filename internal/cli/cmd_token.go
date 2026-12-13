@@ -11,9 +11,9 @@ import (
 
 func (a *App) runToken(ctx context.Context, args []string) error {
 	del := func(r []string) error {
-		return a.confirmDelete(r, "token", "fenfa token delete <token-id> --yes", func(c *client.Client, id string) error { return c.DeleteToken(ctx, id) })
+		return a.confirmDelete(r, "token", "aota token delete <token-id> --yes", func(c *client.Client, id string) error { return c.DeleteToken(ctx, id) })
 	}
-	return a.dispatch(args, "token", "fenfa token <list|create|update|rotate|delete> [flags]", map[string]func([]string) error{
+	return a.dispatch(args, "token", "aota token <list|create|update|rotate|delete> [flags]", map[string]func([]string) error{
 		"list": func(r []string) error { return a.runTokenList(ctx) }, "ls": func(r []string) error { return a.runTokenList(ctx) },
 		"create": func(r []string) error { return a.runTokenSave(ctx, r, true) },
 		"update": func(r []string) error { return a.runTokenSave(ctx, r, false) },
@@ -25,7 +25,7 @@ func (a *App) runToken(ctx context.Context, args []string) error {
 // runTokenRotate replaces a token's secret. The old secret stops working at
 // once, so it needs --yes like delete.
 func (a *App) runTokenRotate(ctx context.Context, args []string) error {
-	usage := "fenfa token rotate <token-id> --yes"
+	usage := "aota token rotate <token-id> --yes"
 	if a.Global.Help {
 		fmt.Fprintln(a.Stdout, "Usage: "+usage)
 		return nil
@@ -71,7 +71,7 @@ func tokenProductNames(t client.AccessToken) string {
 
 func (a *App) runTokenList(ctx context.Context) error {
 	if a.Global.Help {
-		fmt.Fprintln(a.Stdout, "Usage: fenfa token list [--json]")
+		fmt.Fprintln(a.Stdout, "Usage: aota token list [--json]")
 		return nil
 	}
 	c, _, err := a.newClient(true)
@@ -92,9 +92,9 @@ func (a *App) runTokenList(ctx context.Context) error {
 // runTokenSave creates a token, or updates the token named by the first argument.
 // --products takes comma-separated product IDs or slugs and replaces all grants.
 func (a *App) runTokenSave(ctx context.Context, args []string, create bool) error {
-	usage := "fenfa token update <token-id> [--name <person>] [--products <id|slug,...>]  (--products \"\" removes all products)"
+	usage := "aota token update <token-id> [--name <person>] [--products <id|slug,...>]  (--products \"\" removes all products)"
 	if create {
-		usage = "fenfa token create --name <person> [--products <id|slug,...>]"
+		usage = "aota token create --name <person> [--products <id|slug,...>]"
 	}
 	if a.Global.Help {
 		fmt.Fprintln(a.Stdout, "Usage: "+usage)
@@ -139,6 +139,6 @@ func (a *App) runTokenSave(ctx context.Context, args []string, create bool) erro
 	if err != nil {
 		return err
 	}
-	return a.emit(t, "Created token %s for %s (products=%s)\n\n  %s\n\n%s The holder signs in with `fenfa auth login --token-stdin`.\n",
+	return a.emit(t, "Created token %s for %s (products=%s)\n\n  %s\n\n%s The holder signs in with `aota auth login --token-stdin`.\n",
 		t.ID, t.Name, tokenProductNames(*t), t.Token, tokenCopyHint(*t))
 }

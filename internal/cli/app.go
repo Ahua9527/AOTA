@@ -54,7 +54,7 @@ func (a *App) Run(ctx context.Context, rawArgs []string) int {
 	}
 	cmd, subArgs := rest[0], rest[1:]
 	if cmd == "-v" || cmd == "--version" || cmd == "version" {
-		return a.finish(a.emit(map[string]any{"version": a.Version, "commit": a.Commit}, "fenfa %s (%s)\n", a.Version, a.Commit))
+		return a.finish(a.emit(map[string]any{"version": a.Version, "commit": a.Commit}, "aota %s (%s)\n", a.Version, a.Commit))
 	}
 	if cmd == "help" {
 		if len(subArgs) == 0 {
@@ -79,7 +79,7 @@ func (a *App) Run(ctx context.Context, rawArgs []string) int {
 		a.printRootHelp()
 		return client.ExitOK
 	}
-	return a.handleError(&UsageError{Code: "UNKNOWN_COMMAND", Message: fmt.Sprintf("unknown command %q (run `fenfa --help` for usage)", cmd)})
+	return a.handleError(&UsageError{Code: "UNKNOWN_COMMAND", Message: fmt.Sprintf("unknown command %q (run `aota --help` for usage)", cmd)})
 }
 
 func (a *App) finish(err error) int {
@@ -233,13 +233,13 @@ func (a *App) newClient(requireToken bool) (*client.Client, *client.ResolvedConf
 		return nil, nil, err
 	}
 	if res.Server == "" {
-		return nil, res, &client.APIError{StatusCode: 401, Code: "NO_SERVER", Message: "server URL is not configured; run `fenfa auth login` or set FENFA_SERVER"}
+		return nil, res, &client.APIError{StatusCode: 401, Code: "NO_SERVER", Message: "server URL is not configured; run `aota auth login` or set AOTA_SERVER"}
 	}
 	if requireToken && !res.TokenSet {
-		return nil, res, &client.APIError{StatusCode: 401, Code: "NO_TOKEN", Message: "auth token is not configured; run `fenfa auth login` or set FENFA_TOKEN"}
+		return nil, res, &client.APIError{StatusCode: 401, Code: "NO_TOKEN", Message: "auth token is not configured; run `aota auth login` or set AOTA_TOKEN"}
 	}
 	c := client.New(res.Server, res.Token)
-	c.UploadURL, c.UserAgent = res.UploadServer, "fenfa-cli/"+a.Version
+	c.UploadURL, c.UserAgent = res.UploadServer, "aota-cli/"+a.Version
 	return c, res, nil
 }
 
@@ -279,8 +279,8 @@ func (a *App) handleError(err error) int {
 func (a *App) newTabWriter() *tabwriter.Writer { return tabwriter.NewWriter(a.Stdout, 0, 2, 2, ' ', 0) }
 
 func (a *App) printRootHelp() {
-	fmt.Fprint(a.Stdout, `fenfa - Agent-first multi-platform app distribution CLI
-Usage: fenfa <command> [subcommand] [flags]
+	fmt.Fprint(a.Stdout, `aota - Agent-first multi-platform app distribution CLI
+Usage: aota <command> [subcommand] [flags]
 
 Commands: auth, doctor, product, variant, release, device, event, settings, token, skill, schema, version
 Global Flags: --json/-j, --server/--url, --token, --upload-server, --profile, --config, --quiet/-q, --help/-h

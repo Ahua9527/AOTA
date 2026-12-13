@@ -44,11 +44,11 @@ export function App() {
         try { await unlockProduct(key, { share: shareToken }) } catch { setShareInvalid(true) }
       }
       const p = await fetchProduct(key, ac.signal)
-      setData(p); setGate(null); setLoading(false); document.title = `${p.product.name} · Fenfa`
+      setData(p); setGate(null); setLoading(false); document.title = `${p.product.name} · AOTA`
     })().catch((e: unknown) => {
       if (ac.signal.aborted) return
       setLoading(false)
-      if (e instanceof AccessRequiredError) { setGate(e); document.title = `${e.product.name} · Fenfa` }
+      if (e instanceof AccessRequiredError) { setGate(e); document.title = `${e.product.name} · AOTA` }
       else setError(e instanceof Error ? e.message : '加载失败')
     })
     return () => ac.abort()
@@ -85,7 +85,7 @@ export function App() {
   if (error || !data) {
     return (
       <div className="state-panel state-panel--error">
-        <span className="wordmark">Fenfa</span><h1>无法打开此安装页</h1><p>{error || '产品不存在或尚未公开'}</p>
+        <span className="wordmark">AOTA</span><h1>无法打开此安装页</h1><p>{error || '产品不存在或尚未公开'}</p>
       </div>
     )
   }
@@ -101,7 +101,7 @@ export function App() {
   if (!release) {
     return (
       <div className="state-panel state-panel--error">
-        <span className="wordmark">Fenfa</span><h1>暂无可安装版本</h1><p>此平台还没有发布安装包。</p>
+        <span className="wordmark">AOTA</span><h1>暂无可安装版本</h1><p>此平台还没有发布安装包。</p>
       </div>
     )
   }

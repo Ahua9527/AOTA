@@ -328,7 +328,7 @@ func AdminGetAccessTokenSecret(db *gorm.DB, cfg *config.Config) gin.HandlerFunc 
 			return
 		}
 		if err != nil {
-			errJSON(c, http.StatusInternalServerError, "INTERNAL", "token could not be decrypted; check FENFA_SECRET_KEY")
+			errJSON(c, http.StatusInternalServerError, "INTERNAL", "token could not be decrypted; check AOTA_SECRET_KEY")
 			return
 		}
 		okJSON(c, http.StatusOK, gin.H{"token": string(secret)})

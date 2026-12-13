@@ -141,7 +141,7 @@ function DevicesPanel() {
       {renaming ? (
         <Modal title="重命名设备" onClose={() => { if (!busy) setRenaming(null) }}>
           <form className="form-stack" onSubmit={saveName}>
-            <Field label="Fenfa 中的设备名称"><input className="input" value={name} onChange={(e) => setName(e.target.value)} autoFocus required disabled={busy} /></Field>
+            <Field label="AOTA 中的设备名称"><input className="input" value={name} onChange={(e) => setName(e.target.value)} autoFocus required disabled={busy} /></Field>
             {renameError ? <p className="form-error" role="alert">{renameError}</p> : null}
             <div className="modal-actions">
               <button type="button" className="btn btn--soft" disabled={busy} onClick={() => setRenaming(null)}>取消</button>
@@ -295,7 +295,7 @@ function SettingsPanel() {
             {(['local', 's3'] as const).map((st) => <button key={st} type="button" role="tab" className={joinClasses('seg-btn', f.storageType === st && 'seg-btn--on')} onClick={() => set('storageType', st)}>{st === 'local' ? 'Local' : 'S3 / R2'}</button>)}
           </div>
           <Field label="Endpoint"><input className="input" value={f.s3Endpoint} onChange={(e) => set('s3Endpoint', e.target.value)} placeholder="https://r2.cloudflarestorage.com" /></Field>
-          <Field label="Bucket"><input className="input" value={f.s3Bucket} onChange={(e) => set('s3Bucket', e.target.value)} placeholder="fenfa-releases" /></Field>
+          <Field label="Bucket"><input className="input" value={f.s3Bucket} onChange={(e) => set('s3Bucket', e.target.value)} placeholder="aota-releases" /></Field>
           <div className="field-row">
             <Field label="Access Key ID"><input className="input" value={f.s3AccessKey} onChange={(e) => set('s3AccessKey', e.target.value)} placeholder={flags.s3AccessKeySet ? '已配置，留空保持不变' : 'Access Key ID'} /></Field>
             <Field label="Secret Access Key"><input className="input" type="password" value={f.s3SecretKey} onChange={(e) => set('s3SecretKey', e.target.value)} placeholder={flags.s3Configured ? '已配置，留空保持不变' : 'Secret Access Key'} autoComplete="new-password" /></Field>
@@ -325,7 +325,7 @@ function SettingsPanel() {
             <Field label="间隔（小时）"><input className="input" type="number" min={1} max={168} value={f.backupHours} onChange={(e) => set('backupHours', e.target.value)} /></Field>
             <Field label="保留份数"><input className="input" type="number" min={1} max={365} value={f.backupKeep} onChange={(e) => set('backupKeep', e.target.value)} /></Field>
           </div>
-          <p className="hint-line">备份数据库（产品、版本记录、设备、设置和加密的签名材料），不含本地存储的安装包文件。使用上方的 S3 / R2 凭据，即使存储类型为 Local 也需要填写。恢复签名材料需要相同的 FENFA_SECRET_KEY。备份里含 S3 密钥和 Apple 私钥，存储桶请勿公开。</p>
+          <p className="hint-line">备份数据库（产品、版本记录、设备、设置和加密的签名材料），不含本地存储的安装包文件。使用上方的 S3 / R2 凭据，即使存储类型为 Local 也需要填写。恢复签名材料需要相同的 AOTA_SECRET_KEY。备份里含 S3 密钥和 Apple 私钥，存储桶请勿公开。</p>
           <div className="settings-actions">
             <span className={joinClasses('notice-line', backup.last_backup_error && 'notice-line--danger')}>
               {backup.last_backup_error ? `上次备份失败：${backup.last_backup_error}` : backup.last_backup_at ? `上次备份 ${formatDateTime(backup.last_backup_at)} · ${backup.last_backup_key}` : '尚未备份'}

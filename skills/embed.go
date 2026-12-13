@@ -2,7 +2,7 @@ package skills
 
 import "embed"
 
-// FS embeds the Fenfa Agent Skill (SKILL.md) into the binary.
+// FS embeds the AOTA Agent Skill (SKILL.md) into the binary.
 //
-//go:embed fenfa/SKILL.md
+//go:embed aota/SKILL.md
 var FS embed.FS

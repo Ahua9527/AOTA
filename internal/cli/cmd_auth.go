@@ -12,7 +12,7 @@ import (
 )
 
 func (a *App) runAuth(ctx context.Context, args []string) error {
-	return a.dispatch(args, "auth", "fenfa auth <login|status|profiles|use|logout> [flags]", map[string]func([]string) error{
+	return a.dispatch(args, "auth", "aota auth <login|status|profiles|use|logout> [flags]", map[string]func([]string) error{
 		"login":    func(r []string) error { return a.runAuthLogin(ctx, r) },
 		"status":   func([]string) error { return a.runAuthStatus(ctx) },
 		"whoami":   func([]string) error { return a.runAuthStatus(ctx) },
@@ -38,7 +38,7 @@ func probeTokenScope(ctx context.Context, c *client.Client) (string, []string, e
 
 func (a *App) runAuthLogin(ctx context.Context, args []string) error {
 	if a.Global.Help {
-		fmt.Fprintln(a.Stdout, "Usage: fenfa auth login --server <url> (--token <token> | --token-stdin) [--upload-server <url>] [--profile <name>] [--no-verify] [--no-activate]")
+		fmt.Fprintln(a.Stdout, "Usage: aota auth login --server <url> (--token <token> | --token-stdin) [--upload-server <url>] [--profile <name>] [--no-verify] [--no-activate]")
 		return nil
 	}
 	fs := flag.NewFlagSet("auth login", flag.ContinueOnError)
@@ -76,7 +76,7 @@ func (a *App) runAuthLogin(ctx context.Context, args []string) error {
 	var scopes []string
 	if !*noVerify {
 		c := client.New(serverURL, token)
-		c.UserAgent = "fenfa-cli/" + a.Version
+		c.UserAgent = "aota-cli/" + a.Version
 		if _, err := c.Health(ctx); err != nil {
 			return err
 		}
@@ -103,7 +103,7 @@ func (a *App) runAuthLogin(ctx context.Context, args []string) error {
 
 func (a *App) runAuthStatus(ctx context.Context) error {
 	if a.Global.Help {
-		fmt.Fprintln(a.Stdout, "Usage: fenfa auth status [--profile <name>] [--json]")
+		fmt.Fprintln(a.Stdout, "Usage: aota auth status [--profile <name>] [--json]")
 		return nil
 	}
 	res, err := a.resolveConfig()
@@ -116,7 +116,7 @@ func (a *App) runAuthStatus(ctx context.Context) error {
 	}
 	if res.Server != "" {
 		c := client.New(res.Server, res.Token)
-		c.UserAgent = "fenfa-cli/" + a.Version
+		c.UserAgent = "aota-cli/" + a.Version
 		if _, err := c.Health(ctx); err == nil {
 			out["healthy"] = true
 		} else {
@@ -146,7 +146,7 @@ func (a *App) runAuthStatus(ctx context.Context) error {
 
 func (a *App) runAuthProfiles() error {
 	if a.Global.Help {
-		fmt.Fprintln(a.Stdout, "Usage: fenfa auth profiles [--json]")
+		fmt.Fprintln(a.Stdout, "Usage: aota auth profiles [--json]")
 		return nil
 	}
 	cfg, err := client.LoadConfig(a.Global.ConfigPath)
@@ -169,16 +169,16 @@ func (a *App) runAuthProfiles() error {
 		rows = append(rows, []any{mark, n, p.Server, p.Token != ""})
 	}
 	return a.emitTable(map[string]any{"active_profile": cfg.ActiveProfile, "profiles": items},
-		"No profiles configured. Run `fenfa auth login --server <url> --token <token>`.", "ACTIVE\tPROFILE\tSERVER\tTOKEN", rows, "%s\t%s\t%s\t%v")
+		"No profiles configured. Run `aota auth login --server <url> --token <token>`.", "ACTIVE\tPROFILE\tSERVER\tTOKEN", rows, "%s\t%s\t%s\t%v")
 }
 
 func (a *App) runAuthUse(args []string) error {
 	if a.Global.Help {
-		fmt.Fprintln(a.Stdout, "Usage: fenfa auth use <profile>")
+		fmt.Fprintln(a.Stdout, "Usage: aota auth use <profile>")
 		return nil
 	}
 	if len(args) != 1 {
-		return &UsageError{Code: "INVALID_ARGS", Message: "usage: fenfa auth use <profile>"}
+		return &UsageError{Code: "INVALID_ARGS", Message: "usage: aota auth use <profile>"}
 	}
 	cfg, err := client.LoadConfig(a.Global.ConfigPath)
 	if err != nil {
@@ -197,7 +197,7 @@ func (a *App) runAuthUse(args []string) error {
 
 func (a *App) runAuthLogout(args []string) error {
 	if a.Global.Help {
-		fmt.Fprintln(a.Stdout, "Usage: fenfa auth logout [--profile <name>]")
+		fmt.Fprintln(a.Stdout, "Usage: aota auth logout [--profile <name>]")
 		return nil
 	}
 	cfg, err := client.LoadConfig(a.Global.ConfigPath)
@@ -221,7 +221,7 @@ func (a *App) runAuthLogout(args []string) error {
 
 func (a *App) runDoctor(ctx context.Context, _ []string) error {
 	if a.Global.Help {
-		fmt.Fprintln(a.Stdout, "Usage: fenfa doctor [--json]")
+		fmt.Fprintln(a.Stdout, "Usage: aota doctor [--json]")
 		return nil
 	}
 	res, err := a.resolveConfig()
@@ -253,7 +253,7 @@ func (a *App) runDoctor(ctx context.Context, _ []string) error {
 	add("config.token", res.TokenSet, tokMsg)
 	if res.Server != "" {
 		c := client.New(res.Server, res.Token)
-		c.UserAgent = "fenfa-cli/" + a.Version
+		c.UserAgent = "aota-cli/" + a.Version
 		if _, err := c.Health(ctx); err != nil {
 			add("server.healthz", false, err.Error())
 		} else {

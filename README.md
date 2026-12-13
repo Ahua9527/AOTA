@@ -134,7 +134,7 @@ See [`docs/config.example.json`](docs/config.example.json), [`internal/server/ro
 
 - `cmd/fenfa`, `internal/cli`, `internal/client` — standalone pure-Go CLI & HTTP SDK
 - `cmd/server`, `internal/server`, `internal/store`, `internal/web` — Gin server, SQLite/GORM, embedded UI
-- `web/front`, `web/admin`, `skills/fenfa` — React/Vite UIs and embedded Agent Skill
+- `web/front`, `web/admin`, `skills/aota` — React/Vite UIs and embedded Agent Skill
 
 ## Credits & Upstream Lineage
 

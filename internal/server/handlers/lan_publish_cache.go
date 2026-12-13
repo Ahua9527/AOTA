@@ -69,7 +69,7 @@ func (p *lanPublisher) call(c *gin.Context, path string, body, out any, failStat
 		c.Data(origin.Status, "application/json", origin.Body)
 	default:
 		log.Printf("[lan-publish] %s: %v", path, err)
-		errJSON(c, failStatus, failCode, "could not reach the Fenfa server")
+		errJSON(c, failStatus, failCode, "could not reach the AOTA server")
 	}
 	return false
 }
@@ -105,7 +105,7 @@ func (p *lanPublisher) upload(smart bool) gin.HandlerFunc {
 			return
 		}
 		if err := json.Unmarshal(answer, &prep); err != nil {
-			errJSON(c, http.StatusConflict, lanPublishUnavailable, "invalid answer from the Fenfa server")
+			errJSON(c, http.StatusConflict, lanPublishUnavailable, "invalid answer from the AOTA server")
 			return
 		}
 		work, err := os.MkdirTemp(p.dir, ".publish-")

@@ -166,7 +166,7 @@ func resignIOSRelease(ctx context.Context, db *gorm.DB, cfg *config.Config, rel 
 		return err
 	}
 	if sha == rel.SHA256 {
-		return errors.New("the build is not an Ad Hoc build Fenfa can re-sign; upload a new build")
+		return errors.New("the build is not an Ad Hoc build AOTA can re-sign; upload a new build")
 	}
 	profile := readProvisioningProfile(rel.ID, tmp)
 	updates := map[string]any{"sha256": sha, "size_bytes": size}

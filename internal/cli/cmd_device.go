@@ -12,7 +12,7 @@ import (
 )
 
 func (a *App) runDevice(ctx context.Context, args []string) error {
-	return a.dispatch(args, "device", "fenfa device <list|register|apple-status|apple-list|export> [flags]", map[string]func([]string) error{
+	return a.dispatch(args, "device", "aota device <list|register|apple-status|apple-list|export> [flags]", map[string]func([]string) error{
 		"list":         func(r []string) error { return a.runDeviceList(ctx, r) },
 		"ls":           func(r []string) error { return a.runDeviceList(ctx, r) },
 		"register":     func(r []string) error { return a.runDeviceRegister(ctx, r) },
@@ -24,7 +24,7 @@ func (a *App) runDevice(ctx context.Context, args []string) error {
 
 func (a *App) runDeviceList(ctx context.Context, args []string) error {
 	if a.Global.Help {
-		fmt.Fprintln(a.Stdout, "Usage: fenfa device list [--variant <id>] [--q <q>] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--unregistered] [--limit <n>] [--offset <n>]")
+		fmt.Fprintln(a.Stdout, "Usage: aota device list [--variant <id>] [--q <q>] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--unregistered] [--limit <n>] [--offset <n>]")
 		return nil
 	}
 	fs := flag.NewFlagSet("device list", flag.ContinueOnError)
@@ -63,7 +63,7 @@ func (a *App) runDeviceList(ctx context.Context, args []string) error {
 
 func (a *App) runDeviceRegister(ctx context.Context, args []string) error {
 	if a.Global.Help {
-		fmt.Fprintln(a.Stdout, "Usage: fenfa device register [device-ids...] [--all-unregistered] [--variant <id>]")
+		fmt.Fprintln(a.Stdout, "Usage: aota device register [device-ids...] [--all-unregistered] [--variant <id>]")
 		return nil
 	}
 	fs := flag.NewFlagSet("device register", flag.ContinueOnError)
@@ -128,7 +128,7 @@ func (a *App) runDeviceRegister(ctx context.Context, args []string) error {
 
 func (a *App) runDeviceAppleStatus(ctx context.Context) error {
 	if a.Global.Help {
-		fmt.Fprintln(a.Stdout, "Usage: fenfa device apple-status")
+		fmt.Fprintln(a.Stdout, "Usage: aota device apple-status")
 		return nil
 	}
 	c, _, err := a.newClient(true)
@@ -144,7 +144,7 @@ func (a *App) runDeviceAppleStatus(ctx context.Context) error {
 
 func (a *App) runDeviceAppleList(ctx context.Context) error {
 	if a.Global.Help {
-		fmt.Fprintln(a.Stdout, "Usage: fenfa device apple-list")
+		fmt.Fprintln(a.Stdout, "Usage: aota device apple-list")
 		return nil
 	}
 	c, _, err := a.newClient(true)
@@ -164,7 +164,7 @@ func (a *App) runDeviceAppleList(ctx context.Context) error {
 
 func (a *App) runDeviceExport(ctx context.Context, args []string) error {
 	if a.Global.Help {
-		fmt.Fprintln(a.Stdout, "Usage: fenfa device export [--out <file>] [--variant <id>] [--from YYYY-MM-DD] [--to YYYY-MM-DD]")
+		fmt.Fprintln(a.Stdout, "Usage: aota device export [--out <file>] [--variant <id>] [--from YYYY-MM-DD] [--to YYYY-MM-DD]")
 		return nil
 	}
 	fs := flag.NewFlagSet("device export", flag.ContinueOnError)
@@ -210,14 +210,14 @@ func (a *App) exportCSVToTarget(ctx context.Context, kind string, params url.Val
 
 func (a *App) runEvent(ctx context.Context, args []string) error {
 	list := func(r []string) error { return a.runEventList(ctx, r) }
-	return a.dispatch(args, "event", "fenfa event <list|export> [flags]", map[string]func([]string) error{
+	return a.dispatch(args, "event", "aota event <list|export> [flags]", map[string]func([]string) error{
 		"list": list, "ls": list, "export": func(r []string) error { return a.runEventExport(ctx, r) },
 	})
 }
 
 func (a *App) runEventList(ctx context.Context, args []string) error {
 	if a.Global.Help {
-		fmt.Fprintln(a.Stdout, "Usage: fenfa event list [--type <t>] [--variant <id>] [--release <id>] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--limit <n>] [--offset <n>]")
+		fmt.Fprintln(a.Stdout, "Usage: aota event list [--type <t>] [--variant <id>] [--release <id>] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--limit <n>] [--offset <n>]")
 		return nil
 	}
 	fs := flag.NewFlagSet("event list", flag.ContinueOnError)
@@ -243,7 +243,7 @@ func (a *App) runEventList(ctx context.Context, args []string) error {
 
 func (a *App) runEventExport(ctx context.Context, args []string) error {
 	if a.Global.Help {
-		fmt.Fprintln(a.Stdout, "Usage: fenfa event export [--kind events|releases|devices] [--out <file>] [--type <t>] [--variant <id>] [--release <id>] [--from YYYY-MM-DD] [--to YYYY-MM-DD]")
+		fmt.Fprintln(a.Stdout, "Usage: aota event export [--kind events|releases|devices] [--out <file>] [--type <t>] [--variant <id>] [--release <id>] [--from YYYY-MM-DD] [--to YYYY-MM-DD]")
 		return nil
 	}
 	fs := flag.NewFlagSet("event export", flag.ContinueOnError)

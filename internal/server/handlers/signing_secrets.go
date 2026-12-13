@@ -27,7 +27,7 @@ const (
 )
 
 var (
-	errNoSecretKey     = errors.New("FENFA_SECRET_KEY is not set; signing secrets cannot be stored or used")
+	errNoSecretKey     = errors.New("AOTA_SECRET_KEY is not set; signing secrets cannot be stored or used")
 	signingIdentifier  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$`)
 	teamSecretNames    = map[string]bool{"ios-distribution.p12": true, "ios-distribution.password": true, "developer-id.p12": true, "developer-id.password": true}
 	variantSecretNames = map[string]bool{"android.keystore": true, "store-password": true, "key-password": true}
@@ -83,7 +83,7 @@ func openSigningSecret(key []byte, s store.SigningSecret) ([]byte, error) {
 	n := gcm.NonceSize()
 	data, err := gcm.Open(nil, s.Ciphertext[:n], s.Ciphertext[n:], []byte(s.Scope+"\x00"+s.Name))
 	if err != nil {
-		return nil, errors.New("signing secret could not be decrypted; check FENFA_SECRET_KEY")
+		return nil, errors.New("signing secret could not be decrypted; check AOTA_SECRET_KEY")
 	}
 	return data, nil
 }

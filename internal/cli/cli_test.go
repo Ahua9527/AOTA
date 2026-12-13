@@ -441,7 +441,7 @@ func TestCLIEndToEndAgentWorkflow(t *testing.T) {
 
 	// 10. Skill print & install + schema
 	code, _, stdout, stderr := runCLI(t, "", "skill", "print")
-	if code != client.ExitOK || !strings.Contains(stdout, "name: fenfa") {
+	if code != client.ExitOK || !strings.Contains(stdout, "name: aota") {
 		t.Fatalf("skill print failed: code=%d stderr=%s", code, stderr)
 	}
 

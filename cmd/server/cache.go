@@ -17,7 +17,7 @@ import (
 
 func runCache(args []string) error {
 	fs := flag.NewFlagSet("cache", flag.ExitOnError)
-	origin := fs.String("origin", "", "public Fenfa HTTPS origin")
+	origin := fs.String("origin", "", "public AOTA HTTPS origin")
 	listen := fs.String("listen", "127.0.0.1:8081", "HTTP listen address behind Caddy")
 	dir := fs.String("dir", "/data/lan-cache", "dedicated cache directory")
 	keep := fs.Int("keep", lancache.DefaultKeep, fmt.Sprintf("number of recent S3 releases to keep (1-%d)", lancache.MaxKeep))
@@ -26,7 +26,7 @@ func runCache(args []string) error {
 		return fmt.Errorf("--keep must be between 1 and %d", lancache.MaxKeep)
 	}
 	if fs.NArg() != 0 || !config.IsHTTPSOrigin(*origin) {
-		return fmt.Errorf("cache requires --origin with a public Fenfa HTTPS origin")
+		return fmt.Errorf("cache requires --origin with a public AOTA HTTPS origin")
 	}
 	key, err := config.LANCacheKey()
 	if err != nil {

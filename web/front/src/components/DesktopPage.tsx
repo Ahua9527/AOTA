@@ -128,7 +128,7 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
   return (
     <div className="d-page">
       <header className="d-top">
-        <a className="d-wordmark" href={installPageUrl}>Fenfa</a>
+        <a className="d-wordmark" href={installPageUrl}>AOTA</a>
         <nav className="d-nav" aria-label="快捷导航">
           <button type="button" className="d-top-link" onClick={async () => { if (await copyText(installPageUrl)) setCopiedKey('page') }}>{copiedKey === 'page' ? '已复制链接' : '复制链接'}</button>
           <a className="d-top-link" href="/admin">后台</a>

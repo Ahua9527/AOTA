@@ -25,12 +25,12 @@ jobs:
           mkdir -p dist/clients
           for os in darwin linux windows; do
             for arch in amd64 arm64; do
-              name=fenfa
-              if [[ "$os" == windows ]]; then name=fenfa.exe; fi
+              name=aota
+              if [[ "$os" == windows ]]; then name=aota.exe; fi
               GOOS="$os" GOARCH="$arch" go build -trimpath \
                 -ldflags="-s -w -X main.version=$GITHUB_REF_NAME -X main.commit=$GITHUB_SHA" \
                 -o "$RUNNER_TEMP/$name" ./cmd/fenfa
-              archive="dist/clients/fenfa-$os-$arch"
+              archive="dist/clients/aota-$os-$arch"
               if [[ "$os" == windows ]]; then
                 zip -jq "$archive.zip" "$RUNNER_TEMP/$name"
               else

@@ -32,7 +32,7 @@ export function LoginPage({ onLogin, notice }: { onLogin: () => void; notice?: s
 
   return (
     <div className="login-page">
-      <header className="login-top"><span className="wordmark">Fenfa</span></header>
+      <header className="login-top"><span className="wordmark">AOTA</span></header>
       <main className="login-main">
         <div className="login-panel">
           <h1 className="login-title">管理后台</h1>

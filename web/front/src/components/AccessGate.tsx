@@ -23,7 +23,7 @@ export function AccessGate({ productKey, product, mode, shareInvalid, onUnlocked
   const meta = shareInvalid ? '链接已失效或已过期' : askPassword ? '此安装页需要密码' : '此安装页仅限分享链接访问'
   return (
     <div className="m-page state-page gate-page">
-      <header className="m-top"><span className="wordmark">Fenfa</span><span /></header>
+      <header className="m-top"><span className="wordmark">AOTA</span><span /></header>
       <main className="state-stage">
         <AppIcon product={product} className="app-icon app-icon--state" faded={!askPassword} />
         <h1 className="m-app-name">{product.name}</h1>
