@@ -1,0 +1,58 @@
+name: aota
+
+services:
+  aota:
+    image: ghcr.io/ahua9527/aota:${AOTA_IMAGE_TAG:-latest}
+    container_name: aota
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${AOTA_PORT:-8000}:8000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - AOTA_DATA_DIR=/data
+      - AOTA_UPLOAD_DIR=/app/uploads
+    volumes:
+      - aota-data:/data
+      - aota-uploads:/app/uploads
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://127.0.0.1:8000/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  # Optional: office LAN cache node. Start on an office machine with:
+  #   docker compose --profile cache up -d aota-cache
+  aota-cache:
+    profiles: ["cache"]
+    image: ghcr.io/ahua9527/aota:${AOTA_IMAGE_TAG:-latest}
+    container_name: aota-cache
+    restart: unless-stopped
+    command:
+      - cache
+      - --origin
+      - ${AOTA_PRIMARY_DOMAIN:?Set AOTA_PRIMARY_DOMAIN in .env}
+      - --listen
+      - 0.0.0.0:8081
+      - --dir
+      - /data/lan-cache
+    ports:
+      - "127.0.0.1:${AOTA_LAN_CACHE_PORT:-8081}:8081"
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - aota-lan-cache:/data
+    healthcheck:
+      test: ["CMD-SHELL", "printf 'HEAD / HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' | nc -w 3 127.0.0.1 8081 | grep -qi '^X-AOTA-Upload-Receipts: 1'"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  aota-data:
+  aota-uploads:
+  aota-lan-cache:

@@ -56,6 +56,23 @@
 
 ---
 
+## Deploy AOTA Server (Docker)
+
+Deploy the multi-arch server image (`ghcr.io/ahua9527/aota`, `linux/amd64` & `linux/arm64`) with zero external dependencies in under 3 minutes:
+
+```sh
+mkdir -p aota && cd aota
+curl -fsSLO https://raw.githubusercontent.com/Ahua9527/AOTA/main/docker-compose.yml
+curl -fsSL https://raw.githubusercontent.com/Ahua9527/AOTA/main/.env.example -o .env
+# Fill AOTA_PRIMARY_DOMAIN, AOTA_ADMIN_TOKEN (`openssl rand -hex 32`), and AOTA_SECRET_KEY (`openssl rand -base64 32`)
+docker compose up -d
+```
+
+- **Full Deployment Guide**: [`docs/deployment.md`](docs/deployment.md) (Single Container · Private S3 / Cloudflare R2 · Office LAN Cache · Pure-Env Reference · Upgrading)
+- **Templates**: [`docker-compose.yml`](docker-compose.yml) (includes `--profile cache` for office LAN acceleration) · [`.env.example`](.env.example)
+
+---
+
 ## Connect Your AI Agent in One Sentence
 
 Copy and send this single sentence to your AI Agent (Claude Code, Codex, Cursor, T3 Code, etc.):

@@ -52,6 +52,8 @@ func Default() *Config {
 	c.Server.Organization = "AOTA Distribution"
 	c.Server.BundleIDPrefix = "com.aota.profile"
 	c.Server.DataDir = "data"
+	c.Server.LANCache.OfficeNetworks = []string{}
+	c.Server.LANCache.TrustedProxies = []string{}
 	return c
 }
 
@@ -108,10 +110,22 @@ func applyEnv(c *Config) error {
 		{"AOTA_DB_PATH", &c.Server.DBPath},
 		{"AOTA_SIGNING_DIR", &c.Server.SigningDir},
 		{"AOTA_PRIMARY_DOMAIN", &c.Server.PrimaryDomain},
+		{"AOTA_ORGANIZATION", &c.Server.Organization},
+		{"AOTA_BUNDLE_ID_PREFIX", &c.Server.BundleIDPrefix},
+		{"AOTA_LAN_CACHE_ORIGIN", &c.Server.LANCache.Origin},
 	} {
-		if v := os.Getenv(pair.key); v != "" {
+		if v := strings.TrimSpace(os.Getenv(pair.key)); v != "" {
 			*pair.dst = v
 		}
+	}
+	if v := strings.TrimSpace(os.Getenv("AOTA_SECONDARY_DOMAINS")); v != "" {
+		c.Server.SecondaryDomains = parseCSVEnv(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("AOTA_OFFICE_NETWORKS")); v != "" {
+		c.Server.LANCache.OfficeNetworks = parseCSVEnv(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("AOTA_TRUSTED_PROXIES")); v != "" {
+		c.Server.LANCache.TrustedProxies = parseCSVEnv(v)
 	}
 	if v := os.Getenv("AOTA_DATA_DIR"); v != "" {
 		c.Server.DataDir = v
@@ -122,12 +136,19 @@ func applyEnv(c *Config) error {
 	if v := os.Getenv("AOTA_ADMIN_TOKEN"); v != "" {
 		c.Auth.AdminTokens = []string{v}
 	}
-	if v := os.Getenv("AOTA_MCP_ENABLED"); v != "" {
+	if v := strings.TrimSpace(os.Getenv("AOTA_MCP_ENABLED")); v != "" {
 		enabled, err := strconv.ParseBool(v)
 		if err != nil {
 			return errors.New("AOTA_MCP_ENABLED must be true or false")
 		}
 		c.Server.MCPEnabled = enabled
+	}
+	if v := strings.TrimSpace(os.Getenv("AOTA_PRIVATE_S3")); v != "" {
+		enabled, err := strconv.ParseBool(v)
+		if err != nil {
+			return errors.New("AOTA_PRIVATE_S3 must be true or false")
+		}
+		c.Server.PrivateS3 = enabled
 	}
 	if v := os.Getenv("AOTA_SECRET_KEY"); v != "" {
 		key, err := base64.StdEncoding.DecodeString(strings.TrimSpace(v))
@@ -137,6 +158,16 @@ func applyEnv(c *Config) error {
 		c.Server.SecretKey = key
 	}
 	return nil
+}
+
+func parseCSVEnv(raw string) []string {
+	out := []string{}
+	for _, part := range strings.Split(raw, ",") {
+		if item := strings.TrimSpace(part); item != "" {
+			out = append(out, item)
+		}
+	}
+	return out
 }
 
 func (c *Config) validateLANCache() error {
