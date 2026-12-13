@@ -102,8 +102,21 @@ Also available: prompt template `aota_release_workflow` and resource `aota://ski
 
 ## 4. Standard Workflows
 
-### Workflow A: MCP + Build-Host Single Upload
-1. Locate or create the product over MCP (`aota_list_products`, or `aota_create_product`).
+### Workflow A: Publish a Brand-New Product from Scratch
+When the user asks to publish a brand-new product (e.g., *"Use AOTA to publish a brand-new product"*):
+1. Locate the build artifacts in the workspace (or ask which files to ship) and confirm the product display name, URL slug, and whether to publish publicly immediately. Note that personal tokens (`ffp_...`) can create new products and automatically gain full control over them.
+2. **Preview first** with `--create-missing --dry-run --json` so the product, platform variants, and detected versions/architectures are verified before uploading:
+   ```sh
+   aota release publish --product <slug> --product-name "<Product Name>" --version <ver> --create-missing --dry-run --json <files...>
+   ```
+3. Run without `--dry-run` (add `--public` only when the user explicitly wants the install page public right away):
+   ```sh
+   aota release publish --product <slug> --product-name "<Product Name>" --version <ver> --create-missing --public --json <files...>
+   ```
+4. Verify with `aota_inspect_product` (or `aota product get <slug> --json`) and return the install page URL (`<AOTA_SERVER>/products/<slug>`) plus uploaded release details.
+
+### Workflow B: MCP + Build-Host Single Upload (Existing Product)
+1. Locate the product over MCP (`aota_list_products`, or `aota_create_product`).
 2. Ensure the target platform variant exists (`aota_ensure_variant`).
 3. Upload the binary from the build host with CLI:
    ```sh
@@ -111,7 +124,7 @@ Also available: prompt template `aota_release_workflow` and resource `aota://ski
    ```
 4. Verify with `aota_inspect_product`, then call `aota_publish_product` only when the user intends the product to be live.
 
-### Workflow B: Multi-Platform Batch Publish via CLI
+### Workflow C: Multi-Platform Batch Publish via CLI
 1. **Preview first** with `--dry-run --json` before sending any binaries:
    ```sh
    aota release publish --product <slug> --version 1.4.0 --create-missing --dry-run --json ./dist/*

@@ -60,6 +60,7 @@ Once you provide them, your Agent automatically detects your OS/architecture, in
 
 ### What You Can Ask Your Agent Afterward
 
+- *"Use AOTA to publish a brand-new product from my current build artifacts and make its install page live."*
 - *"List all my apps on AOTA and show the latest version of each platform."*
 - *"Upload `./dist/MyApp-1.4.0.dmg` and `./dist/MyApp-1.4.0.apk` to `my-app` and verify the release."*
 - *"Update the changelog of the latest Android build and publish the product."*
