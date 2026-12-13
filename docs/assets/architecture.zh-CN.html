@@ -1,0 +1,664 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=1320" />
+<title>AOTA 系统架构</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 1320px;
+    height: 880px;
+    overflow: hidden;
+    background: transparent;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", "Inter", sans-serif;
+    color: #0F172A;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .canvas {
+    position: relative;
+    width: 1320px;
+    height: 880px;
+    background: linear-gradient(180deg, #F8FAFC 0%, #F1F5F9 100%);
+    border: 1px solid #E2E8F0;
+    border-radius: 20px;
+    overflow: hidden;
+  }
+
+  .canvas::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background-image: radial-gradient(#CBD5E1 1px, transparent 1px);
+    background-size: 24px 24px;
+    opacity: 0.42;
+    pointer-events: none;
+  }
+
+  /* Header */
+  .header {
+    position: absolute;
+    top: 22px;
+    left: 36px;
+    right: 36px;
+    height: 58px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    z-index: 2;
+  }
+
+  .brand {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    min-width: 0;
+  }
+
+  .brand-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .brand-logo {
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    background: linear-gradient(135deg, #4F46E5 0%, #2563EB 100%);
+    color: #FFFFFF;
+    font-weight: 800;
+    font-size: 13px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    letter-spacing: -0.02em;
+    box-shadow: 0 2px 6px rgba(79, 70, 229, 0.28);
+  }
+
+  .brand-title {
+    font-size: 22px;
+    font-weight: 750;
+    letter-spacing: -0.02em;
+    color: #0F172A;
+  }
+
+  .brand-badge {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: #4338CA;
+    background: #EEF2FF;
+    border: 1px solid #C7D2FE;
+    padding: 2px 10px;
+    border-radius: 999px;
+    white-space: nowrap;
+  }
+
+  .brand-sub {
+    font-size: 12.5px;
+    color: #475569;
+    white-space: nowrap;
+  }
+
+  .legend {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    background: rgba(255, 255, 255, 0.92);
+    border: 1px solid #E2E8F0;
+    border-radius: 12px;
+    padding: 9px 16px;
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+    flex-shrink: 0;
+  }
+
+  .legend-item {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: #334155;
+    white-space: nowrap;
+  }
+
+  .legend-line {
+    width: 18px;
+    height: 3px;
+    border-radius: 2px;
+    flex-shrink: 0;
+  }
+  .legend-line.indigo { background: #4F46E5; }
+  .legend-line.emerald { background: #059669; }
+  .legend-line.amber { background: #D97706; }
+  .legend-line.slate {
+    background: repeating-linear-gradient(90deg, #64748B 0 5px, transparent 5px 8px);
+  }
+
+  /* Column Headers */
+  .col-label {
+    position: absolute;
+    top: 96px;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    color: #64748B;
+    z-index: 2;
+  }
+  .col-label.left { left: 38px; }
+  .col-label.center { left: 452px; }
+  .col-label.right { left: 980px; }
+
+  /* Card base */
+  .card {
+    position: absolute;
+    background: #FFFFFF;
+    border: 1px solid #E2E8F0;
+    border-radius: 14px;
+    padding: 15px 16px;
+    box-shadow: 0 2px 10px rgba(15, 23, 42, 0.045), 0 1px 2px rgba(15, 23, 42, 0.03);
+    z-index: 2;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+
+  .card.indigo {
+    border-color: #C7D2FE;
+    box-shadow: 0 4px 16px rgba(79, 70, 229, 0.08), 0 1px 2px rgba(15, 23, 42, 0.04);
+  }
+  .card.vps {
+    border: 1.5px solid #818CF8;
+    background: linear-gradient(180deg, #FFFFFF 0%, #FAFBFF 100%);
+    box-shadow: 0 8px 24px rgba(79, 70, 229, 0.10), 0 1px 3px rgba(15, 23, 42, 0.04);
+  }
+  .card.emerald {
+    border: 1.5px solid #6EE7B7;
+    background: linear-gradient(180deg, #FFFFFF 0%, #F4FBF8 100%);
+    box-shadow: 0 6px 20px rgba(5, 150, 105, 0.09), 0 1px 3px rgba(15, 23, 42, 0.04);
+  }
+  .card.amber {
+    border-color: #FCD34D;
+    background: linear-gradient(180deg, #FFFFFF 0%, #FFFDF7 100%);
+    box-shadow: 0 4px 16px rgba(217, 119, 6, 0.07), 0 1px 2px rgba(15, 23, 42, 0.03);
+  }
+
+  .card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .card-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+  .dot.indigo { background: #4F46E5; }
+  .dot.emerald { background: #059669; }
+  .dot.amber { background: #D97706; }
+  .dot.slate { background: #475569; }
+
+  .card-title {
+    font-size: 14.5px;
+    font-weight: 700;
+    color: #0F172A;
+    white-space: nowrap;
+  }
+
+  .pill {
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .pill.indigo { background: #EEF2FF; color: #4338CA; border: 1px solid #C7D2FE; }
+  .pill.emerald { background: #ECFDF5; color: #047857; border: 1px solid #A7F3D0; }
+  .pill.amber { background: #FFFBEB; color: #B45309; border: 1px solid #FDE68A; }
+  .pill.slate { background: #F1F5F9; color: #475569; border: 1px solid #E2E8F0; }
+
+  .chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+
+  .chip {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: #334155;
+    background: #F1F5F9;
+    border: 1px solid #E2E8F0;
+    padding: 2px 7px;
+    border-radius: 6px;
+    white-space: nowrap;
+  }
+
+  .list {
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .list li {
+    position: relative;
+    padding-left: 12px;
+    font-size: 11.8px;
+    line-height: 1.48;
+    color: #334155;
+  }
+
+  .list li::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 7px;
+    width: 4.5px;
+    height: 4.5px;
+    border-radius: 50%;
+    background: #94A3B8;
+  }
+  .card.emerald .list li::before { background: #10B981; }
+  .card.indigo .list li::before, .card.vps .list li::before { background: #6366F1; }
+  .card.amber .list li::before { background: #F59E0B; }
+
+  code {
+    font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 10.6px;
+    background: #F1F5F9;
+    color: #0F172A;
+    padding: 1px 4px;
+    border-radius: 4px;
+    border: 1px solid #E2E8F0;
+    white-space: nowrap;
+  }
+
+  /* Inner 2x2 grid for VPS */
+  .subgrid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 9px;
+    margin-top: 2px;
+  }
+
+  .subtile {
+    background: #FFFFFF;
+    border: 1px solid #E2E8F0;
+    border-radius: 10px;
+    padding: 10px 11px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .subtile-title {
+    font-size: 12px;
+    font-weight: 700;
+    color: #1E293B;
+  }
+
+  .subtile-desc {
+    font-size: 11px;
+    line-height: 1.46;
+    color: #475569;
+  }
+
+  .vps-footer {
+    margin-top: auto;
+    background: #EEF2FF;
+    border: 1px solid #C7D2FE;
+    border-radius: 8px;
+    padding: 7px 11px;
+    font-size: 11px;
+    font-weight: 600;
+    color: #3730A3;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    white-space: nowrap;
+  }
+
+  /* Inner rows for LAN Cache */
+  .cache-rows {
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    margin-top: 2px;
+  }
+
+  .cache-row {
+    background: #FFFFFF;
+    border: 1px solid #D1FAE5;
+    border-radius: 10px;
+    padding: 9px 11px;
+  }
+
+  .cache-row-title {
+    font-size: 11.8px;
+    font-weight: 700;
+    color: #065F46;
+    margin-bottom: 3px;
+  }
+
+  .cache-row-desc {
+    font-size: 11px;
+    line-height: 1.46;
+    color: #334155;
+  }
+
+  /* Exact aligned grid placements */
+  #card-agents { left: 36px; top: 120px; width: 306px; height: 174px; }
+  #card-admin  { left: 36px; top: 316px; width: 306px; height: 164px; }
+  #card-cli    { left: 36px; top: 502px; width: 306px; height: 326px; }
+
+  #card-vps    { left: 450px; top: 120px; width: 420px; height: 334px; }
+  #card-cache  { left: 450px; top: 534px; width: 420px; height: 294px; }
+
+  #card-ext    { left: 978px; top: 120px; width: 306px; height: 174px; }
+  #card-s3     { left: 978px; top: 354px; width: 306px; height: 230px; }
+  #card-office { left: 978px; top: 614px; width: 306px; height: 214px; }
+
+  /* SVG connectors overlay */
+  .connectors {
+    position: absolute;
+    inset: 0;
+    width: 1320px;
+    height: 880px;
+    z-index: 3;
+    pointer-events: none;
+  }
+
+  .edge-label {
+    position: absolute;
+    z-index: 4;
+    font-size: 10px;
+    font-weight: 700;
+    padding: 2.5px 8px;
+    border-radius: 999px;
+    white-space: nowrap;
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+    transform: translate(-50%, -50%);
+  }
+  .edge-label.indigo { background: #EEF2FF; color: #3730A3; border: 1px solid #C7D2FE; }
+  .edge-label.emerald { background: #ECFDF5; color: #065F46; border: 1px solid #6EE7B7; }
+  .edge-label.amber { background: #FFFBEB; color: #92400E; border: 1px solid #FCD34D; }
+  .edge-label.slate { background: #FFFFFF; color: #334155; border: 1px solid #CBD5E1; }
+
+  .footnote {
+    position: absolute;
+    bottom: 16px;
+    left: 38px;
+    right: 38px;
+    display: flex;
+    justify-content: space-between;
+    font-size: 11px;
+    color: #64748B;
+    z-index: 2;
+  }
+</style>
+</head>
+<body>
+<div class="canvas">
+  <!-- Header -->
+  <div class="header">
+    <div class="brand">
+      <div class="brand-row">
+        <div class="brand-logo">AO</div>
+        <div class="brand-title">AOTA</div>
+        <span class="brand-badge">系统架构</span>
+      </div>
+      <div class="brand-sub">全平台内测分发 · 服务端自动签名与 iOS 重签 · 办公室局域网缓存 · AI Agent 一句话接入</div>
+    </div>
+    <div class="legend">
+      <div class="legend-item"><span class="legend-line indigo"></span>控制面 / MCP</div>
+      <div class="legend-item"><span class="legend-line emerald"></span>局域网高速链路</div>
+      <div class="legend-item"><span class="legend-line amber"></span>私有 S3 / R2</div>
+      <div class="legend-item"><span class="legend-line slate"></span>单向出站轮询</div>
+    </div>
+  </div>
+
+  <!-- Column Headers -->
+  <div class="col-label left">1 · 发布端与 AI Agent</div>
+  <div class="col-label center">2 · 公网控制面与局域网加速</div>
+  <div class="col-label right">3 · 私有云存储与测试设备</div>
+
+  <!-- Column 1 -->
+  <div id="card-agents" class="card indigo">
+    <div class="card-head">
+      <div class="card-title-wrap"><span class="dot indigo"></span><div class="card-title">AI Agent</div></div>
+      <span class="pill indigo">一句话自动接入</span>
+    </div>
+    <div class="chips">
+      <span class="chip">Claude Code</span>
+      <span class="chip">Codex</span>
+      <span class="chip">Cursor</span>
+      <span class="chip">T3 Code</span>
+    </div>
+    <ul class="list">
+      <li>自动安装 CLI、<code>SKILL.md</code> 并配置远程 MCP</li>
+      <li>通过 <code>/mcp</code>（<code>aota_*</code> 工具）管理产品与版本</li>
+      <li>安装包二进制上传交由构建机 CLI 执行</li>
+    </ul>
+  </div>
+
+  <div id="card-admin" class="card">
+    <div class="card-head">
+      <div class="card-title-wrap"><span class="dot slate"></span><div class="card-title">Web 管理后台</div></div>
+      <span class="pill slate">/admin</span>
+    </div>
+    <ul class="list">
+      <li>管理员 Token 与按产品授权的个人 Token（<code>ffp_...</code>）</li>
+      <li>签名策略、Apple 开发者 API 与已登记 iOS 设备</li>
+      <li>密码保护、有效期分享链接与钉钉 / Webhook 通知</li>
+    </ul>
+  </div>
+
+  <div id="card-cli" class="card emerald">
+    <div class="card-head">
+      <div class="card-title-wrap"><span class="dot emerald"></span><div class="card-title">构建机 / CI</div></div>
+      <span class="pill emerald">aota CLI</span>
+    </div>
+    <div class="chips">
+      <span class="chip">macOS</span>
+      <span class="chip">Linux</span>
+      <span class="chip">Windows</span>
+      <span class="chip">--json</span>
+    </div>
+    <ul class="list">
+      <li><code>aota release publish --json</code> 批量发布</li>
+      <li>自动识别 <code>.ipa</code> <code>.apk</code> <code>.dmg</code> <code>.exe</code> <code>.AppImage</code></li>
+      <li><strong>局域网优先</strong>：探测办公室缓存 → 秒级发包内网即装</li>
+      <li><strong>公网兜底</strong>：不在办公室时自动切换分片直传 S3</li>
+      <li>支持 <code>--idempotency-key</code> 上传回执，断网重跑不重复</li>
+    </ul>
+  </div>
+
+  <!-- Column 2 -->
+  <div id="card-vps" class="card vps">
+    <div class="card-head">
+      <div class="card-title-wrap"><span class="dot indigo"></span><div class="card-title">公网控制面</div></div>
+      <span class="pill indigo">aota-server · VPS · SQLite</span>
+    </div>
+    <div class="subgrid">
+      <div class="subtile">
+        <div class="subtile-title">统一安装页与二维码</div>
+        <div class="subtile-desc">自动识别设备平台，支持密码/分享链接、iOS 清单与 UDID 自助绑定</div>
+      </div>
+      <div class="subtile">
+        <div class="subtile-title">权限控制与远程 MCP</div>
+        <div class="subtile-desc">Streamable HTTP <code>/mcp</code>、管理员与 <code>ffp_...</code> 权限隔离、<code>aota://skill</code></div>
+      </div>
+      <div class="subtile">
+        <div class="subtile-title">自动签名与 Apple API</div>
+        <div class="subtile-desc">iOS Ad Hoc、Android APK、macOS 签名公证，新设备自动重签队列</div>
+      </div>
+      <div class="subtile">
+        <div class="subtile-title">通知、更新检查与备份</div>
+        <div class="subtile-desc">钉钉 / JSON Webhook 合并推送、应用内更新检查 API、定时 S3 备份</div>
+      </div>
+    </div>
+    <div class="vps-footer">
+      <span>出口 IP 智能分流</span>
+      <span>5 分钟局域网票据 · 15 分钟 S3 预签名</span>
+    </div>
+  </div>
+
+  <div id="card-cache" class="card emerald">
+    <div class="card-head">
+      <div class="card-title-wrap"><span class="dot emerald"></span><div class="card-title">办公室局域网缓存</div></div>
+      <span class="pill emerald">aota-server cache · 可选</span>
+    </div>
+    <div class="cache-rows">
+      <div class="cache-row">
+        <div class="cache-row-title">局域网优先发布（发完办公室立刻可装）</div>
+        <div class="cache-row-desc">本地解析签名 → 主站登记 <code>lan_only: true</code> → 后台异步直传 S3 公开</div>
+      </div>
+      <div class="cache-row">
+        <div class="cache-row-title">无状态本地分发（不经 VPS 转发流量）</div>
+        <div class="cache-row-desc">凭共享密钥 <code>AOTA_LAN_CACHE_KEY</code> 本地校验 5 分钟票据，文件均经 SHA-256 校验</div>
+      </div>
+      <div class="cache-row">
+        <div class="cache-row-title">缓存侧接管 iOS 新设备重签</div>
+        <div class="cache-row-desc">每 30 秒轮询重签队列 → 本地重签缓存的 <code>.ipa</code> → 直传 S3 并通知主站切换</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Column 3 -->
+  <div id="card-ext" class="card">
+    <div class="card-head">
+      <div class="card-title-wrap"><span class="dot slate"></span><div class="card-title">公网 / 蜂窝测试设备</div></div>
+      <span class="pill amber">云端直下</span>
+    </div>
+    <ul class="list">
+      <li>随时随地扫码打开同一个公网安装页</li>
+      <li>自动签发 15 分钟有效私有 S3 预签名链接下载</li>
+      <li>自助绑定 iOS UDID → 后台自动触发重签</li>
+    </ul>
+  </div>
+
+  <div id="card-s3" class="card amber">
+    <div class="card-head">
+      <div class="card-title-wrap"><span class="dot amber"></span><div class="card-title">私有对象存储</div></div>
+      <span class="pill amber">S3 / R2</span>
+    </div>
+    <div class="chips">
+      <span class="chip">私有桶</span>
+      <span class="chip">分片直传</span>
+      <span class="chip">数据库备份</span>
+    </div>
+    <ul class="list">
+      <li>持久化保存已签名的全平台安装包与备份</li>
+      <li>接收构建机 CLI 直传或缓存机后台异步上传</li>
+      <li>每 1 分钟同步至办公室缓存（校验 <code>SHA-256</code>）</li>
+    </ul>
+  </div>
+
+  <div id="card-office" class="card emerald">
+    <div class="card-head">
+      <div class="card-title-wrap"><span class="dot emerald"></span><div class="card-title">办公室测试设备</div></div>
+      <span class="pill emerald">内网高速下载</span>
+    </div>
+    <div class="chips">
+      <span class="chip">iOS</span>
+      <span class="chip">Android</span>
+      <span class="chip">macOS</span>
+      <span class="chip">Win</span>
+      <span class="chip">Linux</span>
+    </div>
+    <ul class="list">
+      <li>打开公网安装页 → 2 秒内自动探测局域网缓存</li>
+      <li>直接走局域网高速下载（支持多办公室共用）</li>
+      <li><code>lan_only: true</code> 版本即刻可装；离线自动回退 S3</li>
+    </ul>
+  </div>
+
+  <!-- SVG Connectors (Zero Crossings!) -->
+  <svg class="connectors" viewBox="0 0 1320 880" fill="none" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <marker id="arr-indigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+        <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#4F46E5" />
+      </marker>
+      <marker id="arr-emerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+        <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#059669" />
+      </marker>
+      <marker id="arr-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+        <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#D97706" />
+      </marker>
+      <marker id="arr-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+        <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#64748B" />
+      </marker>
+    </defs>
+
+    <!-- 1. AI Agents -> VPS (/mcp) -->
+    <path d="M 342 207 L 448 207" stroke="#4F46E5" stroke-width="2.2" marker-end="url(#arr-indigo)" />
+
+    <!-- 2. Web Console -> VPS (/admin) -->
+    <path d="M 342 384 L 448 384" stroke="#4F46E5" stroke-width="2" marker-end="url(#arr-indigo)" />
+
+    <!-- 3. Build Host CLI -> VPS (REST API / Direct S3 fallback) -->
+    <path d="M 342 546 L 386 546 Q 396 546 396 536 L 396 438 Q 396 428 406 428 L 448 428"
+          stroke="#4F46E5" stroke-width="1.9" stroke-dasharray="5 4" marker-end="url(#arr-indigo)" />
+
+    <!-- 4. Build Host CLI -> Office LAN Cache (LAN-first upload) -->
+    <path d="M 342 680 L 448 680" stroke="#059669" stroke-width="2.6" marker-end="url(#arr-emerald)" />
+
+    <!-- 5. Office LAN Cache -> VPS (Outbound-only HMAC sync & 30s resign poll) -->
+    <path d="M 566 534 L 566 456" stroke="#64748B" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#arr-slate)" />
+
+    <!-- 6. Office LAN Cache -> VPS (LAN publish prepare/commit & S3 upload auth) -->
+    <path d="M 754 534 L 754 456" stroke="#4F46E5" stroke-width="2" marker-end="url(#arr-indigo)" />
+
+    <!-- 7. VPS -> External Testers (QR page & redirect) -->
+    <path d="M 870 207 L 976 207" stroke="#4F46E5" stroke-width="2.2" marker-end="url(#arr-indigo)" />
+
+    <!-- 8. S3 -> External Testers (15m presigned download) -->
+    <path d="M 1131 354 L 1131 296" stroke="#D97706" stroke-width="2.2" marker-end="url(#arr-amber)" />
+
+    <!-- 9. VPS <-> S3 (Presign & DB Backups) -->
+    <path d="M 870 406 L 976 406" stroke="#D97706" stroke-width="2.2" marker-start="url(#arr-amber)" marker-end="url(#arr-amber)" />
+
+    <!-- 10. Office LAN Cache <-> S3 (Sync & async S3 upload) -->
+    <path d="M 870 578 L 914 578 Q 924 578 924 568 L 924 538 Q 924 528 934 528 L 976 528"
+          stroke="#D97706" stroke-width="2.2" marker-start="url(#arr-amber)" marker-end="url(#arr-amber)" />
+
+    <!-- 11. Office LAN Cache -> Office Testers (Direct LAN download) -->
+    <path d="M 870 720 L 976 720" stroke="#059669" stroke-width="2.6" marker-end="url(#arr-emerald)" />
+  </svg>
+
+  <!-- Crisp Edge Labels -->
+  <div class="edge-label indigo" style="left: 396px; top: 187px;">/mcp</div>
+  <div class="edge-label indigo" style="left: 396px; top: 364px;">管理 API</div>
+  <div class="edge-label indigo" style="left: 396px; top: 488px;">API / 直传</div>
+  <div class="edge-label emerald" style="left: 396px; top: 660px;">内网优先上传</div>
+
+  <div class="edge-label slate" style="left: 566px; top: 494px;">单向出站轮询 · 1m / 30s</div>
+  <div class="edge-label indigo" style="left: 754px; top: 494px;">签名资料与登记</div>
+
+  <div class="edge-label indigo" style="left: 924px; top: 187px;">安装页 · 302</div>
+  <div class="edge-label amber" style="left: 1131px; top: 324px;">15 分钟预签名下载</div>
+  <div class="edge-label amber" style="left: 924px; top: 386px;">签发 · 备份</div>
+  <div class="edge-label amber" style="left: 924px; top: 552px;">同步 · 异步上传</div>
+  <div class="edge-label emerald" style="left: 924px; top: 700px;">局域网直下</div>
+
+  <div class="footnote">
+    <span>VPS 主站永不主动回连办公室缓存机 —— 无需公网 IP、端口映射或内网穿透。</span>
+    <span>AOTA · 基于 openprx/fenfa（MIT）二次开发</span>
+  </div>
+</div>
+</body>
+</html>

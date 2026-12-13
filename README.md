@@ -31,6 +31,18 @@
 
 ---
 
+## Architecture
+
+<p align="center">
+  <img src="./docs/assets/architecture.png" alt="AOTA System Architecture" width="100%" />
+</p>
+
+<p align="center">
+  <sub>Rendered from <a href="./docs/assets/architecture.html"><code>docs/assets/architecture.html</code></a>.</sub>
+</p>
+
+---
+
 ## What AOTA Adds Over Upstream
 
 | Area | Upstream Fenfa | AOTA |
