@@ -1283,7 +1283,7 @@ function PublishPanel({
 
   const pinnedLink = receipt ? `${window.location.origin}/products/${product.slug}?r=${receipt.release.id}` : ''
   const displaySize = formatBytes(file?.size)
-  const previewMeta = [version ? `v${version}` : t('workbench.previewVersionPlaceholder'), build ? `(${build})` : '', displaySize].filter(Boolean).join(' · ')
+  const previewMeta = [version ? `v${version}` : t('workbench.previewVersionPlaceholder'), build ? `Build ${build}` : '', displaySize].filter(Boolean).join(' · ')
 
   return (
     <div className="pub-grid">

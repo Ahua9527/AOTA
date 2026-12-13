@@ -188,7 +188,7 @@ export function LibraryPage({
                     {p.latest_version ? (
                       <>
                         <strong>v{p.latest_version}</strong>
-                        {p.latest_build ? <span className="prod-build">({p.latest_build})</span> : null}
+                        {p.latest_build ? <span className="prod-build">Build {p.latest_build}</span> : null}
                       </>
                     ) : <span className="muted-text">{t('library.noReleaseYet')}</span>}
                   </span>

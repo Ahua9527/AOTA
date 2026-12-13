@@ -38,11 +38,8 @@ export function releaseSize(r?: ReleaseItem | null): string {
 export const releaseLabel = (r?: ReleaseItem | null) =>
   r?.version ? (r.build ? `${r.version} (${r.build})` : r.version) : ''
 
-export const releaseMeta = (r?: ReleaseItem | null) => {
-  if (!r) return ''
-  const ver = r.version ? (r.build ? `v${r.version} (${r.build})` : `v${r.version}`) : r.build ? `(${r.build})` : ''
-  return [ver, releaseSize(r)].filter(Boolean).join(' · ')
-}
+export const releaseMeta = (r?: ReleaseItem | null) =>
+  r ? [r.version ? `v${r.version}` : '', r.build ? `Build ${r.build}` : '', releaseSize(r)].filter(Boolean).join(' · ') : ''
 
 export const changelogLines = (c?: string) =>
   c ? c.split(/\r?\n/).map((l) => l.replace(/^\s*[-*•]\s*/, '').trim()).filter(Boolean) : []

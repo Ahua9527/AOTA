@@ -650,9 +650,9 @@ function SettingsPanel() {
           <div className="form-stack">
             <div className="field-row-3">
               {([
-                [t('settings.appleKeyIdLabel'), 'appleKeyID', 'Key ID · ABC123DEF4'],
-                [t('settings.appleIssuerIdLabel'), 'appleIssuerID', 'Issuer ID (UUID)'],
-                [t('settings.appleTeamIdLabel'), 'appleTeamID', 'Team ID · 9X4V7K8M2P'],
+                [t('settings.appleKeyIdLabel'), 'appleKeyID', 'ABC123DEF4'],
+                [t('settings.appleIssuerIdLabel'), 'appleIssuerID', '00000000-0000-0000-0000-000000000000'],
+                [t('settings.appleTeamIdLabel'), 'appleTeamID', '9X4V7K8M2P'],
               ] as const).map(([l, k, ph]) => (
                 <Field key={k} label={l}><input className="input input--mono" value={f[k]} onChange={(e) => set(k, e.target.value)} placeholder={ph} /></Field>
               ))}

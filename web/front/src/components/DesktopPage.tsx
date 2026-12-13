@@ -240,7 +240,7 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
           {data.product.description ? <p className="d-desc">{data.product.description}</p> : null}
           <div className="d-meta-pills">
             {active?.version ? <span className="meta-pill meta-pill--strong">v{active.version}</span> : null}
-            {active?.build ? <span className="meta-pill">#{active.build}</span> : null}
+            {active?.build ? <span className="meta-pill">Build {active.build}</span> : null}
             {active?.created_at ? <span className="meta-pill">{formatReleaseTime(active.created_at)}</span> : null}
             {pinnedRelease && active?.id === pinnedRelease.id ? <span className="meta-pill meta-pill--signal">{t('desktop.pinnedVersion')}</span> : null}
           </div>
@@ -414,7 +414,7 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
           <div className="info-card">
             <div className="info-card-head">
               <h2 className="sec-h">{t('desktop.releaseNotes')}</h2>
-              {active?.version ? <span className="sec-meta">v{active.version}{active.build ? ` (${active.build})` : ''}</span> : null}
+              {active?.version ? <span className="sec-meta">v{active.version}{active.build ? ` · Build ${active.build}` : ''}</span> : null}
             </div>
             {lines.length > 0 ? (
               <ul className="notes">{lines.map((l, i) => <li key={`${i}-${l.slice(0, 12)}`}>{l}</li>)}</ul>
@@ -436,7 +436,7 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
                   <button key={k} type="button" className={joinClasses('ver-row', isOn && 'ver-row--on')} onClick={() => setSelectedID(g.id)}>
                     <span className="ver-row-title">
                       <span>{g.version ? `v${g.version}` : t('desktop.unnamedVersion')}</span>
-                      {g.build ? <span className="ver-row-build">({g.build})</span> : null}
+                      {g.build ? <span className="ver-row-build">Build {g.build}</span> : null}
                     </span>
                     <span className="release-history-meta">
                       {isProfileExpired(g.provisioning_profile) ? <span className="text-danger">{t('desktop.expiredShort')}</span> : null}

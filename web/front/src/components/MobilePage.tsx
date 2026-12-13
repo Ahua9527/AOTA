@@ -157,9 +157,9 @@ export function MobilePage({
   const shareUrl = buildUrl({}, true)
   const qr = useQrCode(shareUrl, 176)
   const lines = changelogLines(release.changelog)
-  const verText = release.version ? (release.build ? `v${release.version} (${release.build})` : `v${release.version}`) : release.build ? `(${release.build})` : ''
   const metaParts = [
-    verText,
+    release.version ? `v${release.version}` : '',
+    release.build ? `Build ${release.build}` : '',
     releaseSize(release),
     release.min_os ? `${tablet ? 'iPadOS' : platformLabel(variant.platform)} ${cleanMinOS(release.min_os)}+` : '',
   ].filter(Boolean)
@@ -213,7 +213,7 @@ export function MobilePage({
             >
               <span className="sheet-row-main">
                 <span className="sheet-row-title">
-                  {item.version}{item.build ? ` (${item.build})` : ''}
+                  {item.version}{item.build ? ` · Build ${item.build}` : ''}
                   {cur ? <span className="sheet-pill sheet-pill--current">{t('mobile.currentTag')}</span> : null}
                 </span>
                 <span className={joinClasses('sheet-row-sub', exp && 'text-danger')}>
