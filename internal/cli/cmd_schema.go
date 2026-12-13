@@ -62,7 +62,7 @@ func (a *App) runSchema(_ []string) error {
 			{"path": "version", "description": "Print version and commit info"},
 			{"path": "schema", "description": "Output machine-readable CLI schema"},
 			{"path": "help [command]", "description": "Show command help"},
-			{"path": "auth login", "description": "Save and verify server URL + token profile", "flags": []string{"--server", "--token", "--token-stdin", "--upload-server", "--profile", "--no-verify", "--no-activate"}},
+			{"path": "auth login", "description": "Save and verify server URL + token profile", "flags": []string{"--server", "--token", "--token-stdin", "--token-file", "--upload-server", "--profile", "--no-verify", "--no-activate"}},
 			{"path": "auth status", "description": "Show effective profile, sources, server health, and token scope"},
 			{"path": "auth profiles", "description": "List saved profiles"},
 			{"path": "auth use <profile>", "description": "Switch active profile"},
