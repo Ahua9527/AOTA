@@ -38,7 +38,7 @@ export function App() {
     window.addEventListener(AUTH_ERROR_EVENT, onErr)
     return () => window.removeEventListener(AUTH_ERROR_EVENT, onErr)
   }, [logout])
-  useEffect(() => { document.title = 'Fenfa 管理后台' }, [])
+  useEffect(() => { document.title = 'AOTA 管理后台' }, [])
 
   const installHref = useMemo(() => {
     const cur = route.name === 'product' ? products.find((p) => p.id === route.id) : null
@@ -62,7 +62,7 @@ export function App() {
     <FeedbackProvider>
       <div className="admin-shell">
         <header className="admin-top">
-          <a className="admin-wordmark" href="#/products">Fenfa</a>
+          <a className="admin-wordmark" href="#/products">AOTA</a>
           <nav className="admin-nav" aria-label="后台导航">
             <a className={joinClasses('admin-nav-link', productsActive && 'admin-nav-link--on')} href="#/products">产品</a>
             {isAdmin ? <a className={joinClasses('admin-nav-link', devicesActive && 'admin-nav-link--on')} href="#/devices">设备与设置</a> : null}

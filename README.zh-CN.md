@@ -141,7 +141,7 @@ fenfa token delete tok_xxx --yes                               # 立即吊销
 
 - `cmd/fenfa`、`internal/cli`、`internal/client` — 独立纯 Go CLI 与 HTTP SDK
 - `cmd/server`、`internal/server`、`internal/store`、`internal/web` — Gin 服务端、SQLite/GORM 与内嵌前端
-- `web/front`、`web/admin`、`skills/fenfa` — React/Vite 前端与内嵌 Agent Skill
+- `web/front`、`web/admin`、`skills/aota` — React/Vite 前端与内嵌 Agent Skill
 
 ## 致谢与上游
 

@@ -29,7 +29,7 @@ function StateBody({ data, topRight, faded, meta, children, footer }: {
 }) {
   return (
     <>
-      <header className="m-top"><span className="wordmark">Fenfa</span>{topRight || <span />}</header>
+      <header className="m-top"><span className="wordmark">AOTA</span>{topRight || <span />}</header>
       <main className="state-stage">
         <AppIcon product={data.product} className="app-icon app-icon--state" faded={faded} />
         <h1 className="m-app-name">{data.product.name}</h1>
@@ -259,7 +259,7 @@ export function MobilePage({ data, variant, release, latest, pinned, client }: {
     body = (
       <>
         <header className="m-top">
-          <span className="wordmark">Fenfa</span>
+          <span className="wordmark">AOTA</span>
           <div className="m-top-right">
             {pinned && latestLinkRelease ? <a className="latest-link" href={buildUrl({ r: null })}>最新 {latestLinkRelease.version} →</a> : null}
             <button type="button" className="icon-btn" onClick={() => setSheet('share')} aria-label="分享与二维码"><Icon name="share" /></button>

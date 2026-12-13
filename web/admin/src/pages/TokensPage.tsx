@@ -154,7 +154,7 @@ function SecretModal({ token, kind, onClose }: { token: AccessToken; kind: 'crea
         <button type="button" className="copy-btn" onClick={async () => { const ok = await copyText(secret); notify(ok ? '已复制' : '复制失败，请手动选择', ok ? 'success' : 'danger') }}>复制</button>
       </div>
       <p className="hint-line">{token.name}在自己电脑上登录 CLI：</p>
-      <pre className="cmd">{`printf '%s' "$TOKEN" | fenfa auth login --server ${window.location.origin} --token-stdin`}</pre>
+      <pre className="cmd">{`printf '%s' "$TOKEN" | aota auth login --server ${window.location.origin} --token-stdin`}</pre>
       <p className="hint-line">接入 MCP：请求头 <code>Authorization: Bearer &lt;Token&gt;</code></p>
       <p className="hint-line">也可以用它登录本管理后台（{window.location.origin}/admin），只会看到分配给自己的产品，并可以新建产品。</p>
       <div className="modal-actions"><button type="button" className="btn btn--primary" onClick={onClose}>我已复制</button></div>

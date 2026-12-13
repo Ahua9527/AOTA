@@ -6,7 +6,7 @@ import type { AdminVariant, SigningSecret } from '../types'
 
 const IOS_P12 = 'ios-distribution.p12', IOS_PASSWORD = 'ios-distribution.password', IOS_PEM = 'ios-distribution.pem'
 const MAC_P12 = 'developer-id.p12', MAC_PASSWORD = 'developer-id.password'
-const KEY_HELP = '签名材料加密保存在数据库里，服务器需要先设置 FENFA_SECRET_KEY：用 openssl rand -base64 32 生成一个值，加到容器的环境变量后重启 Fenfa。设置之前无法上传签名材料。'
+const KEY_HELP = '签名材料加密保存在数据库里，服务器需要先设置 AOTA_SECRET_KEY：用 openssl rand -base64 32 生成一个值，加到容器的环境变量后重启 AOTA。设置之前无法上传签名材料。'
 const IDENTITIES = {
   ios: { title: 'iOS 分发证书', p12: IOS_P12, password: IOS_PASSWORD, hint: '用于把 iOS 安装包重签为 Ad Hoc，全团队共用一个。从钥匙串导出 Apple Distribution 证书（含私钥）为 .p12。' },
   macos: { title: 'macOS Developer ID 证书', p12: MAC_P12, password: MAC_PASSWORD, hint: '用于 macOS 签名与公证。从钥匙串导出 Developer ID Application 证书（含私钥）为 .p12；公证还会用到「系统设置」里的 Apple Developer API 密钥。' },
@@ -18,7 +18,7 @@ const secretsIn = (items: SigningSecret[], scope: string): Secrets => new Map(it
 const updatedAt = (s?: SigningSecret) => (s ? `更新于 ${formatDateTime(s.updated_at)}` : '')
 const hasIOSIdentity = (team: Secrets) => team.has(IOS_PEM) || (team.has(IOS_P12) && team.has(IOS_PASSWORD))
 const hasMacIdentity = (team: Secrets) => team.has(MAC_P12) && team.has(MAC_PASSWORD)
-/** Platforms Fenfa can sign on the server. */
+/** Platforms AOTA can sign on the server. */
 export const canSignPlatform = (platform: string) => platform === 'ios' || platform === 'android' || platform === 'macos'
 
 function useSigningSecrets() {
@@ -46,7 +46,7 @@ export function SigningPanel() {
     try { await fn() } catch (e) { notify(e instanceof Error ? e.message : '操作失败', 'danger') } finally { setBusy(false); await load() }
   }
   async function requestCertificate() {
-    if (!await confirm({ title: '向 Apple 申请证书', message: 'Fenfa 会用「系统设置」里的 Apple Developer API 密钥申请一张 Apple Distribution 证书，私钥只保存在 Fenfa。每个团队的证书名额有限，申请会占用一个。', confirmText: '申请证书' })) return
+    if (!await confirm({ title: '向 Apple 申请证书', message: 'AOTA 会用「系统设置」里的 Apple Developer API 密钥申请一张 Apple Distribution 证书，私钥只保存在 AOTA。每个团队的证书名额有限，申请会占用一个。', confirmText: '申请证书' })) return
     await run(async () => { const r = await createIOSCertificate(); notify(`证书已申请，有效期至 ${formatDateTime(r.expires_at)}`, 'success') })
   }
   async function remove(kind: IdentityKind) {
@@ -58,7 +58,7 @@ export function SigningPanel() {
     await run(async () => { for (const n of names.filter((n) => team.has(n))) await deleteSigningSecret('team', n); notify('证书已删除', 'success') })
   }
 
-  const iosState = team.has(IOS_PEM) ? { text: '由 Fenfa 向 Apple 申请', on: true, at: team.get(IOS_PEM) }
+  const iosState = team.has(IOS_PEM) ? { text: '由 AOTA 向 Apple 申请', on: true, at: team.get(IOS_PEM) }
     : team.has(IOS_P12) ? { text: team.has(IOS_PASSWORD) ? '已上传 .p12' : '已上传 .p12，缺少证书密码', on: team.has(IOS_PASSWORD), at: team.get(IOS_P12) }
     : { text: '未配置', on: false, at: undefined }
   const macState = team.has(MAC_P12) ? { text: team.has(MAC_PASSWORD) ? '已上传 .p12' : '已上传 .p12，缺少证书密码', on: team.has(MAC_PASSWORD), at: team.get(MAC_P12) }
@@ -195,7 +195,7 @@ export function SigningModal({ variant, onClose, onChanged }: { variant: AdminVa
           {platform === 'ios' ? (
             <>
               <Field label="Bundle ID"><input className="input" value={f.identifier} onChange={(e) => setF({ ...f, identifier: e.target.value })} placeholder="com.example.app" disabled={busy} /></Field>
-              <p className="hint-line">Fenfa 会用团队的 iOS 分发证书把安装包重签为 Ad Hoc，并通过 Apple Developer API 自动生成描述文件，包含所有已在 Apple 登记的设备。</p>
+              <p className="hint-line">AOTA 会用团队的 iOS 分发证书把安装包重签为 Ad Hoc，并通过 Apple Developer API 自动生成描述文件，包含所有已在 Apple 登记的设备。</p>
               {!hasIOSIdentity(team) ? <p className="warn-line">还没有可用的团队 iOS 分发证书，签名会失败。请先到 <a href="#/signing">设备与设置 → 签名</a> 添加。</p> : null}
               <div className="secret-list">
                 <span className="field-label">已生成的描述文件</span>
@@ -228,7 +228,7 @@ export function SigningModal({ variant, onClose, onChanged }: { variant: AdminVa
             </>
           ) : (
             <>
-              <p className="hint-line">开启后，Fenfa 会用团队的 Developer ID 证书签名，再用「系统设置」里的 Apple Developer API 密钥提交 Apple 公证。</p>
+              <p className="hint-line">开启后，AOTA 会用团队的 Developer ID 证书签名，再用「系统设置」里的 Apple Developer API 密钥提交 Apple 公证。</p>
               {!hasMacIdentity(team) ? <p className="warn-line">还没有可用的团队 Developer ID 证书，签名会失败。请先到 <a href="#/signing">设备与设置 → 签名</a> 添加。</p> : null}
             </>
           )}

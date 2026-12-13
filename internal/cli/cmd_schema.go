@@ -24,15 +24,15 @@ func structJSONFields(t reflect.Type) []map[string]any {
 
 func (a *App) runSchema(_ []string) error {
 	if a.Global.Help {
-		fmt.Fprint(a.Stdout, "Usage: fenfa schema\n\nOutputs a machine-readable JSON schema of CLI commands, flags, exit codes, artifact rules, and manifest fields.\n")
+		fmt.Fprint(a.Stdout, "Usage: aota schema\n\nOutputs a machine-readable JSON schema of CLI commands, flags, exit codes, artifact rules, and manifest fields.\n")
 		return nil
 	}
 	a.writeJSON(map[string]any{
-		"name": "fenfa", "version": a.Version, "commit": a.Commit,
+		"name": "aota", "version": a.Version, "commit": a.Commit,
 		"config_precedence": []string{
 			"cli_flags (--server/--url, --token, --upload-server, --profile, --config)",
-			"env (FENFA_SERVER/FENFA_URL, FENFA_TOKEN, FENFA_UPLOAD_URL, FENFA_PROFILE, FENFA_CONFIG)",
-			"profile (~/.config/fenfa/config.json, 0600)",
+			"env (AOTA_SERVER/AOTA_URL, AOTA_TOKEN, AOTA_UPLOAD_URL, AOTA_PROFILE, AOTA_CONFIG; legacy FENFA_* supported)",
+			"profile (~/.config/aota/config.json, 0600)",
 		},
 		"global_flags_note":    "Global flags may appear anywhere before '--'.",
 		"upload_routing":       "Uploads try the office cache the server names first (when reachable from this machine and the variant is not signed on the server), then direct S3 upload, then the server. A release published through the cache has lan_only=true: office networks can install it at once, and it becomes public when the cache finishes uploading it to S3. After the cache accepted a file, errors are final. When the server reports upload_receipts, each upload carries a request key saved on this machine until the upload is confirmed (a batch publish: until the whole command, including --public, is): after an error, run the same command again; it reports the release already recorded instead of uploading it twice. --idempotency-key sets the key yourself (CI); release publish extends it per artifact path within the batch. Against an older server, check the product before uploading again; an upload whose key is still saved is refused there (UNCONFIRMED_UPLOAD). --no-lan-cache skips the cache.",
@@ -45,11 +45,11 @@ func (a *App) runSchema(_ []string) error {
 		},
 		"global_flags": []map[string]any{
 			{"name": "--json", "short": "-j", "type": "bool", "description": "Emit deterministic JSON envelope {\"ok\": true, \"data\": ...}"},
-			{"name": "--server", "alias": "--url", "env": "FENFA_SERVER|FENFA_URL", "type": "string", "description": "Fenfa server base URL"},
-			{"name": "--token", "env": "FENFA_TOKEN", "type": "string", "description": "Admin or personal (ffp_...) auth token"},
-			{"name": "--upload-server", "env": "FENFA_UPLOAD_URL", "type": "string", "description": "Separate upload domain override"},
-			{"name": "--profile", "env": "FENFA_PROFILE", "type": "string", "description": "Named profile from ~/.config/fenfa/config.json"},
-			{"name": "--config", "env": "FENFA_CONFIG", "type": "string", "description": "Path to CLI config file"},
+			{"name": "--server", "alias": "--url", "env": "AOTA_SERVER|AOTA_URL", "type": "string", "description": "AOTA server base URL"},
+			{"name": "--token", "env": "AOTA_TOKEN", "type": "string", "description": "Admin or personal (ffp_...) auth token"},
+			{"name": "--upload-server", "env": "AOTA_UPLOAD_URL", "type": "string", "description": "Separate upload domain override"},
+			{"name": "--profile", "env": "AOTA_PROFILE", "type": "string", "description": "Named profile from ~/.config/aota/config.json"},
+			{"name": "--config", "env": "AOTA_CONFIG", "type": "string", "description": "Path to CLI config file"},
 			{"name": "--quiet", "short": "-q", "type": "bool", "description": "Suppress upload progress output"},
 			{"name": "--help", "short": "-h", "type": "bool", "description": "Show command help"},
 		},
@@ -96,12 +96,12 @@ func (a *App) runSchema(_ []string) error {
 			{"path": "settings get", "description": "Get system settings (secrets redacted)"},
 			{"path": "settings set", "description": "Update system settings (merges partial fields)", "flags": []string{"--primary-domain", "--secondary-domains", "--organization", "--storage-type", "--upload-domain", "--s3-endpoint", "--s3-bucket", "--s3-access-key", "--s3-secret-key", "--s3-public-url", "--apple-key-id", "--apple-issuer-id", "--apple-team-id", "--apple-private-key-file"}},
 			{"path": "token list", "description": "List personal access tokens and their products (admin token only)"},
-			{"path": "token create", "description": "Create a personal token for one person; the plaintext is printed, and admins can copy it again in the admin console when the server has FENFA_SECRET_KEY. The token fully controls its products, may create products (auto-granted), and works for CLI, REST, and MCP", "flags": []string{"--name", "--products"}},
+			{"path": "token create", "description": "Create a personal token for one person; the plaintext is printed, and admins can copy it again in the admin console when the server has AOTA_SECRET_KEY. The token fully controls its products, may create products (auto-granted), and works for CLI, REST, and MCP", "flags": []string{"--name", "--products"}},
 			{"path": "token update <token-id>", "description": "Rename a token or replace its products (--products \"\" removes all)", "flags": []string{"--name", "--products"}},
 			{"path": "token rotate <token-id>", "description": "Replace a token's secret, keeping its name and products; the new plaintext is printed and the old token stops working at once", "flags": []string{"--yes"}},
 			{"path": "token delete <token-id>", "description": "Revoke a personal token immediately", "flags": []string{"--yes", "--force"}},
-			{"path": "skill print", "description": "Print embedded Fenfa Agent SKILL.md", "flags": []string{"--file"}},
-			{"path": "skill install", "description": "Install embedded Fenfa Agent Skill", "flags": []string{"--target", "--dir", "--force"}},
+			{"path": "skill print", "description": "Print embedded AOTA Agent SKILL.md", "flags": []string{"--file"}},
+			{"path": "skill install", "description": "Install embedded AOTA Agent Skill", "flags": []string{"--target", "--dir", "--force"}},
 		},
 	})
 	return nil

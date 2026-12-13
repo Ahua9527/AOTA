@@ -196,7 +196,7 @@ func (k *uploadKeys) prepare(ctx context.Context, req *client.UploadRequest, exp
 		switch {
 		case err == nil:
 			return nil, nil, &client.APIError{StatusCode: http.StatusConflict, Code: "UNCONFIRMED_UPLOAD", Message: fmt.Sprintf(
-				"an earlier run of this upload ended with an unknown result and its request key is saved in %s, but this server no longer keeps upload receipts, so it cannot tell whether that run recorded a release. Check `fenfa release list <product>`; only if the release is not there, delete that file and run the command again", path)}
+				"an earlier run of this upload ended with an unknown result and its request key is saved in %s, but this server no longer keeps upload receipts, so it cannot tell whether that run recorded a release. Check `aota release list <product>`; only if the release is not there, delete that file and run the command again", path)}
 		case errors.Is(err, os.ErrNotExist):
 			return nil, nil, nil
 		default:
@@ -303,7 +303,7 @@ func uploadFailed(err error, p *pendingUpload) error {
 	if errors.As(err, &apiErr) && (apiErr.StatusCode >= 400 && apiErr.StatusCode < 500 || apiErr.Code == "LAN_QUEUE_FAILED") {
 		return err
 	}
-	hint := "the result is unknown: the release may have been recorded. This server does not keep upload receipts, so running the command again may record a second release; check `fenfa release list <product>` first"
+	hint := "the result is unknown: the release may have been recorded. This server does not keep upload receipts, so running the command again may record a second release; check `aota release list <product>` first"
 	switch {
 	case p != nil && p.path == "":
 		hint = "the result is unknown: the release may have been recorded. Run the command again with the same --idempotency-key: the server then answers with that release instead of recording a second one"

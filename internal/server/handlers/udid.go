@@ -215,7 +215,7 @@ func UDIDProfile(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 		c.Header("Content-Type", "application/x-apple-aspen-config")
 		c.Header("Content-Disposition", `attachment; filename="profile.mobileconfig"`)
 		c.String(http.StatusOK, mobileconfig(primaryDomain+"/udid/callback?nonce="+nonce, org, cfg.GetBundleIDPrefix()+".profile-service",
-			org+" - Device Registration", "Register this device for app installation on this Fenfa site.",
+			org+" - Device Registration", "Register this device for app installation on this AOTA site.",
 			[]string{"UDID", "PRODUCT", "VERSION", "DEVICE_NAME"}, nonce))
 	}
 }

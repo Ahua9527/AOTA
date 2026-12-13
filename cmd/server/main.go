@@ -28,14 +28,14 @@ func main() {
 		args = args[1:]
 	}
 	if len(args) == 1 && (args[0] == "version" || args[0] == "-v" || args[0] == "--version") {
-		fmt.Printf("fenfa-server %s (%s)\n", version, commit)
+		fmt.Printf("aota-server %s (%s)\n", version, commit)
 		return
 	}
 	if len(args) > 0 && args[0] == "cache" {
 		log.Fatal(runCache(args[1:]))
 	}
 
-	fs := flag.NewFlagSet("fenfa-server", flag.ExitOnError)
+	fs := flag.NewFlagSet("aota-server", flag.ExitOnError)
 	var cfgPath string
 	fs.Func("config", "server configuration file (default: config.json if present)", func(p string) error {
 		if p == "" {
@@ -69,7 +69,16 @@ func main() {
 		log.Fatalf("mkdir data dir: %v", err)
 	}
 	if cfg.Server.DBPath == "" {
-		cfg.Server.DBPath = filepath.Join(cfg.Server.DataDir, "fenfa.db")
+		aotaDB := filepath.Join(cfg.Server.DataDir, "aota.db")
+		legacyDB := filepath.Join(cfg.Server.DataDir, "fenfa.db")
+		if _, err := os.Stat(aotaDB); err != nil {
+			if _, lErr := os.Stat(legacyDB); lErr == nil {
+				cfg.Server.DBPath = legacyDB
+			}
+		}
+		if cfg.Server.DBPath == "" {
+			cfg.Server.DBPath = aotaDB
+		}
 	}
 	db, err := store.OpenDB(cfg.Server.DBPath)
 	if err != nil {
@@ -96,6 +105,6 @@ func main() {
 	if cfg.Server.Port == "" {
 		cfg.Server.Port = "8000"
 	}
-	log.Printf("fenfa-server %s (%s) listening on :%s", version, commit, cfg.Server.Port)
+	log.Printf("aota-server %s (%s) listening on :%s", version, commit, cfg.Server.Port)
 	log.Fatal(g.Run(":" + cfg.Server.Port))
 }
