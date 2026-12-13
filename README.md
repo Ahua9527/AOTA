@@ -2,7 +2,7 @@
 
 # AOTA
 
-**Self-hosted app distribution for iOS, iPadOS, Android, macOS, Windows & Linux — with an office LAN cache, server-side signing, and a CLI/MCP built for agents**
+**Self-hosted multi-platform over-the-air (OTA) build distribution — with server-side signing, shared office LAN caching, and an agent-ready CLI & MCP server**
 
 <p>
   <strong>English</strong> &nbsp;·&nbsp; <a href="./README.zh-CN.md">简体中文</a>
@@ -16,131 +16,212 @@
 </p>
 
 <p>
-  <a href="#what-aota-adds">What AOTA Adds</a> &nbsp;·&nbsp;
+  <a href="#features">Features</a> &nbsp;·&nbsp;
   <a href="#quick-start">Quick Start</a> &nbsp;·&nbsp;
   <a href="#guides">Guides</a> &nbsp;·&nbsp;
-  <a href="#configuration--architecture">Architecture</a> &nbsp;·&nbsp;
-  <a href="#credits--upstream-lineage">Credits</a>
+  <a href="#configuration">Configuration</a> &nbsp;·&nbsp;
+  <a href="#architecture">Architecture</a>
 </p>
 
 </div>
 
 ---
 
-AOTA is a self-hosted over-the-air distribution server: upload a build once, and testers install it from a QR-code page on their phone or computer. It is a single Go binary with an embedded React admin console and install page, SQLite for data, and optional S3/R2 for packages. On top of that, AOTA signs builds on the server, registers new iOS devices and re-signs for them automatically, serves an office from a LAN cache, and lets a CI runner or an AI agent publish through the `aota` CLI, an Agent Skill, or remote MCP.
+**AOTA** is a self-hosted application distribution server designed for mobile and desktop teams. Upload an installer once and share a clean QR-code download page with testers across iOS, iPadOS, Android, macOS, Windows, and Linux.
 
-> [!NOTE]
-> **Upstream Lineage**: AOTA is a secondary development of **[openprx/fenfa](https://github.com/openprx/fenfa)** (MIT). The upstream history is preserved. All binaries (`aota-server`, `aota`), environment variables (`AOTA_*`), database files (`aota.db`), and MCP tools (`aota_*`) use the `AOTA` / `aota` namespace.
+It ships as a single Go binary (`aota-server`) embedding a React + TypeScript install portal and admin console, backed by SQLite (`aota.db`) and optional S3/R2 object storage. Beyond basic hosting, AOTA handles server-side signing and Apple notarization, automates iOS UDID enrollment and Ad Hoc re-signing, accelerates office downloads and CI uploads via a shared LAN cache, and gives CI pipelines and AI agents first-class automation through the standalone `aota` CLI, an embedded Agent Skill, and a Streamable HTTP MCP server.
 
 ---
 
-## What AOTA Adds
+## Features
 
-| Area | Upstream Fenfa | AOTA |
-| :--- | :--- | :--- |
-| **Publishing** | Web upload with upload tokens | Standalone `aota` CLI (`aota release publish --json`), multipart uploads straight to S3, and LAN-first publishing through the office cache |
-| **Agents & automation** | — | Agent Skill (`aota skill install`), remote Streamable HTTP MCP (`/mcp`), machine-readable `aota schema` |
-| **Access** | Admin and upload tokens | Admin tokens plus per-person tokens scoped to their own products, usable in the CLI, REST, MCP, and admin console |
-| **Signing** | Manual signing before upload | Server-side iOS Ad Hoc signing, Android APK signing, macOS signing and notarization, with signing secrets encrypted at rest |
-| **iOS devices** | UDID binding and Apple Developer API registration | Device names, iOS/iPadOS labels, and automatic re-signing of the newest build when new devices are registered |
-| **Distribution** | Direct download or S3/R2 | Shared office LAN cache with private S3 fallback, "uploading" state until S3 has the build, and install-page access control |
-| **Operations** | — | DingTalk/JSON release webhooks, in-app update check API, per-platform release retention, scheduled S3 backups |
-
-### Highlights
-
-- **LAN-first publishing**: the CI runner hands the build to the office cache, which signs it so the office can install right away, then uploads it to S3 in the background. Until S3 has it, the public page shows "uploading" and the update check keeps it hidden. If the cache is down, the runner uploads straight to S3. See [`docs/shared-lan-cache.zh-CN.md`](docs/shared-lan-cache.zh-CN.md).
-- **New devices without a new upload**: when an admin registers testers' devices with Apple, AOTA re-signs the newest iOS build for them — on the office cache when it can, on the server otherwise.
-- **Built for agents**: the CLI prints `--json` results and documents its exit codes in `aota schema`, the Agent Skill teaches the release workflow, and MCP exposes products, variants, and releases with confirmation on deletes.
+| Capability | Details |
+| :--- | :--- |
+| **Multi-platform OTA** | iOS/iPadOS (`.ipa` over `itms-services://` + UDID `.mobileconfig`), Android (`.apk`), macOS (`.dmg`, `.pkg`, `.zip`), Windows (`.exe`, `.msi`, `.zip`), Linux (`.AppImage`, `.deb`, `.rpm`, `.tar.gz`). |
+| **Server & Cache Signing** | Automatic iOS Ad Hoc provisioning & signing (`zsign`), Android APK signing (`apksigner`), macOS Developer ID signing + Apple notarization & stapling (`rcodesign`), with signing materials encrypted at rest via `AOTA_SECRET_KEY`. |
+| **Auto iOS Re-signing** | Registering new iOS devices with Apple automatically triggers background re-signing of the latest iOS builds whose provisioning profile lacked them — on the office cache when present, or on the server otherwise. |
+| **Office LAN Cache** | Run `aota-server cache` on an office host for instant LAN installs (`lan_only: true`) while S3 uploads finish in the background, automatic office-IP split routing with private S3 fallback, and cache-offloaded iOS re-signing. |
+| **Standalone `aota` CLI** | Pure-Go (`CGO_ENABLED=0`) client with automatic platform/arch detection, direct multipart S3 uploads, batch `release publish`, and crash-safe upload receipts (`--idempotency-key` / `pending-uploads/`). |
+| **AI Agent Skill & MCP** | Embedded Agent Skill (`aota skill install --target agents`), machine-readable `aota schema`, and remote Streamable HTTP MCP (`/mcp`) exposing `aota_*` tools, `aota://skill`, and `aota_release_workflow`. |
+| **Access Control & Tokens** | Public, password-protected (PBKDF2), or expiring share-link install pages; admin tokens plus per-person tokens (`ffp_...`) scoped to assigned/created products across CLI, REST, MCP, and the admin console. |
+| **Operations** | Batched DingTalk & JSON webhooks (`X-AOTA-Signature`), unauthenticated in-app update check API, per-variant release retention, and scheduled SQLite snapshots (`VACUUM INTO`) to S3/R2. |
 
 ---
 
 ## Quick Start
 
-### Server (Docker)
+### 1. Server (Docker)
 
 ```bash
-docker build -t aota-server:local .
-docker run -d --name aota --restart=unless-stopped -p 127.0.0.1:8000:8000 \
-  -e AOTA_ADMIN_TOKEN -e AOTA_PRIMARY_DOMAIN \
-  -v aota-data:/data -v aota-uploads:/app/uploads aota-server:local
+docker build -t aota:local .
+
+docker run -d \
+  --name aota \
+  --restart unless-stopped \
+  -p 127.0.0.1:8000:8000 \
+  -e AOTA_ADMIN_TOKEN="$(openssl rand -hex 32)" \
+  -e AOTA_SECRET_KEY="$(openssl rand -base64 32)" \
+  -e AOTA_PRIMARY_DOMAIN="https://ota.example.com" \
+  -e AOTA_MCP_ENABLED="true" \
+  -v aota-data:/data \
+  -v aota-uploads:/app/uploads \
+  aota:local
 ```
 
-Open `http://localhost:8000/admin` with your admin token, or mount a configured copy of [`docs/config.example.json`](docs/config.example.json) read-only at `/app/config.json`.
+Open `/admin` with your `AOTA_ADMIN_TOKEN` (or mount a configured [`docs/config.example.json`](docs/config.example.json) read-only at `/app/config.json`).
 
-### CLI & Agent Skill
+### 2. Standalone CLI (`aota`) & Agent Skill
 
-Build `./aota` with `make client` (Go 1.25.8+; `make run` also needs Node.js and a C compiler for local server dev):
+Build the pure-Go CLI with `make client` (Go 1.25.8+; `make server` or `make run` also requires Node.js and a C compiler for SQLite CGO):
 
 ```bash
-printf '%s' "$AOTA_TOKEN" | aota auth login --server https://ota.example.com --token-stdin
-aota doctor --json
-aota release publish --product my-app --product-name "My App" --version 1.4.0 --create-missing --public --json ./dist/*
-aota skill install --target agents && aota schema
+make client
+
+printf '%s' "$AOTA_TOKEN" | ./aota auth login --server https://ota.example.com --token-stdin
+./aota doctor --json
+./aota release publish \
+  --product my-app \
+  --product-name "My App" \
+  --version 1.4.0 \
+  --create-missing \
+  --public \
+  --json ./dist/*
+
+./aota skill install --target agents
+./aota schema
 ```
+
+### 3. Shared Office LAN Cache (Optional)
+
+When storing packages in private S3/R2, run the same version of `aota-server` in cache mode inside your office network (behind a TLS reverse proxy such as Caddy):
+
+```bash
+export AOTA_LAN_CACHE_KEY="<same-32-byte-base64-key-as-vps>"
+aota-server cache \
+  --origin https://ota.example.com \
+  --listen 127.0.0.1:8081 \
+  --dir /data/lan-cache
+```
+
+See [`docs/shared-lan-cache.zh-CN.md`](docs/shared-lan-cache.zh-CN.md) for the complete dual-office cache, firewall, Caddy, and LAN-first upload setup guide.
+
+---
 
 ## Guides
 
-### Remote MCP
+### Server-Side Signing & Auto iOS Re-Signing
 
-Set `-e AOTA_MCP_ENABLED=true` (or `server.mcp_enabled`) and `AOTA_PRIMARY_DOMAIN`, then connect Streamable HTTP to `/mcp` with `Authorization: Bearer <admin or personal token>`.
+- **Encrypted Signing Secrets**: Set `AOTA_SECRET_KEY` (32 random bytes, base64-encoded via `openssl rand -base64 32`) to encrypt signing keys, certificates, and provisioning profiles inside SQLite under `/admin/api/signing/secrets`. Database-stored policies and materials take precedence over `AOTA_SIGNING_DIR` (see [`internal/server/handlers/release_signing.go`](internal/server/handlers/release_signing.go)).
+- **iOS Ad Hoc & Apple Developer Integration**: Configure App Store Connect API credentials under System Settings. You can generate an Apple Distribution certificate directly via System Settings / Signing (`POST /admin/api/signing/ios-certificate`), which uses one team certificate slot. When testers enroll new iOS/iPadOS devices via `/udid/profile.mobileconfig` and an admin registers them with Apple, AOTA automatically re-signs the newest release of every server-signed iOS variant whose Ad Hoc profile lacks the new devices (and cleans up older AOTA-created profiles for that bundle ID).
+- **Android & macOS**: Android `.apk` builds are signed with `apksigner`. macOS variants with automatic signing enabled are signed and notarized with Apple; when automatic signing is off, AOTA verifies notarization online via `rcodesign staple` (DMGs and PKGs must themselves be signed and notarized, ZIPs must contain a single notarized `.app`; anything else is rejected with `422 NOT_NOTARIZED`).
 
-- Tools: `aota_list_products`, `aota_inspect_product`, `aota_create_product`, `aota_ensure_variant`, `aota_update_product`, `aota_update_variant`, `aota_update_release`, `aota_publish_product`, `aota_unpublish_product`, `aota_delete_product`, `aota_delete_variant`, `aota_delete_release`; admin tokens also get `aota_list_events` and `aota_list_devices`. Delete tools require `confirm` to repeat the resource's exact ID.
-- Resource `aota://skill` (the Agent Skill) and prompt `aota_release_workflow`.
-- Binaries cannot be uploaded over MCP. Workflow: `aota_create_product` → `aota_ensure_variant` → `aota release upload --variant <id>` → `aota_inspect_product` → `aota_publish_product` (refused until a published variant has a release). A release published through the office cache and still uploading to S3 shows `lan_only: true` in `aota_inspect_product`; it becomes public by itself, so do not upload it again.
-- MCP accepts only requests addressed to `primary_domain`, `secondary_domains`, or loopback. Reverse proxies must forward the original Host (nginx: `proxy_set_header Host $host;`), otherwise requests get HTTP 403.
+### Office LAN Cache & Idempotent Upload Receipts
 
-### Personal tokens
+- **LAN-First Publishing**: When S3 storage is active and the server advertises a reachable `lan_cache.origin`, `aota release upload` and `aota release publish` send artifacts to the office cache first. The cache parses and signs the build locally, saves it to disk, and commits a `lan_only: true` release (`uploading (office only)` in `aota release list`) so office testers can install immediately. In the background, the cache uploads the package to S3 and flips the release to `public` automatically. Pass `--no-lan-cache` to bypass the cache and upload straight to S3.
+- **Direct Multipart S3 Uploads**: When the office cache is not used (or for `AOTA_SIGNING_DIR` / macOS notarization variants), CLI uploads stream parts directly to S3, after which the server processes, signs, or staples as needed.
+- **Idempotent Upload Receipts**: When the server reports `upload_receipts: true` (`/admin/api/upload-config`, `X-AOTA-Upload-Receipts: 1`), the CLI persists request keys in `pending-uploads/` under `~/.config/aota/` until upload (and batch `--public`) confirmation completes. Rerunning an interrupted command queries `/admin/api/upload-receipts` and replays the recorded release instead of uploading a duplicate; CI jobs can supply a deterministic `--idempotency-key`.
+- **Download Split Routing**: Office IPs listed in `server.lan_cache.office_networks` probe the cache over HTTPS (2s timeout, verified against `X-AOTA-SHA256`) and download via 5-minute signed cache tickets, seamlessly falling back to 15-minute presigned S3 URLs outside the office or when a build is not yet cached.
 
-Admins can issue one token per person (`ffp_...`) and assign products to it. The holder sees and fully controls only those products, plus products they create, across the CLI, REST, and MCP. Settings, devices, events, Apple registration, and token management stay limited to configured admin tokens. The holder can also sign in to the admin console with it and sees only their products, plus the option to create new ones. Sign-in checks only the token's hash. With `AOTA_SECRET_KEY` set, the plaintext is also stored encrypted, and admins can copy it again from the "Tokens" page; without it, the plaintext is shown once, at creation or rotation. Tokens created before this, or without the key, can be copied again after one rotation. Rotating issues a new secret and invalidates the old one at once, keeping the name and products. Manage tokens on the admin "Tokens" page or with `aota token create --name <person> --products <slug,...>`, `aota token update`, `aota token rotate --yes`, and `aota token delete --yes`.
+### Remote MCP (`/mcp`) & Agent Skill
 
-### Release webhooks
+Enable MCP with `AOTA_MCP_ENABLED=true` (or `server.mcp_enabled`) and a valid HTTP/HTTPS `AOTA_PRIMARY_DOMAIN`, then connect any Streamable HTTP MCP client to `/mcp` with `Authorization: Bearer <admin or personal token>`:
 
-Admins, and personal tokens for their own products, can attach one webhook to each product under "更新通知" on its admin page: a DingTalk custom bot (action card with a download button per platform, optional "加签" secret; with keyword security use the keyword `新版本`) or a generic JSON endpoint. Uploads are batched: once a product has had no new release for 2 minutes, one message lists every new platform with its version, download or install link, and changelog. Releases on unpublished products or variants are skipped. JSON endpoints receive `{"event":"release.published","product":{id,slug,name,url},"releases":[{id,variant_id,platform,arch,version,build,channel,changelog,size_bytes,sha256,created_at,page_url,download_url}]}`; with a secret, `X-AOTA-Signature: sha256=<hex HMAC-SHA256(secret, body)>`. The URL and secret are never returned by the API.
+- **Tools**: `aota_list_products`, `aota_inspect_product`, `aota_create_product`, `aota_ensure_variant`, `aota_update_product`, `aota_update_variant`, `aota_update_release`, `aota_publish_product`, `aota_unpublish_product`, `aota_delete_product`, `aota_delete_variant`, `aota_delete_release` (plus admin-only `aota_list_events` and `aota_list_devices`). Delete tools require `confirm` to match the exact `prd_` / `var_` / `rel_` ID.
+- **Resources & Prompts**: Resource `aota://skill` (the embedded Agent Skill from [`skills/aota/SKILL.md`](skills/aota/SKILL.md)) and prompt `aota_release_workflow`.
+- **Workflow**: Binaries are never sent over MCP — create/inspect products and variants over MCP, upload binaries from the build host with `aota release upload --variant <id> --json`, inspect via `aota_inspect_product`, and publish when ready.
+- **Proxy Note**: MCP validates the `Host` header against `primary_domain`, `secondary_domains`, and loopback; reverse proxies must forward the original `Host` header (HTTP `403` otherwise).
 
-When a tester registers an iOS device that is not yet registered with Apple, the product's webhook also gets a one-time reminder: a DingTalk card titled "<product> 有新设备待登记" (with keyword security, also add the keyword `新设备`), or `{"event":"device.pending","product":{...},"releases":[],"device":{id,name,model,os_version,admin_url}}`. Once an admin registers devices with Apple, AOTA re-signs, in the background, the newest release of every iOS variant with server signing whose profile lacks them, so testers can install without a new upload; results show under 分发记录 as 重签 or 重签失败. Re-signing S3-backed builds requires `server.private_s3`. Server signing reuses a stored Ad Hoc profile only while it lists every enabled device of the Apple team; a new profile replaces the older Ad Hoc profiles AOTA created for that bundle ID in the Apple account.
+### Personal Tokens & Install Page Access Control
 
-### macOS notarization
+- **Scoped Personal Tokens (`ffp_...`)**: Admins can create per-person tokens on the admin **Tokens** page or via `aota token create|update|rotate|delete`. A holder sees and controls only assigned products and products they create across the CLI, REST API, MCP, and admin UI; system settings, devices, events, Apple API registration, and token management remain admin-only. When `AOTA_SECRET_KEY` is configured, token plaintexts are stored encrypted so admins can copy them again later; without it, plaintext is shown once on creation or rotation.
+- **Install Page Access Control**: Products default to public, or can be restricted to **Password** (salted PBKDF2 hash) or **Share Link Only** (`/products/<slug>?s=<token>`, 1-, 7-, or 30-day expiry). Authenticated browsers receive an `HttpOnly` product cookie (`aota_access_*`); product JSON download and iOS manifest URLs carry a 24-hour signed `a` query parameter so `itms-services://` can fetch them without cookies. Enable `server.private_s3: true` to serve expiring S3 presigned URLs only after access checks pass.
 
-A macOS variant with automatic signing and notarization turned on is signed and notarized on the server. Without it, AOTA accepts only packages Apple has notarized: each upload is checked with `rcodesign staple`, which looks up the notarization ticket online. A dmg or pkg must itself be signed with Developer ID and notarized (notarizing only the app inside is not enough), and is published stapled; a zip must hold one `.app`, which is checked and published as uploaded. Anything else is refused with `422 NOT_NOTARIZED`. Notarized releases show "已公证" on the install page.
+### Webhooks, Update Checks, Retention & Backups
 
-### Install page access
+- **Release & Device Webhooks**: Configure a DingTalk custom bot or generic JSON endpoint per product. Uploads within a 2-minute window are batched into a single `release.published` notification; unbound iOS registrations emit a one-time `device.pending` reminder. JSON webhooks include `User-Agent: AOTA-Webhook`, `X-AOTA-Event`, and (when a secret is set) `X-AOTA-Signature: sha256=<hex HMAC-SHA256(secret, body)>`.
+- **In-App Update Check API**: Unauthenticated endpoint for client apps:
+  `GET /api/products/<id or slug>/latest?platform=ios|android|macos|windows|linux&arch=...&channel=...&build=...`
+  Returns metadata for the highest build (then newest upload) across published variants, with `update_available` when `build` is supplied and `download_url` for public products (`404` if none match).
+- **Release Retention**: Set `retain_releases` per product (`0` keeps all) to prune older releases and their artifacts per variant automatically on upload.
+- **SQLite Backup & Restore**: Enable scheduled S3/R2 backups (`1–168` hours, keep `1–365` copies) or run one on demand (`POST /admin/api/backup/run`). Snapshots are created consistently via `VACUUM INTO`, gzipped, and uploaded as `backups/aota-<UTC>.db.gz` (note: S3/R2 keys and the Apple private key reside inside SQLite, so keep backup buckets private). To restore:
+  1. Download and decompress: `gunzip aota-<timestamp>.db.gz`.
+  2. Stop the server container: `docker stop aota`.
+  3. Replace `aota.db` in `/data` with the restored file and delete any adjacent `aota.db-wal` and `aota.db-shm`.
+  4. Start the container with the exact same `AOTA_SECRET_KEY`: `docker start aota`.
 
-Each product's install page is public by default. Under "访问控制" on its admin page, admins and the product's personal tokens can require a password (stored as a salted PBKDF2 hash) or allow only share links. Share links (`/products/<slug>?s=<token>`) last 1, 7, or 30 days, work in both modes, and can be copied again or revoked. A correct password or link sets an HttpOnly cookie for that product: up to 30 days for a password, no longer than the link for a share link. Changing the password or mode, or revoking the link, ends the access it gave. Without access, the product JSON, downloads, iOS manifests, and device registration answer `403 ACCESS_REQUIRED`; download and manifest links in the product JSON carry a signed `a` parameter valid for 24 hours, because iOS fetches them without cookies. Webhook messages for such products link to the install page instead of direct downloads, and the legacy `/api/apps/:id` API serves public products only. S3 downloads use the configured public object URL by default. Set `server.private_s3` to issue expiring S3 download URLs after the access check. See the [shared office cache setup](docs/shared-lan-cache.zh-CN.md) for automatic LAN routing.
+---
 
-### In-app update check
+## Configuration
 
-Apps can ask for their newest release without a token: `GET /api/products/<id or slug>/latest?platform=ios|android|macos|windows|linux` with optional `arch`, `channel` (exact match), and `build` (the running build). It considers published platforms only and picks the highest build, then the newest upload, like the install page. The response is `{"ok":true,"data":{product:{id,slug,name},platform,arch,version,build,channel,changelog,min_os,size_bytes,sha256,created_at,page_url,download_url,update_available}}`; `update_available` (latest build greater than `build`) appears only when `build` is given, and `download_url` only for public products, so apps send people to `page_url` otherwise. No match returns 404.
+See [`docs/config.example.json`](docs/config.example.json) for full JSON config options and [`internal/server/router.go`](internal/server/router.go) for all HTTP routes.
 
-### Release retention
+### Server Environment Variables
 
-Under "编辑产品", set "每个平台保留最近 N 个版本" (`retain_releases`, 0 keeps all). After each upload, older releases of that platform variant beyond N are deleted with their installation packages; the new release is always kept. The product page shows the storage used and the release count.
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `AOTA_ADMIN_TOKEN` | — | Primary admin token (required unless `auth.admin_tokens` is set in `config.json`). |
+| `AOTA_SECRET_KEY` | — | 32-byte base64 key (`openssl rand -base64 32`) encrypting DB signing materials & token copies. |
+| `AOTA_PRIMARY_DOMAIN` | `http://localhost:8000` | Public canonical origin (required when `AOTA_MCP_ENABLED=true`). |
+| `AOTA_PORT` | `8000` | HTTP listen port (`--port` overrides). |
+| `AOTA_DATA_DIR` | `data` (Docker: `/data`) | Directory holding `aota.db` (`--data-dir` overrides). |
+| `AOTA_DB_PATH` | `<data_dir>/aota.db` | Explicit SQLite file path override (`--db-path` overrides). |
+| `AOTA_MCP_ENABLED` | `false` | Set `true` to expose Streamable HTTP MCP at `/mcp`. |
+| `AOTA_SIGNING_DIR` | — | Optional directory-based signing fallback layout (`<variant_id>/policy.json`). |
+| `AOTA_LAN_CACHE_KEY` | — | 32-byte base64 shared key (`openssl rand -base64 32`) authenticating the office LAN cache. |
+| `AOTA_S3_REGION` | `auto` | AWS S3 region override for S3-compatible clients (`auto` fits Cloudflare R2). |
 
-### Direct uploads to S3
+### CLI Configuration & Environment Variables
 
-With S3 storage, `aota release upload` and `aota release publish` send the package in parts straight to the bucket instead of through the AOTA server. The server then downloads it once to parse, sign, and check it, and writes it back to S3 only when signing or stapling changed the file. Packages are processed one at a time in the background; the CLI waits and prints the result once processing ends, and a server restart resumes the work. The machine running the CLI must reach the S3 API endpoint directly. Uploads not completed within 24 hours expire. With Local storage or an older server, the CLI falls back to uploading through the server; the admin web page still uploads through the server.
+Resolution order: **CLI flags** → **`AOTA_*` environment variables** → **`~/.config/aota/config.json` (`0600`)**.
 
-### Backup and restore
+- `AOTA_SERVER` / `AOTA_URL`: Server base URL (`--server` / `--url`).
+- `AOTA_TOKEN`: Admin or personal (`ffp_...`) token (`--token`).
+- `AOTA_UPLOAD_URL`: Optional dedicated upload origin (`--upload-server`).
+- `AOTA_PROFILE`: Named profile inside `config.json` (`--profile`).
+- `AOTA_CONFIG`: Explicit path to CLI config JSON (`--config`).
 
-Under 系统设置 → "定时备份", enable scheduled backups, the interval (1–168 hours, default 24), and how many copies to keep (default 7); "立即备份" runs one now (`POST /admin/api/backup/run`). Each backup is a consistent SQLite snapshot (`VACUUM INTO`), gzipped and uploaded to the S3/R2 bucket from the settings as `backups/aota-<UTC timestamp>.db.gz`; S3 credentials are required even with Local storage. It covers products, releases, devices, tokens, settings, and encrypted signing materials, but not installation package files kept on local disk. The database stores the S3 key and the Apple private key in plaintext, so keep the backup bucket private. To restore:
+---
 
-1. Download the object and run `gunzip aota-<timestamp>.db.gz`.
-2. Stop the container: `docker stop aota`.
-3. Replace `aota.db` in the `/data` volume with the restored file and delete any `aota.db-wal` and `aota.db-shm` next to it.
-4. Start it again with the same `AOTA_SECRET_KEY` (needed to use the signing materials): `docker start aota`.
+## Architecture
 
-## Configuration & Architecture
+```text
+cmd/
+  aota/                  Pure-Go CLI entrypoint (CGO_ENABLED=0)
+  server/                Server & office cache entrypoint (aota-server [serve|cache|version])
+internal/
+  apple/                 App Store Connect API client & signing helpers
+  cli/                   CLI commands, artifact detection, schema, upload receipts
+  client/                HTTP SDK & CLI profile config resolver
+  config/                Server config & environment loader
+  lancache/              Office cache sync, HMAC tickets, background S3 upload & re-sign
+  s3/                    S3/R2 presigning & multipart upload client
+  server/                Gin router, auth middleware, Streamable HTTP MCP & handlers
+  store/                 GORM models & SQLite schema migrations
+  web/                   Embedded front & admin production assets
+web/
+  front/                 React + TypeScript public install portal
+  admin/                 React + TypeScript admin console
+skills/
+  aota/                  Embedded Agent Skill (SKILL.md)
+docs/
+  config.example.json    Annotated server config template
+  shared-lan-cache.zh-CN.md  Dual-office shared LAN cache guide
+```
 
-See [`docs/config.example.json`](docs/config.example.json), [`internal/server/router.go`](internal/server/router.go), and `aota schema`. Key env vars: `AOTA_PORT`, `AOTA_DATA_DIR`, `AOTA_PRIMARY_DOMAIN`, `AOTA_MCP_ENABLED`, `AOTA_ADMIN_TOKEN`, `AOTA_SIGNING_DIR` (see [`internal/server/handlers/release_signing.go`](internal/server/handlers/release_signing.go)), `AOTA_SECRET_KEY` (32 random bytes in base64, `openssl rand -base64 32`; encrypts signing secrets managed under `/admin/api/signing/secrets`, which take precedence over `AOTA_SIGNING_DIR`; `POST /admin/api/signing/ios-certificate` requests an Apple Distribution certificate with the App Store Connect key from system settings and stores it there, using one of the team's limited certificate slots).
+### Development & Testing
 
-- `cmd/aota`, `internal/cli`, `internal/client` — standalone pure-Go CLI & HTTP SDK
-- `cmd/server`, `internal/server`, `internal/store`, `internal/web` — Gin server, SQLite/GORM, embedded UI
-- `web/front`, `web/admin`, `skills/aota` — React/Vite UIs and embedded Agent Skill
+```bash
+# Build web SPAs + Go server & CLI
+make build
 
-## Credits & Upstream Lineage
+# Run formatting, go vet, and full Go test suite
+make front admin
+make lint
+make test
+```
 
-- **[openprx/fenfa](https://github.com/openprx/fenfa)** — the upstream Fenfa project: multi-platform upload and parsing, install pages, UDID binding, Apple Developer API, and S3/R2 storage ([documentation](https://docs.openprx.dev/en/fenfa/))
-- **[zsign](https://github.com/zhlynn/zsign)**, **[apksigner](https://developer.android.com/tools/apksigner)**, and **[rcodesign](https://github.com/indygreg/apple-platform-rs)** — signing and notarization tools shipped in the server image
+---
 
 ## License
 
-Released under the **[MIT License](./LICENSE)**, same as upstream.
+Released under the **[MIT License](./LICENSE)**.
