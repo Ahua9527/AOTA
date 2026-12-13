@@ -1,4 +1,5 @@
 import { useEffect, useId, type ReactNode } from 'react'
+import { Icon } from './Icon'
 
 export function Sheet({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
   const titleID = useId()
@@ -14,7 +15,9 @@ export function Sheet({ title, onClose, children }: { title: string; onClose: ()
         <div className="sheet-grab" aria-hidden="true" />
         <div className="sheet-head">
           <h2 className="sheet-title" id={titleID}>{title}</h2>
-          <button type="button" className="sheet-done" onClick={onClose}>完成</button>
+          <button type="button" className="sheet-close" onClick={onClose} aria-label="关闭">
+            <Icon name="x" size={16} />
+          </button>
         </div>
         {children}
       </section>
