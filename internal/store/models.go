@@ -269,12 +269,14 @@ type ProvisioningProfile struct {
 	CreatedAt            time.Time `json:"created_at"`
 }
 
-// SigningPolicy turns on server-side signing for one variant. Identifier is
-// the bundle ID or package name the admin allows AOTA to sign for it.
+// SigningPolicy turns server-side signing on (or explicitly off via Disabled,
+// for iOS variants that default to on when a team iOS identity is configured).
+// Identifier is the bundle ID or package name the admin allows AOTA to sign.
 type SigningPolicy struct {
 	VariantID  string    `gorm:"primaryKey;size:64" json:"variant_id"`
 	Identifier string    `gorm:"size:255" json:"identifier"`
 	KeyAlias   string    `gorm:"size:255" json:"key_alias"`
+	Disabled   bool      `gorm:"default:false" json:"disabled,omitempty"`
 	UpdatedAt  time.Time `json:"updated_at"`
 }
 
