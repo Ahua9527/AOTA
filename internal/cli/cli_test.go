@@ -549,3 +549,39 @@ func TestReleaseUpdateCLI(t *testing.T) {
 		t.Error("schema missing release update")
 	}
 }
+
+func TestSkillInstallAutoDetectsExistingAgentHomes(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, ".codex"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	code, env, _, stderr := runCLI(t, "", "skill", "install", "--target", "auto", "--json")
+	if code != client.ExitOK {
+		t.Fatalf("skill install --target auto failed: code=%d stderr=%s", code, stderr)
+	}
+	for _, sub := range []string{".agents", ".claude", ".codex"} {
+		if _, err := os.Stat(filepath.Join(home, sub, "skills", "aota", "SKILL.md")); err != nil {
+			t.Fatalf("expected SKILL.md installed under %s: %v", sub, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(home, ".cursor", "skills", "aota", "SKILL.md")); err == nil {
+		t.Fatalf("did not expect .cursor skill dir to be created when ~/.cursor does not exist")
+	}
+	dirs := env["data"].(map[string]any)["installed_dirs"].([]any)
+	if len(dirs) != 3 {
+		t.Fatalf("installed_dirs = %v, want 3 entries", dirs)
+	}
+
+	// Re-running without --force fails with ExitUsage, with --force succeeds.
+	if code, _, _, _ := runCLI(t, "", "skill", "install", "--target", "auto", "--json"); code != client.ExitUsage {
+		t.Fatalf("duplicate auto install without --force: exit %d, want %d", code, client.ExitUsage)
+	}
+	if code, _, _, stderr := runCLI(t, "", "skill", "install", "--target", "auto", "--force", "--json"); code != client.ExitOK {
+		t.Fatalf("auto install with --force failed: code=%d stderr=%s", code, stderr)
+	}
+}

@@ -1,6 +1,6 @@
 ---
 name: aota
-description: Complete operating guide for AI Agents using AOTA (multi-platform app distribution). Use Remote MCP (/mcp) to manage products, variants, releases, events, and devices, and the standalone aota CLI on build hosts to upload binaries, check server health, register iOS devices, and manage tokens.
+description: Complete onboarding and operating guide for AI Agents using AOTA (multi-platform app distribution). Follow the One-Shot Setup section to automatically install the CLI, install this Skill, authenticate, and configure Remote MCP (/mcp) in a single flow; then use MCP for product/release management and the aota CLI on build hosts to upload binaries.
 ---
 
 # AOTA Agent Guide
@@ -9,39 +9,65 @@ AOTA splits automation across two surfaces:
 - **Remote MCP (`/mcp`)** — Streamable HTTP endpoint for creating/inspecting products and variants, updating metadata, publishing/unpublishing, deleting with confirmation, and (with admin tokens) listing iOS devices and events. **Binaries cannot be sent over MCP.**
 - **Standalone CLI (`aota`)** — Run on the build machine to parse and upload installers, run multi-platform batch publishes, verify connectivity, and run admin tasks (`device`, `settings`, `token`).
 
-## 0. Bootstrap / Download `aota` CLI & Skill
+## 0. One-Shot Setup Flow (CLI + Skill + Login + Remote MCP)
 
-If the build host does not have `aota` installed yet, download the prebuilt standalone binary (`CGO_ENABLED=0`) from [GitHub Releases](https://github.com/Ahua9527/AOTA/releases/latest):
+When a user asks you to connect or set up AOTA, complete **all 4 steps below in one seamless flow** without asking the user to manually pick an OS/architecture or run separate install steps:
 
-### Quick Install (macOS / Linux)
+### Step 1: Collect Server URL and Token Securely
+- You need the user's **AOTA server URL** (e.g., `https://ota.example.com`) and **token** (personal `ffp_...` token or admin token).
+- **Keep secrets out of chat, prompts, and command history.** If your host supports a secure secret prompt (such as `request_secret`), use it to collect the token; otherwise ask the user to export `AOTA_TOKEN` or supply it once. Never echo the token back.
 
+### Step 2: Auto-Install `aota` CLI, Install Skill, and Log In (Auto OS/Arch)
+Run the platform installer — it automatically detects OS (`darwin`/`linux`/`windows`) and CPU architecture (`arm64`/`amd64`), downloads the matching archive from [GitHub Releases](https://github.com/Ahua9527/AOTA/releases/latest), verifies its SHA-256 against `SHA256SUMS`, installs `aota`, installs this Skill into all detected agent directories (`aota skill install --target auto --force`), and (when `AOTA_SERVER` and `AOTA_TOKEN` are set in the process environment) signs in via stdin and runs `aota doctor --json`:
+
+- **macOS / Linux**:
+  ```sh
+  curl -fsSL https://github.com/Ahua9527/AOTA/releases/latest/download/install.sh | sh
+  ```
+- **Windows (PowerShell)**:
+  ```powershell
+  irm https://github.com/Ahua9527/AOTA/releases/latest/download/install.ps1 | iex
+  ```
+
+If `AOTA_SERVER` / `AOTA_TOKEN` were not passed in the environment during install, sign in afterwards via stdin (never pass the raw token as a CLI flag):
 ```sh
-OS=$(uname -s | tr '[:upper:]' '[:lower:]')
-ARCH=$(uname -m)
-case "$ARCH" in
-  x86_64|amd64) ARCH=amd64 ;;
-  arm64|aarch64) ARCH=arm64 ;;
-esac
-mkdir -p ~/.local/bin
-curl -fsSL "https://github.com/Ahua9527/AOTA/releases/latest/download/aota-${OS}-${ARCH}.tar.gz" \
-  | tar -xz -C ~/.local/bin aota
-chmod +x ~/.local/bin/aota
+printf '%s' "$AOTA_TOKEN" | aota auth login --server "$AOTA_SERVER" --token-stdin
 ```
 
-### Direct Release Asset URLs
+*(Fallback manual downloads if needed: `https://github.com/Ahua9527/AOTA/releases/latest/download/aota-<darwin|linux>-<arm64|amd64>.tar.gz`, `aota-windows-<amd64|arm64>.zip`, `aota-skill.zip`, and `SHA256SUMS`.)*
 
-| Asset | Download URL |
-| :--- | :--- |
-| macOS (Apple Silicon `arm64`) | `https://github.com/Ahua9527/AOTA/releases/latest/download/aota-darwin-arm64.tar.gz` |
-| macOS (Intel `amd64`) | `https://github.com/Ahua9527/AOTA/releases/latest/download/aota-darwin-amd64.tar.gz` |
-| Linux (`arm64`) | `https://github.com/Ahua9527/AOTA/releases/latest/download/aota-linux-arm64.tar.gz` |
-| Linux (`amd64`) | `https://github.com/Ahua9527/AOTA/releases/latest/download/aota-linux-amd64.tar.gz` |
-| Windows (`amd64`) | `https://github.com/Ahua9527/AOTA/releases/latest/download/aota-windows-amd64.zip` |
-| Windows (`arm64`) | `https://github.com/Ahua9527/AOTA/releases/latest/download/aota-windows-arm64.zip` |
-| Standalone Agent Skill (`aota/SKILL.md`) | `https://github.com/Ahua9527/AOTA/releases/latest/download/aota-skill.zip` |
-| SHA-256 Checksums | `https://github.com/Ahua9527/AOTA/releases/latest/download/SHA256SUMS` |
+### Step 3: Register Remote MCP (`/mcp`) for Your Current Agent Host
+Configure Streamable HTTP MCP pointing to `<AOTA_SERVER>/mcp` with header `Authorization: Bearer <token>`:
 
-Install the Agent Skill directly with the CLI (`aota skill install --target agents|claude|codex|cursor`), or extract `aota-skill.zip` into your agent's skills directory (e.g., `~/.agents/skills/`).
+- **T3 Code**: Call `t3_mcp_server_update` with `name: "aota"`, `server: { enabled: true, url: "<AOTA_SERVER>/mcp", headers: { Authorization: { secretRef: "<ref>", prefix: "Bearer " } } }` (or `"Bearer ${AOTA_TOKEN}"` / stored secret — never edit `settings.json` directly).
+- **Claude Code**:
+  ```sh
+  claude mcp add --transport http aota "${AOTA_SERVER%/}/mcp" --header "Authorization: Bearer ${AOTA_TOKEN}"
+  ```
+- **Codex**: Add to `~/.codex/config.toml`:
+  ```toml
+  [mcp_servers.aota]
+  url = "https://<your-aota-domain>/mcp"
+  bearer_token_env_var = "AOTA_TOKEN"
+  ```
+- **Cursor / Generic MCP JSON** (`~/.cursor/mcp.json` or `.mcp.json`):
+  ```json
+  {
+    "mcpServers": {
+      "aota": {
+        "url": "https://<your-aota-domain>/mcp",
+        "headers": { "Authorization": "Bearer <token>" }
+      }
+    }
+  }
+  ```
+
+### Step 4: Verify End-to-End
+1. Run `aota doctor --json` and confirm `config.server`, `config.token`, `server.healthz`, and `auth.whoami` are all `ok: true`.
+2. If MCP is already loaded in this session, call `aota_list_products` (otherwise note that MCP tools activate in the next session/reload).
+3. Report concise status to the user (CLI version, skill path(s), token scope, server health, and MCP registration) without printing any secret.
+
+---
 
 ## 1. Live Discovery & Schemas
 
@@ -49,13 +75,11 @@ Always inspect live schemas instead of guessing flags or payloads:
 - **CLI contract**: Run `aota schema` for the authoritative JSON catalog of commands, flags, exit codes (`0` OK, `1` general error, `2` usage, `3` auth, `4` not found, `5` server error, `6` partial failure), artifact detection extensions, and release manifest fields.
 - **MCP tools & skill**: Inspect `tools/list` on `/mcp`, or read the `aota://skill` resource (`aota skill print` in CLI).
 
-## 2. Authentication & Token Scope
+## 2. Token Scope & Permissions
 
-- **Keep secrets out of prompts, logs, and MCP arguments.** Supply MCP credentials via your client's HTTP header (`Authorization: Bearer <token>`), and pass CLI credentials via `aota auth login --server https://<domain> --token-stdin`, `AOTA_TOKEN`, or saved profiles (`~/.config/aota/config.json`). Never print a secret returned by `aota token create` except once to the person it belongs to.
-- **Verify active credentials first**: Run `aota auth status --json` and `aota doctor --json` before uploading.
-- **Understand token permissions**:
-  - **Personal token (`ffp_...`)**: Sees and fully controls only its assigned products and products it creates (unassigned products return `not found`). Works across MCP, CLI, REST API, and `/admin`.
-  - **Admin token**: Required for system settings, bound iOS devices (`device *`, `aota_list_devices`), distribution events (`event *`, `aota_list_events`), Apple Developer registration, and personal token management (`token *`).
+- **Verify active credentials before operating**: Run `aota auth status --json` or `aota doctor --json`.
+- **Personal token (`ffp_...`)**: Sees and fully controls only its assigned products and products it creates (unassigned products return `not found`). Works across MCP, CLI, REST API, and `/admin`.
+- **Admin token**: Required for system settings, bound iOS devices (`device *`, `aota_list_devices`), distribution events (`event *`, `aota_list_events`), Apple Developer registration, and personal token management (`token *`). Never print a secret returned by `aota token create` except once to the person it belongs to.
 
 ## 3. MCP Tools Quick Reference
 
