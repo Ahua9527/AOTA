@@ -11,7 +11,7 @@ import (
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 
-	"github.com/openprx/fenfa/internal/store"
+	"github.com/Ahua9527/AOTA/internal/store"
 )
 
 func TestSnapshotDatabaseWritesGzippedCopy(t *testing.T) {
@@ -20,8 +20,8 @@ func TestSnapshotDatabaseWritesGzippedCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	archive := filepath.Join(dir, "fenfa.db.gz")
-	if err := snapshotDatabase(db, filepath.Join(dir, "fenfa.db"), archive); err != nil {
+	archive := filepath.Join(dir, "aota.db.gz")
+	if err := snapshotDatabase(db, filepath.Join(dir, "aota.db"), archive); err != nil {
 		t.Fatalf("snapshot: %v", err)
 	}
 
@@ -56,14 +56,14 @@ func TestSnapshotDatabaseWritesGzippedCopy(t *testing.T) {
 
 func TestBackupKeysToDeleteKeepsNewest(t *testing.T) {
 	keys := []string{
-		"backups/fenfa-20261203T000000Z.db.gz",
-		"backups/fenfa-20261201T000000Z.db.gz",
-		"backups/fenfa-notes.txt",
-		"backups/fenfa-20261202T000000Z.db.gz",
-		"uploads/fenfa-20261101T000000Z.db.gz",
+		"backups/aota-20261203T000000Z.db.gz",
+		"backups/aota-20261201T000000Z.db.gz",
+		"backups/aota-notes.txt",
+		"backups/aota-20261202T000000Z.db.gz",
+		"uploads/aota-20261101T000000Z.db.gz",
 	}
 	got := backupKeysToDelete(keys, 2)
-	if want := []string{"backups/fenfa-20261201T000000Z.db.gz"}; !slices.Equal(got, want) {
+	if want := []string{"backups/aota-20261201T000000Z.db.gz"}; !slices.Equal(got, want) {
 		t.Fatalf("delete = %v, want %v", got, want)
 	}
 	if got := backupKeysToDelete(keys, 3); got != nil {

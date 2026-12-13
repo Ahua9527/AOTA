@@ -5,7 +5,7 @@ import { detectClient, refineClientArch, type ClientInfo } from './lib/platform'
 import type { UdidStatus } from './types'
 
 const PROFILE_TTL = 15 * 60 * 1000
-const PROFILE_KEY = 'fenfa_device_profile_started'
+const PROFILE_KEY = 'aota_device_profile_started'
 
 export function markProfileStarted() { try { sessionStorage.setItem(PROFILE_KEY, String(Date.now())) } catch {} }
 export function profileStartedRecently(): boolean {

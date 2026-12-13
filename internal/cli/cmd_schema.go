@@ -5,7 +5,7 @@ import (
 	"reflect"
 	"strings"
 
-	"github.com/openprx/fenfa/internal/client"
+	"github.com/Ahua9527/AOTA/internal/client"
 )
 
 func structJSONFields(t reflect.Type) []map[string]any {
@@ -31,7 +31,7 @@ func (a *App) runSchema(_ []string) error {
 		"name": "aota", "version": a.Version, "commit": a.Commit,
 		"config_precedence": []string{
 			"cli_flags (--server/--url, --token, --upload-server, --profile, --config)",
-			"env (AOTA_SERVER/AOTA_URL, AOTA_TOKEN, AOTA_UPLOAD_URL, AOTA_PROFILE, AOTA_CONFIG; legacy FENFA_* supported)",
+			"env (AOTA_SERVER/AOTA_URL, AOTA_TOKEN, AOTA_UPLOAD_URL, AOTA_PROFILE, AOTA_CONFIG)",
 			"profile (~/.config/aota/config.json, 0600)",
 		},
 		"global_flags_note":    "Global flags may appear anywhere before '--'.",

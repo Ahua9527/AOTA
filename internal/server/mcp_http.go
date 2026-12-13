@@ -7,10 +7,10 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/Ahua9527/AOTA/internal/config"
+	"github.com/Ahua9527/AOTA/internal/server/handlers"
+	"github.com/Ahua9527/AOTA/internal/server/middleware"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/openprx/fenfa/internal/config"
-	"github.com/openprx/fenfa/internal/server/handlers"
-	"github.com/openprx/fenfa/internal/server/middleware"
 	"gorm.io/gorm"
 )
 
@@ -69,8 +69,8 @@ func mcpHTTPHandler(db *gorm.DB, cfg *config.Config) http.Handler {
 			return
 		}
 		if p == nil {
-			w.Header().Set("WWW-Authenticate", `Bearer realm="fenfa"`)
-			http.Error(w, "valid Fenfa credentials required", http.StatusUnauthorized)
+			w.Header().Set("WWW-Authenticate", `Bearer realm="aota"`)
+			http.Error(w, "valid AOTA credentials required", http.StatusUnauthorized)
 			return
 		}
 		transport.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalKey{}, p)))

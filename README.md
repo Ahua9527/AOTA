@@ -27,10 +27,10 @@
 
 ---
 
-AOTA is a self-hosted over-the-air distribution server: upload a build once, and testers install it from a QR-code page on their phone or computer. It is a single Go binary with an embedded React admin console and install page, SQLite for data, and optional S3/R2 for packages. On top of that, AOTA signs builds on the server, registers new iOS devices and re-signs for them automatically, serves an office from a LAN cache, and lets a CI runner or an AI agent publish through the `fenfa` CLI, an Agent Skill, or remote MCP.
+AOTA is a self-hosted over-the-air distribution server: upload a build once, and testers install it from a QR-code page on their phone or computer. It is a single Go binary with an embedded React admin console and install page, SQLite for data, and optional S3/R2 for packages. On top of that, AOTA signs builds on the server, registers new iOS devices and re-signs for them automatically, serves an office from a LAN cache, and lets a CI runner or an AI agent publish through the `aota` CLI, an Agent Skill, or remote MCP.
 
 > [!NOTE]
-> **Upstream Lineage**: AOTA is a secondary development of **[openprx/fenfa](https://github.com/openprx/fenfa)** (MIT). The upstream history is preserved. The binaries, CLI (`fenfa`), environment variables (`FENFA_*`), and MCP tool names (`fenfa_*`) keep the upstream names, so existing scripts and configs still work.
+> **Upstream Lineage**: AOTA is a secondary development of **[openprx/fenfa](https://github.com/openprx/fenfa)** (MIT). The upstream history is preserved. All binaries (`aota-server`, `aota`), environment variables (`AOTA_*`), database files (`aota.db`), and MCP tools (`aota_*`) use the `AOTA` / `aota` namespace.
 
 ---
 
@@ -38,8 +38,8 @@ AOTA is a self-hosted over-the-air distribution server: upload a build once, and
 
 | Area | Upstream Fenfa | AOTA |
 | :--- | :--- | :--- |
-| **Publishing** | Web upload with upload tokens | Standalone `fenfa` CLI (`fenfa release publish --json`), multipart uploads straight to S3, and LAN-first publishing through the office cache |
-| **Agents & automation** | — | Agent Skill (`fenfa skill install`), remote Streamable HTTP MCP (`/mcp`), machine-readable `fenfa schema` |
+| **Publishing** | Web upload with upload tokens | Standalone `aota` CLI (`aota release publish --json`), multipart uploads straight to S3, and LAN-first publishing through the office cache |
+| **Agents & automation** | — | Agent Skill (`aota skill install`), remote Streamable HTTP MCP (`/mcp`), machine-readable `aota schema` |
 | **Access** | Admin and upload tokens | Admin tokens plus per-person tokens scoped to their own products, usable in the CLI, REST, MCP, and admin console |
 | **Signing** | Manual signing before upload | Server-side iOS Ad Hoc signing, Android APK signing, macOS signing and notarization, with signing secrets encrypted at rest |
 | **iOS devices** | UDID binding and Apple Developer API registration | Device names, iOS/iPadOS labels, and automatic re-signing of the newest build when new devices are registered |
@@ -50,7 +50,7 @@ AOTA is a self-hosted over-the-air distribution server: upload a build once, and
 
 - **LAN-first publishing**: the CI runner hands the build to the office cache, which signs it so the office can install right away, then uploads it to S3 in the background. Until S3 has it, the public page shows "uploading" and the update check keeps it hidden. If the cache is down, the runner uploads straight to S3. See [`docs/shared-lan-cache.zh-CN.md`](docs/shared-lan-cache.zh-CN.md).
 - **New devices without a new upload**: when an admin registers testers' devices with Apple, AOTA re-signs the newest iOS build for them — on the office cache when it can, on the server otherwise.
-- **Built for agents**: the CLI prints `--json` results and documents its exit codes in `fenfa schema`, the Agent Skill teaches the release workflow, and MCP exposes products, variants, and releases with confirmation on deletes.
+- **Built for agents**: the CLI prints `--json` results and documents its exit codes in `aota schema`, the Agent Skill teaches the release workflow, and MCP exposes products, variants, and releases with confirmation on deletes.
 
 ---
 
@@ -59,49 +59,49 @@ AOTA is a self-hosted over-the-air distribution server: upload a build once, and
 ### Server (Docker)
 
 ```bash
-docker build -t fenfa-server:local .
-docker run -d --name fenfa --restart=unless-stopped -p 127.0.0.1:8000:8000 \
-  -e FENFA_ADMIN_TOKEN -e FENFA_PRIMARY_DOMAIN \
-  -v fenfa-data:/data -v fenfa-uploads:/app/uploads fenfa-server:local
+docker build -t aota-server:local .
+docker run -d --name aota --restart=unless-stopped -p 127.0.0.1:8000:8000 \
+  -e AOTA_ADMIN_TOKEN -e AOTA_PRIMARY_DOMAIN \
+  -v aota-data:/data -v aota-uploads:/app/uploads aota-server:local
 ```
 
 Open `http://localhost:8000/admin` with your admin token, or mount a configured copy of [`docs/config.example.json`](docs/config.example.json) read-only at `/app/config.json`.
 
 ### CLI & Agent Skill
 
-Build `./fenfa` with `make client` (Go 1.25.8+; `make run` also needs Node.js and a C compiler for local server dev):
+Build `./aota` with `make client` (Go 1.25.8+; `make run` also needs Node.js and a C compiler for local server dev):
 
 ```bash
-printf '%s' "$FENFA_TOKEN" | fenfa auth login --server https://ota.example.com --token-stdin
-fenfa doctor --json
-fenfa release publish --product my-app --product-name "My App" --version 1.4.0 --create-missing --public --json ./dist/*
-fenfa skill install --target agents && fenfa schema
+printf '%s' "$AOTA_TOKEN" | aota auth login --server https://ota.example.com --token-stdin
+aota doctor --json
+aota release publish --product my-app --product-name "My App" --version 1.4.0 --create-missing --public --json ./dist/*
+aota skill install --target agents && aota schema
 ```
 
 ## Guides
 
 ### Remote MCP
 
-Set `-e FENFA_MCP_ENABLED=true` (or `server.mcp_enabled`) and `FENFA_PRIMARY_DOMAIN`, then connect Streamable HTTP to `/mcp` with `Authorization: Bearer <admin or personal token>`.
+Set `-e AOTA_MCP_ENABLED=true` (or `server.mcp_enabled`) and `AOTA_PRIMARY_DOMAIN`, then connect Streamable HTTP to `/mcp` with `Authorization: Bearer <admin or personal token>`.
 
-- Tools: `fenfa_list_products`, `fenfa_inspect_product`, `fenfa_create_product`, `fenfa_ensure_variant`, `fenfa_update_product`, `fenfa_update_variant`, `fenfa_update_release`, `fenfa_publish_product`, `fenfa_unpublish_product`, `fenfa_delete_product`, `fenfa_delete_variant`, `fenfa_delete_release`; admin tokens also get `fenfa_list_events` and `fenfa_list_devices`. Delete tools require `confirm` to repeat the resource's exact ID.
-- Resource `fenfa://skill` (the Agent Skill) and prompt `fenfa_release_workflow`.
-- Binaries cannot be uploaded over MCP. Workflow: `fenfa_create_product` → `fenfa_ensure_variant` → `fenfa release upload --variant <id>` → `fenfa_inspect_product` → `fenfa_publish_product` (refused until a published variant has a release). A release published through the office cache and still uploading to S3 shows `lan_only: true` in `fenfa_inspect_product`; it becomes public by itself, so do not upload it again.
+- Tools: `aota_list_products`, `aota_inspect_product`, `aota_create_product`, `aota_ensure_variant`, `aota_update_product`, `aota_update_variant`, `aota_update_release`, `aota_publish_product`, `aota_unpublish_product`, `aota_delete_product`, `aota_delete_variant`, `aota_delete_release`; admin tokens also get `aota_list_events` and `aota_list_devices`. Delete tools require `confirm` to repeat the resource's exact ID.
+- Resource `aota://skill` (the Agent Skill) and prompt `aota_release_workflow`.
+- Binaries cannot be uploaded over MCP. Workflow: `aota_create_product` → `aota_ensure_variant` → `aota release upload --variant <id>` → `aota_inspect_product` → `aota_publish_product` (refused until a published variant has a release). A release published through the office cache and still uploading to S3 shows `lan_only: true` in `aota_inspect_product`; it becomes public by itself, so do not upload it again.
 - MCP accepts only requests addressed to `primary_domain`, `secondary_domains`, or loopback. Reverse proxies must forward the original Host (nginx: `proxy_set_header Host $host;`), otherwise requests get HTTP 403.
 
 ### Personal tokens
 
-Admins can issue one token per person (`ffp_...`) and assign products to it. The holder sees and fully controls only those products, plus products they create, across the CLI, REST, and MCP. Settings, devices, events, Apple registration, and token management stay limited to configured admin tokens. The holder can also sign in to the admin console with it and sees only their products, plus the option to create new ones. Sign-in checks only the token's hash. With `FENFA_SECRET_KEY` set, the plaintext is also stored encrypted, and admins can copy it again from the "Tokens" page; without it, the plaintext is shown once, at creation or rotation. Tokens created before this, or without the key, can be copied again after one rotation. Rotating issues a new secret and invalidates the old one at once, keeping the name and products. Manage tokens on the admin "Tokens" page or with `fenfa token create --name <person> --products <slug,...>`, `fenfa token update`, `fenfa token rotate --yes`, and `fenfa token delete --yes`.
+Admins can issue one token per person (`ffp_...`) and assign products to it. The holder sees and fully controls only those products, plus products they create, across the CLI, REST, and MCP. Settings, devices, events, Apple registration, and token management stay limited to configured admin tokens. The holder can also sign in to the admin console with it and sees only their products, plus the option to create new ones. Sign-in checks only the token's hash. With `AOTA_SECRET_KEY` set, the plaintext is also stored encrypted, and admins can copy it again from the "Tokens" page; without it, the plaintext is shown once, at creation or rotation. Tokens created before this, or without the key, can be copied again after one rotation. Rotating issues a new secret and invalidates the old one at once, keeping the name and products. Manage tokens on the admin "Tokens" page or with `aota token create --name <person> --products <slug,...>`, `aota token update`, `aota token rotate --yes`, and `aota token delete --yes`.
 
 ### Release webhooks
 
-Admins, and personal tokens for their own products, can attach one webhook to each product under "更新通知" on its admin page: a DingTalk custom bot (action card with a download button per platform, optional "加签" secret; with keyword security use the keyword `新版本`) or a generic JSON endpoint. Uploads are batched: once a product has had no new release for 2 minutes, one message lists every new platform with its version, download or install link, and changelog. Releases on unpublished products or variants are skipped. JSON endpoints receive `{"event":"release.published","product":{id,slug,name,url},"releases":[{id,variant_id,platform,arch,version,build,channel,changelog,size_bytes,sha256,created_at,page_url,download_url}]}`; with a secret, `X-Fenfa-Signature: sha256=<hex HMAC-SHA256(secret, body)>`. The URL and secret are never returned by the API.
+Admins, and personal tokens for their own products, can attach one webhook to each product under "更新通知" on its admin page: a DingTalk custom bot (action card with a download button per platform, optional "加签" secret; with keyword security use the keyword `新版本`) or a generic JSON endpoint. Uploads are batched: once a product has had no new release for 2 minutes, one message lists every new platform with its version, download or install link, and changelog. Releases on unpublished products or variants are skipped. JSON endpoints receive `{"event":"release.published","product":{id,slug,name,url},"releases":[{id,variant_id,platform,arch,version,build,channel,changelog,size_bytes,sha256,created_at,page_url,download_url}]}`; with a secret, `X-AOTA-Signature: sha256=<hex HMAC-SHA256(secret, body)>`. The URL and secret are never returned by the API.
 
-When a tester registers an iOS device that is not yet registered with Apple, the product's webhook also gets a one-time reminder: a DingTalk card titled "<product> 有新设备待登记" (with keyword security, also add the keyword `新设备`), or `{"event":"device.pending","product":{...},"releases":[],"device":{id,name,model,os_version,admin_url}}`. Once an admin registers devices with Apple, Fenfa re-signs, in the background, the newest release of every iOS variant with server signing whose profile lacks them, so testers can install without a new upload; results show under 分发记录 as 重签 or 重签失败. Re-signing S3-backed builds requires `server.private_s3`. Server signing reuses a stored Ad Hoc profile only while it lists every enabled device of the Apple team; a new profile replaces the older Ad Hoc profiles Fenfa created for that bundle ID in the Apple account.
+When a tester registers an iOS device that is not yet registered with Apple, the product's webhook also gets a one-time reminder: a DingTalk card titled "<product> 有新设备待登记" (with keyword security, also add the keyword `新设备`), or `{"event":"device.pending","product":{...},"releases":[],"device":{id,name,model,os_version,admin_url}}`. Once an admin registers devices with Apple, AOTA re-signs, in the background, the newest release of every iOS variant with server signing whose profile lacks them, so testers can install without a new upload; results show under 分发记录 as 重签 or 重签失败. Re-signing S3-backed builds requires `server.private_s3`. Server signing reuses a stored Ad Hoc profile only while it lists every enabled device of the Apple team; a new profile replaces the older Ad Hoc profiles AOTA created for that bundle ID in the Apple account.
 
 ### macOS notarization
 
-A macOS variant with automatic signing and notarization turned on is signed and notarized on the server. Without it, Fenfa accepts only packages Apple has notarized: each upload is checked with `rcodesign staple`, which looks up the notarization ticket online. A dmg or pkg must itself be signed with Developer ID and notarized (notarizing only the app inside is not enough), and is published stapled; a zip must hold one `.app`, which is checked and published as uploaded. Anything else is refused with `422 NOT_NOTARIZED`. Notarized releases show "已公证" on the install page.
+A macOS variant with automatic signing and notarization turned on is signed and notarized on the server. Without it, AOTA accepts only packages Apple has notarized: each upload is checked with `rcodesign staple`, which looks up the notarization ticket online. A dmg or pkg must itself be signed with Developer ID and notarized (notarizing only the app inside is not enough), and is published stapled; a zip must hold one `.app`, which is checked and published as uploaded. Anything else is refused with `422 NOT_NOTARIZED`. Notarized releases show "已公证" on the install page.
 
 ### Install page access
 
@@ -117,22 +117,22 @@ Under "编辑产品", set "每个平台保留最近 N 个版本" (`retain_releas
 
 ### Direct uploads to S3
 
-With S3 storage, `fenfa release upload` and `fenfa release publish` send the package in parts straight to the bucket instead of through the Fenfa server. The server then downloads it once to parse, sign, and check it, and writes it back to S3 only when signing or stapling changed the file. Packages are processed one at a time in the background; the CLI waits and prints the result once processing ends, and a server restart resumes the work. The machine running the CLI must reach the S3 API endpoint directly. Uploads not completed within 24 hours expire. With Local storage or an older server, the CLI falls back to uploading through the server; the admin web page still uploads through the server.
+With S3 storage, `aota release upload` and `aota release publish` send the package in parts straight to the bucket instead of through the AOTA server. The server then downloads it once to parse, sign, and check it, and writes it back to S3 only when signing or stapling changed the file. Packages are processed one at a time in the background; the CLI waits and prints the result once processing ends, and a server restart resumes the work. The machine running the CLI must reach the S3 API endpoint directly. Uploads not completed within 24 hours expire. With Local storage or an older server, the CLI falls back to uploading through the server; the admin web page still uploads through the server.
 
 ### Backup and restore
 
-Under 系统设置 → "定时备份", enable scheduled backups, the interval (1–168 hours, default 24), and how many copies to keep (default 7); "立即备份" runs one now (`POST /admin/api/backup/run`). Each backup is a consistent SQLite snapshot (`VACUUM INTO`), gzipped and uploaded to the S3/R2 bucket from the settings as `backups/fenfa-<UTC timestamp>.db.gz`; S3 credentials are required even with Local storage. It covers products, releases, devices, tokens, settings, and encrypted signing materials, but not installation package files kept on local disk. The database stores the S3 key and the Apple private key in plaintext, so keep the backup bucket private. To restore:
+Under 系统设置 → "定时备份", enable scheduled backups, the interval (1–168 hours, default 24), and how many copies to keep (default 7); "立即备份" runs one now (`POST /admin/api/backup/run`). Each backup is a consistent SQLite snapshot (`VACUUM INTO`), gzipped and uploaded to the S3/R2 bucket from the settings as `backups/aota-<UTC timestamp>.db.gz`; S3 credentials are required even with Local storage. It covers products, releases, devices, tokens, settings, and encrypted signing materials, but not installation package files kept on local disk. The database stores the S3 key and the Apple private key in plaintext, so keep the backup bucket private. To restore:
 
-1. Download the object and run `gunzip fenfa-<timestamp>.db.gz`.
-2. Stop the container: `docker stop fenfa`.
-3. Replace `fenfa.db` in the `/data` volume with the restored file and delete any `fenfa.db-wal` and `fenfa.db-shm` next to it.
-4. Start it again with the same `FENFA_SECRET_KEY` (needed to use the signing materials): `docker start fenfa`.
+1. Download the object and run `gunzip aota-<timestamp>.db.gz`.
+2. Stop the container: `docker stop aota`.
+3. Replace `aota.db` in the `/data` volume with the restored file and delete any `aota.db-wal` and `aota.db-shm` next to it.
+4. Start it again with the same `AOTA_SECRET_KEY` (needed to use the signing materials): `docker start aota`.
 
 ## Configuration & Architecture
 
-See [`docs/config.example.json`](docs/config.example.json), [`internal/server/router.go`](internal/server/router.go), and `fenfa schema`. Key env vars: `FENFA_PORT`, `FENFA_DATA_DIR`, `FENFA_PRIMARY_DOMAIN`, `FENFA_MCP_ENABLED`, `FENFA_ADMIN_TOKEN`, `FENFA_SIGNING_DIR` (see [`internal/server/handlers/release_signing.go`](internal/server/handlers/release_signing.go)), `FENFA_SECRET_KEY` (32 random bytes in base64, `openssl rand -base64 32`; encrypts signing secrets managed under `/admin/api/signing/secrets`, which take precedence over `FENFA_SIGNING_DIR`; `POST /admin/api/signing/ios-certificate` requests an Apple Distribution certificate with the App Store Connect key from system settings and stores it there, using one of the team's limited certificate slots).
+See [`docs/config.example.json`](docs/config.example.json), [`internal/server/router.go`](internal/server/router.go), and `aota schema`. Key env vars: `AOTA_PORT`, `AOTA_DATA_DIR`, `AOTA_PRIMARY_DOMAIN`, `AOTA_MCP_ENABLED`, `AOTA_ADMIN_TOKEN`, `AOTA_SIGNING_DIR` (see [`internal/server/handlers/release_signing.go`](internal/server/handlers/release_signing.go)), `AOTA_SECRET_KEY` (32 random bytes in base64, `openssl rand -base64 32`; encrypts signing secrets managed under `/admin/api/signing/secrets`, which take precedence over `AOTA_SIGNING_DIR`; `POST /admin/api/signing/ios-certificate` requests an Apple Distribution certificate with the App Store Connect key from system settings and stores it there, using one of the team's limited certificate slots).
 
-- `cmd/fenfa`, `internal/cli`, `internal/client` — standalone pure-Go CLI & HTTP SDK
+- `cmd/aota`, `internal/cli`, `internal/client` — standalone pure-Go CLI & HTTP SDK
 - `cmd/server`, `internal/server`, `internal/store`, `internal/web` — Gin server, SQLite/GORM, embedded UI
 - `web/front`, `web/admin`, `skills/aota` — React/Vite UIs and embedded Agent Skill
 

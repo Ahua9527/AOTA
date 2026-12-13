@@ -15,7 +15,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 
-	"github.com/openprx/fenfa/internal/store"
+	"github.com/Ahua9527/AOTA/internal/store"
 )
 
 type releaseVariantContext struct {
@@ -130,9 +130,9 @@ func cacheFor(db *gorm.DB) *dbReadCache {
 				c.invalidate()
 			}
 		}
-		_ = db.Callback().Create().After("gorm:create").Register("fenfa:cache_inv_create", inv)
-		_ = db.Callback().Update().After("gorm:update").Register("fenfa:cache_inv_update", inv)
-		_ = db.Callback().Delete().After("gorm:delete").Register("fenfa:cache_inv_delete", inv)
+		_ = db.Callback().Create().After("gorm:create").Register("aota:cache_inv_create", inv)
+		_ = db.Callback().Update().After("gorm:update").Register("aota:cache_inv_update", inv)
+		_ = db.Callback().Delete().After("gorm:delete").Register("aota:cache_inv_delete", inv)
 	}
 	return actual.(*dbReadCache)
 }

@@ -10,11 +10,11 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"github.com/openprx/fenfa/internal/config"
-	"github.com/openprx/fenfa/internal/server"
-	"github.com/openprx/fenfa/internal/server/handlers"
-	"github.com/openprx/fenfa/internal/store"
-	"github.com/openprx/fenfa/internal/web"
+	"github.com/Ahua9527/AOTA/internal/config"
+	"github.com/Ahua9527/AOTA/internal/server"
+	"github.com/Ahua9527/AOTA/internal/server/handlers"
+	"github.com/Ahua9527/AOTA/internal/store"
+	"github.com/Ahua9527/AOTA/internal/web"
 )
 
 var (
@@ -69,16 +69,7 @@ func main() {
 		log.Fatalf("mkdir data dir: %v", err)
 	}
 	if cfg.Server.DBPath == "" {
-		aotaDB := filepath.Join(cfg.Server.DataDir, "aota.db")
-		legacyDB := filepath.Join(cfg.Server.DataDir, "fenfa.db")
-		if _, err := os.Stat(aotaDB); err != nil {
-			if _, lErr := os.Stat(legacyDB); lErr == nil {
-				cfg.Server.DBPath = legacyDB
-			}
-		}
-		if cfg.Server.DBPath == "" {
-			cfg.Server.DBPath = aotaDB
-		}
+		cfg.Server.DBPath = filepath.Join(cfg.Server.DataDir, "aota.db")
 	}
 	db, err := store.OpenDB(cfg.Server.DBPath)
 	if err != nil {

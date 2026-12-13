@@ -1,7 +1,7 @@
 import type { AccessMode, AccessToken, AdminRelease, AdminVariant, BackupResult, BatchRegisterResult, EventItem, IOSDevice, IOSVariantOption, ProductDetail, ProductSummary, ProductWebhook, ReleaseUpdateInput, ShareLink, SigningSecret, SystemSettings, VariantOption, VariantSigning, WebhookKind, WhoAmI } from '../types'
 
-const TOKEN_KEY = 'fenfa_admin_token'
-export const AUTH_ERROR_EVENT = 'fenfa:auth-error'
+const TOKEN_KEY = 'aota_admin_token'
+export const AUTH_ERROR_EVENT = 'aota:auth-error'
 const enc = encodeURIComponent
 
 export const getToken = (): string => { try { return localStorage.getItem(TOKEN_KEY) || '' } catch { return '' } }

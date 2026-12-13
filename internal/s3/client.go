@@ -25,9 +25,6 @@ func (c *Client) Bucket() string   { return c.bucket }
 func NewClient(endpoint, bucket, accessKey, secretKey string) *Client {
 	region := os.Getenv("AOTA_S3_REGION")
 	if region == "" {
-		region = os.Getenv("FENFA_S3_REGION")
-	}
-	if region == "" {
 		region = "auto"
 	}
 	cfg := aws.Config{

@@ -19,7 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/openprx/fenfa/internal/client"
+	"github.com/Ahua9527/AOTA/internal/client"
 )
 
 // Pending is a release published through this cache that is not in S3 yet.
@@ -89,7 +89,7 @@ func readPending(path string) (Pending, error) {
 	return p, err
 }
 
-// OriginError is an error response from the Fenfa server.
+// OriginError is an error response from the AOTA server.
 type OriginError struct {
 	Status int
 	Body   []byte
@@ -107,9 +107,9 @@ func (e *OriginError) Error() string {
 	return fmt.Sprintf("HTTP %d", e.Status)
 }
 
-// PostJSON calls a cache endpoint of the Fenfa server and decodes the data of
+// PostJSON calls a cache endpoint of the AOTA server and decodes the data of
 // a successful response into out. token, when set, is the uploader's own
-// Fenfa token. Errors from the server are *OriginError.
+// AOTA token. Errors from the server are *OriginError.
 func PostJSON(ctx context.Context, hc *http.Client, origin string, key []byte, token, path string, body, out any) error {
 	data, err := json.Marshal(body)
 	if err != nil {

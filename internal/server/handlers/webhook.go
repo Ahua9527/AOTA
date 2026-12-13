@@ -21,8 +21,8 @@ import (
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 
-	"github.com/openprx/fenfa/internal/config"
-	"github.com/openprx/fenfa/internal/store"
+	"github.com/Ahua9527/AOTA/internal/config"
+	"github.com/Ahua9527/AOTA/internal/store"
 )
 
 // A product's uploads are announced together once no new release has arrived
@@ -384,13 +384,13 @@ func sendWebhook(ctx context.Context, h store.ProductWebhook, pl webhookPayload)
 		return errors.New("invalid webhook URL")
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "Fenfa-Webhook")
+	req.Header.Set("User-Agent", "AOTA-Webhook")
 	if h.Kind == "json" {
-		req.Header.Set("X-Fenfa-Event", pl.Event)
+		req.Header.Set("X-AOTA-Event", pl.Event)
 		if h.Secret != "" {
 			mac := hmac.New(sha256.New, []byte(h.Secret))
 			mac.Write(body)
-			req.Header.Set("X-Fenfa-Signature", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+			req.Header.Set("X-AOTA-Signature", "sha256="+hex.EncodeToString(mac.Sum(nil)))
 		}
 	}
 	resp, err := webhookHTTP.Do(req)

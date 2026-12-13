@@ -29,8 +29,8 @@ import (
 	"gorm.io/gorm"
 	"howett.net/plist"
 
-	"github.com/openprx/fenfa/internal/config"
-	"github.com/openprx/fenfa/internal/store"
+	"github.com/Ahua9527/AOTA/internal/config"
+	"github.com/Ahua9527/AOTA/internal/store"
 )
 
 type releaseSigningPolicy struct {
@@ -40,7 +40,7 @@ type releaseSigningPolicy struct {
 }
 
 // signingSource is where a variant's signing policy and materials come from:
-// the database (admin-managed, encrypted) or the legacy FENFA_SIGNING_DIR.
+// the database (admin-managed, encrypted) or AOTA_SIGNING_DIR.
 type signingSource struct {
 	policy  releaseSigningPolicy
 	dir     string
@@ -49,7 +49,7 @@ type signingSource struct {
 }
 
 // findSigningSource prefers a database policy and falls back to
-// FENFA_SIGNING_DIR/<variant>/policy.json. A nil source means no signing.
+// AOTA_SIGNING_DIR/<variant>/policy.json. A nil source means no signing.
 func findSigningSource(db *gorm.DB, root, variantID, platform string) (*signingSource, error) {
 	var p store.SigningPolicy
 	if err := db.Where("variant_id = ?", variantID).Limit(1).Find(&p).Error; err != nil {
@@ -169,7 +169,7 @@ func signAndroidRelease(ctx context.Context, work, dir, input, output string, po
 	if xml.Unmarshal(manifest.Bytes(), &info) != nil || policy.Identifier == "" || info.Package != policy.Identifier {
 		return false, errors.New("APK package name does not match the signing policy")
 	}
-	const apkSigner = "/opt/fenfa-signing/apksigner.jar"
+	const apkSigner = "/opt/aota-signing/apksigner.jar"
 	verify := []string{"-jar", apkSigner, "verify"}
 	unsigned, err := unsignedAPK(input)
 	if err != nil {
@@ -273,7 +273,7 @@ func signIOSRelease(ctx context.Context, work, dir, input, output, identifier st
 		}
 	}
 	bundlePath := filepath.Join(work, "distribution.pem")
-	// A certificate Fenfa requested itself is staged as PEM, not p12.
+	// A certificate AOTA requested itself is staged as PEM, not p12.
 	generated := filepath.Join(dir, "distribution.pem")
 	if _, err := os.Stat(generated); managed && err == nil {
 		bundlePath = generated

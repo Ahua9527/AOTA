@@ -26,7 +26,7 @@ func Handler(dir, origin string, key []byte) http.Handler {
 		w.Header().Add("Vary", "Origin")
 		if r.Header.Get("Origin") == origin {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
-			w.Header().Set("Access-Control-Expose-Headers", "X-Fenfa-SHA256")
+			w.Header().Set("Access-Control-Expose-Headers", "X-AOTA-SHA256")
 			if r.Method == http.MethodOptions {
 				w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD")
 				if r.Header.Get("Access-Control-Request-Private-Network") == "true" {
@@ -59,7 +59,7 @@ func Handler(dir, origin string, key []byte) http.Handler {
 			http.NotFound(w, r)
 			return
 		}
-		w.Header().Set("X-Fenfa-SHA256", digest)
+		w.Header().Set("X-AOTA-SHA256", digest)
 		w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name}))
 		http.ServeContent(w, r, name, info.ModTime(), file)
 	})

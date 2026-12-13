@@ -47,9 +47,8 @@ RUN apk add --no-cache ca-certificates sqlite-libs tzdata su-exec 7zip icoutils 
     && adduser -D -H -u 10001 appuser
 WORKDIR /app
 COPY --from=go-builder /out/aota-server /app/aota-server
-RUN ln -s /app/aota-server /app/fenfa-server
 COPY --from=signing-tools /tools/rcodesign /tools/zsign /usr/local/bin/
-COPY --from=signing-tools /tools/apksigner.jar /opt/fenfa-signing/apksigner.jar
+COPY --from=signing-tools /tools/apksigner.jar /opt/aota-signing/apksigner.jar
 COPY scripts/entrypoint.sh /app/entrypoint.sh
 RUN chmod +x /app/entrypoint.sh
 VOLUME ["/data", "/app/uploads"]

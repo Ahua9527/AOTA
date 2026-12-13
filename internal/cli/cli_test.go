@@ -19,10 +19,10 @@ import (
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 
-	"github.com/openprx/fenfa/internal/client"
-	"github.com/openprx/fenfa/internal/config"
-	"github.com/openprx/fenfa/internal/server"
-	"github.com/openprx/fenfa/internal/store"
+	"github.com/Ahua9527/AOTA/internal/client"
+	"github.com/Ahua9527/AOTA/internal/config"
+	"github.com/Ahua9527/AOTA/internal/server"
+	"github.com/Ahua9527/AOTA/internal/store"
 )
 
 func TestDetectArtifact(t *testing.T) {
@@ -63,14 +63,14 @@ func TestParseArtifactFlag(t *testing.T) {
 	}
 }
 
-func startTestFenfaServer(t *testing.T) (*httptest.Server, string) {
+func startTestAOTAServer(t *testing.T) (*httptest.Server, string) {
 	t.Helper()
-	ts, workDir, _ := startTestFenfaServerDB(t)
+	ts, workDir, _ := startTestAOTAServerDB(t)
 	return ts, workDir
 }
 
-// startTestFenfaServerDB is startTestFenfaServer that also returns its database.
-func startTestFenfaServerDB(t *testing.T) (*httptest.Server, string, *gorm.DB) {
+// startTestAOTAServerDB is startTestAOTAServer that also returns its database.
+func startTestAOTAServerDB(t *testing.T) (*httptest.Server, string, *gorm.DB) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 
@@ -164,7 +164,7 @@ func writeFakeZip(t *testing.T, path string, content string) {
 }
 
 func TestReleasePublishReportsFailedVisibilityUpdate(t *testing.T) {
-	backend, workDir := startTestFenfaServer(t)
+	backend, workDir := startTestAOTAServer(t)
 	var rejected atomic.Bool
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/admin/api/products/") && !rejected.Swap(true) {
@@ -174,10 +174,10 @@ func TestReleasePublishReportsFailedVisibilityUpdate(t *testing.T) {
 		backend.Config.Handler.ServeHTTP(w, r)
 	}))
 	t.Cleanup(proxy.Close)
-	t.Setenv("FENFA_SERVER", proxy.URL)
-	t.Setenv("FENFA_UPLOAD_URL", proxy.URL)
-	t.Setenv("FENFA_TOKEN", "test-admin-token")
-	t.Setenv("FENFA_CONFIG", filepath.Join(workDir, "cli-config.json"))
+	t.Setenv("AOTA_SERVER", proxy.URL)
+	t.Setenv("AOTA_UPLOAD_URL", proxy.URL)
+	t.Setenv("AOTA_TOKEN", "test-admin-token")
+	t.Setenv("AOTA_CONFIG", filepath.Join(workDir, "cli-config.json"))
 	artifact := filepath.Join(workDir, "Orbit-1.0.0-arm64.dmg")
 	if err := os.WriteFile(artifact, []byte("installer"), 0o600); err != nil {
 		t.Fatal(err)
@@ -218,7 +218,7 @@ func TestReleasePublishReportsFailedVisibilityUpdate(t *testing.T) {
 // A stopped cache behind a live reverse proxy answers 502: doctor must call it
 // unavailable and uploads must go direct without posting to it.
 func TestUploadSkipsLANCacheAnsweringBadGateway(t *testing.T) {
-	backend, workDir := startTestFenfaServer(t)
+	backend, workDir := startTestAOTAServer(t)
 	var cachePosts atomic.Int32
 	cache := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
@@ -235,10 +235,10 @@ func TestUploadSkipsLANCacheAnsweringBadGateway(t *testing.T) {
 		backend.Config.Handler.ServeHTTP(w, r)
 	}))
 	t.Cleanup(proxy.Close)
-	t.Setenv("FENFA_SERVER", proxy.URL)
-	t.Setenv("FENFA_UPLOAD_URL", "")
-	t.Setenv("FENFA_TOKEN", "test-admin-token")
-	t.Setenv("FENFA_CONFIG", filepath.Join(workDir, "cli-config.json"))
+	t.Setenv("AOTA_SERVER", proxy.URL)
+	t.Setenv("AOTA_UPLOAD_URL", "")
+	t.Setenv("AOTA_TOKEN", "test-admin-token")
+	t.Setenv("AOTA_CONFIG", filepath.Join(workDir, "cli-config.json"))
 
 	code, env, _, stderr := runCLI(t, "", "doctor", "--json")
 	if code != client.ExitOK || env["data"].(map[string]any)["ok"] != true {
@@ -268,12 +268,12 @@ func TestUploadSkipsLANCacheAnsweringBadGateway(t *testing.T) {
 }
 
 func TestCLIEndToEndAgentWorkflow(t *testing.T) {
-	t.Setenv("FENFA_SERVER", "")
-	t.Setenv("FENFA_URL", "")
-	t.Setenv("FENFA_TOKEN", "")
-	t.Setenv("FENFA_PROFILE", "")
+	t.Setenv("AOTA_SERVER", "")
+	t.Setenv("AOTA_URL", "")
+	t.Setenv("AOTA_TOKEN", "")
+	t.Setenv("AOTA_PROFILE", "")
 
-	ts, workDir := startTestFenfaServer(t)
+	ts, workDir := startTestAOTAServer(t)
 	cfgPath := filepath.Join(workDir, "cli-config.json")
 
 	// 1. Auth login via --token-stdin + verify
@@ -473,11 +473,11 @@ func TestCLIEndToEndAgentWorkflow(t *testing.T) {
 }
 
 func TestReleaseUpdateCLI(t *testing.T) {
-	backend, workDir := startTestFenfaServer(t)
-	t.Setenv("FENFA_SERVER", backend.URL)
-	t.Setenv("FENFA_UPLOAD_URL", backend.URL)
-	t.Setenv("FENFA_TOKEN", "test-admin-token")
-	t.Setenv("FENFA_CONFIG", filepath.Join(workDir, "cli-config.json"))
+	backend, workDir := startTestAOTAServer(t)
+	t.Setenv("AOTA_SERVER", backend.URL)
+	t.Setenv("AOTA_UPLOAD_URL", backend.URL)
+	t.Setenv("AOTA_TOKEN", "test-admin-token")
+	t.Setenv("AOTA_CONFIG", filepath.Join(workDir, "cli-config.json"))
 	artifact := filepath.Join(workDir, "Orbit-1.0.0-arm64.dmg")
 	if err := os.WriteFile(artifact, []byte("installer"), 0o600); err != nil {
 		t.Fatal(err)
@@ -525,7 +525,7 @@ func TestReleaseUpdateCLI(t *testing.T) {
 	if code, _, _, _ := runCLI(t, "", "release", "update", "rel_missing", "--channel", "x"); code != client.ExitNotFound {
 		t.Errorf("missing release: exit %d, want %d", code, client.ExitNotFound)
 	}
-	t.Setenv("FENFA_TOKEN", "test-unknown-token")
+	t.Setenv("AOTA_TOKEN", "test-unknown-token")
 	if code, _, _, _ := runCLI(t, "", "release", "update", releaseID, "--channel", "x"); code != client.ExitAuth {
 		t.Errorf("unknown token: exit %d, want %d", code, client.ExitAuth)
 	}

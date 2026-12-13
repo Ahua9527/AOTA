@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/openprx/fenfa/skills"
+	"github.com/Ahua9527/AOTA/skills"
 )
 
 func (a *App) runSkill(args []string) error {

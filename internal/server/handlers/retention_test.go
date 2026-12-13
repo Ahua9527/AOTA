@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/openprx/fenfa/internal/store"
+	"github.com/Ahua9527/AOTA/internal/store"
 )
 
 func TestPruneVariantReleasesKeepsNewestAndTheUpload(t *testing.T) {

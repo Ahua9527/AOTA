@@ -29,7 +29,7 @@ jobs:
               if [[ "$os" == windows ]]; then name=aota.exe; fi
               GOOS="$os" GOARCH="$arch" go build -trimpath \
                 -ldflags="-s -w -X main.version=$GITHUB_REF_NAME -X main.commit=$GITHUB_SHA" \
-                -o "$RUNNER_TEMP/$name" ./cmd/fenfa
+                -o "$RUNNER_TEMP/$name" ./cmd/aota
               archive="dist/clients/aota-$os-$arch"
               if [[ "$os" == windows ]]; then
                 zip -jq "$archive.zip" "$RUNNER_TEMP/$name"

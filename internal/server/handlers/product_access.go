@@ -18,8 +18,8 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 
-	"github.com/openprx/fenfa/internal/config"
-	"github.com/openprx/fenfa/internal/store"
+	"github.com/Ahua9527/AOTA/internal/config"
+	"github.com/Ahua9527/AOTA/internal/store"
 )
 
 const (
@@ -32,7 +32,7 @@ const (
 	// URLs. iOS fetches those without the browser's cookies.
 	fileGrantTTL     = 24 * time.Hour
 	passwordIter     = 600_000
-	accessCookiePref = "fenfa_access_"
+	accessCookiePref = "aota_access_"
 	grantKeyName     = "access-grant"
 )
 

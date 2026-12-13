@@ -29,7 +29,7 @@ type Config struct {
 		PrivateS3        bool     `json:"private_s3"`
 		LANCache         LANCache `json:"lan_cache"`
 		// SecretKey encrypts signing material in the database. It is read
-		// only from AOTA_SECRET_KEY (or legacy FENFA_SECRET_KEY) so it never lands in config files or /data.
+		// only from AOTA_SECRET_KEY so it never lands in config files or /data.
 		SecretKey []byte `json:"-"`
 	} `json:"server"`
 	Auth struct {
@@ -50,7 +50,7 @@ func Default() *Config {
 	c.Server.PrimaryDomain = "http://localhost:8000"
 	c.Server.SecondaryDomains = []string{}
 	c.Server.Organization = "AOTA Distribution"
-	c.Server.BundleIDPrefix = "com.fenfa.profile"
+	c.Server.BundleIDPrefix = "com.aota.profile"
 	c.Server.DataDir = "data"
 	return c
 }
@@ -88,7 +88,7 @@ func Load(path string) (*Config, error) {
 		}
 	}
 	if len(c.Auth.AdminTokens) == 0 {
-		return nil, errors.New("configure AOTA_ADMIN_TOKEN (or FENFA_ADMIN_TOKEN) or auth.admin_tokens before starting the server")
+		return nil, errors.New("configure AOTA_ADMIN_TOKEN or auth.admin_tokens before starting the server")
 	}
 	for _, token := range c.Auth.AdminTokens {
 		switch strings.TrimSpace(token) {
@@ -99,46 +99,37 @@ func Load(path string) (*Config, error) {
 	return c, nil
 }
 
-func envFirst(keys ...string) string {
-	for _, k := range keys {
-		if v := os.Getenv(k); v != "" {
-			return v
-		}
-	}
-	return ""
-}
-
 func applyEnv(c *Config) error {
 	for _, pair := range []struct {
-		keys []string
-		dst  *string
+		key string
+		dst *string
 	}{
-		{[]string{"AOTA_PORT", "FENFA_PORT"}, &c.Server.Port},
-		{[]string{"AOTA_DB_PATH", "FENFA_DB_PATH"}, &c.Server.DBPath},
-		{[]string{"AOTA_SIGNING_DIR", "FENFA_SIGNING_DIR"}, &c.Server.SigningDir},
-		{[]string{"AOTA_PRIMARY_DOMAIN", "FENFA_PRIMARY_DOMAIN"}, &c.Server.PrimaryDomain},
+		{"AOTA_PORT", &c.Server.Port},
+		{"AOTA_DB_PATH", &c.Server.DBPath},
+		{"AOTA_SIGNING_DIR", &c.Server.SigningDir},
+		{"AOTA_PRIMARY_DOMAIN", &c.Server.PrimaryDomain},
 	} {
-		if v := envFirst(pair.keys...); v != "" {
+		if v := os.Getenv(pair.key); v != "" {
 			*pair.dst = v
 		}
 	}
-	if v := envFirst("AOTA_DATA_DIR", "FENFA_DATA_DIR"); v != "" {
+	if v := os.Getenv("AOTA_DATA_DIR"); v != "" {
 		c.Server.DataDir = v
-		if envFirst("AOTA_DB_PATH", "FENFA_DB_PATH") == "" {
+		if os.Getenv("AOTA_DB_PATH") == "" {
 			c.Server.DBPath = ""
 		}
 	}
-	if v := envFirst("AOTA_ADMIN_TOKEN", "FENFA_ADMIN_TOKEN"); v != "" {
+	if v := os.Getenv("AOTA_ADMIN_TOKEN"); v != "" {
 		c.Auth.AdminTokens = []string{v}
 	}
-	if v := envFirst("AOTA_MCP_ENABLED", "FENFA_MCP_ENABLED"); v != "" {
+	if v := os.Getenv("AOTA_MCP_ENABLED"); v != "" {
 		enabled, err := strconv.ParseBool(v)
 		if err != nil {
 			return errors.New("AOTA_MCP_ENABLED must be true or false")
 		}
 		c.Server.MCPEnabled = enabled
 	}
-	if v := envFirst("AOTA_SECRET_KEY", "FENFA_SECRET_KEY"); v != "" {
+	if v := os.Getenv("AOTA_SECRET_KEY"); v != "" {
 		key, err := base64.StdEncoding.DecodeString(strings.TrimSpace(v))
 		if err != nil || len(key) != 32 {
 			return errors.New("AOTA_SECRET_KEY must be 32 random bytes in base64 (openssl rand -base64 32)")
@@ -174,7 +165,7 @@ func IsHTTPSOrigin(raw string) bool {
 }
 
 func LANCacheKey() ([]byte, error) {
-	key, err := base64.StdEncoding.DecodeString(envFirst("AOTA_LAN_CACHE_KEY", "FENFA_LAN_CACHE_KEY"))
+	key, err := base64.StdEncoding.DecodeString(os.Getenv("AOTA_LAN_CACHE_KEY"))
 	if err != nil || len(key) != 32 {
 		return nil, errors.New("AOTA_LAN_CACHE_KEY must be 32 random bytes in base64 (openssl rand -base64 32)")
 	}
@@ -204,5 +195,5 @@ func (c *Config) GetBundleIDPrefix() string {
 	if c.Server.BundleIDPrefix != "" {
 		return c.Server.BundleIDPrefix
 	}
-	return "com.fenfa.profile"
+	return "com.aota.profile"
 }

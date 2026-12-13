@@ -73,7 +73,7 @@ func AutoMigrate(db *gorm.DB) error {
 	if err := db.Where("id = ?", "default").First(&settings).Error; err == gorm.ErrRecordNotFound {
 		return db.Create(&SystemSettings{
 			ID: "default", PrimaryDomain: "http://localhost:8000",
-			SecondaryDomains: "[]", Organization: "Fenfa Distribution", UpdatedAt: time.Now(),
+			SecondaryDomains: "[]", Organization: "AOTA Distribution", UpdatedAt: time.Now(),
 		}).Error
 	}
 	return nil

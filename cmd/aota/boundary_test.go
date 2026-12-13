@@ -6,13 +6,13 @@ import (
 	"testing"
 )
 
-// TestClientPureGoBoundary enforces that cmd/fenfa remains pure Go and never pulls in
+// TestClientPureGoBoundary enforces that cmd/aota remains pure Go and never pulls in
 // embedded web assets, server handlers, or SQLite/CGO packages.
 func TestClientPureGoBoundary(t *testing.T) {
 	forbidden := []string{
-		"github.com/openprx/fenfa/internal/web",
-		"github.com/openprx/fenfa/internal/server",
-		"github.com/openprx/fenfa/internal/store",
+		"github.com/Ahua9527/AOTA/internal/web",
+		"github.com/Ahua9527/AOTA/internal/server",
+		"github.com/Ahua9527/AOTA/internal/store",
 		"gorm.io/gorm",
 		"gorm.io/driver/sqlite",
 		"github.com/mattn/go-sqlite3",
@@ -30,11 +30,11 @@ func TestClientPureGoBoundary(t *testing.T) {
 		visited[importPath] = true
 		for _, bad := range forbidden {
 			if importPath == bad || strings.HasPrefix(importPath, bad+"/") {
-				t.Errorf("cmd/fenfa transitively imports forbidden server/CGO package %q", importPath)
+				t.Errorf("cmd/aota transitively imports forbidden server/CGO package %q", importPath)
 			}
 		}
 		// Only recurse into module packages to keep the check fast and self-contained.
-		if !strings.HasPrefix(importPath, "github.com/openprx/fenfa") {
+		if !strings.HasPrefix(importPath, "github.com/Ahua9527/AOTA") {
 			return
 		}
 		pkg, err := ctx.Import(importPath, ".", 0)
@@ -46,5 +46,5 @@ func TestClientPureGoBoundary(t *testing.T) {
 		}
 	}
 
-	walk("github.com/openprx/fenfa/cmd/fenfa")
+	walk("github.com/Ahua9527/AOTA/cmd/aota")
 }

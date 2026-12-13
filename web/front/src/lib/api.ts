@@ -72,7 +72,7 @@ export async function probeLAN(href: string, signal?: AbortSignal): Promise<stri
     const { data } = await candidate.json() as ApiEnvelope<{ url: string; sha256: string; ticket: string }>
     if (!data?.url || !data.sha256 || !data.ticket) return ''
     const response = await fetch(data.url, { ...init, method: 'HEAD', credentials: 'omit', referrerPolicy: 'no-referrer' })
-    return response.ok && response.headers.get('X-Fenfa-SHA256') === data.sha256 ? data.ticket : ''
+    return response.ok && response.headers.get('X-AOTA-SHA256') === data.sha256 ? data.ticket : ''
   } catch {
     return ''
   } finally {
