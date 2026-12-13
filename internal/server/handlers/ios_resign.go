@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"net/http"
 	"os"
 	"path"
 	"path/filepath"
@@ -14,10 +15,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 
 	"github.com/Ahua9527/AOTA/internal/config"
 	s3client "github.com/Ahua9527/AOTA/internal/s3"
+	"github.com/Ahua9527/AOTA/internal/server/middleware"
 	"github.com/Ahua9527/AOTA/internal/store"
 )
 
@@ -129,6 +132,111 @@ func resignForNewDevices(db *gorm.DB, cfg *config.Config, udids []string) int {
 		}
 	}()
 	return len(rels)
+}
+
+// ManualResignResult describes a manually queued iOS re-signing request.
+type ManualResignResult struct {
+	ReleaseID string `json:"release_id"`
+	VariantID string `json:"variant_id"`
+	ProductID string `json:"product_id"`
+	Version   string `json:"version"`
+	Build     int64  `json:"build"`
+	Status    string `json:"status"`
+	Via       string `json:"via"`
+	SHA256    string `json:"sha256"`
+}
+
+type manualResignError struct {
+	Status  int
+	Code    string
+	Message string
+}
+
+func (e *manualResignError) Error() string { return e.Message }
+
+// triggerManualIOSResign validates that rel belongs to an iOS variant with
+// server-side signing active and queues it for re-signing on the office cache
+// (when available for S3 builds and not bypassed) or on this server.
+func triggerManualIOSResign(db *gorm.DB, cfg *config.Config, rel store.Release, v store.Variant, noLANCache bool) (ManualResignResult, error) {
+	if v.Platform != "ios" {
+		return ManualResignResult{}, &manualResignError{Status: http.StatusBadRequest, Code: "INVALID_PLATFORM", Message: "only iOS releases can be re-signed"}
+	}
+	src, err := findSigningSource(db, cfg.Server.SigningDir, v.ID, "ios")
+	if err != nil {
+		return ManualResignResult{}, &manualResignError{Status: http.StatusInternalServerError, Code: "SIGNING", Message: err.Error()}
+	}
+	if src == nil {
+		return ManualResignResult{}, &manualResignError{
+			Status:  http.StatusUnprocessableEntity,
+			Code:    "SIGNING_NOT_CONFIGURED",
+			Message: "server-side iOS signing is not enabled for this variant; configure a team iOS distribution certificate or enable signing for the variant first",
+		}
+	}
+	useCache := !noLANCache && cfg.Server.LANCache.Origin != "" && strings.HasPrefix(rel.StoragePath, "s3://") && src.fromDB
+	if rel.LANOnly && !useCache {
+		return ManualResignResult{}, &manualResignError{
+			Status:  http.StatusConflict,
+			Code:    "LAN_ONLY",
+			Message: "this release is still uploading from the office cache and can only be re-signed through the office cache",
+		}
+	}
+	res := ManualResignResult{
+		ReleaseID: rel.ID,
+		VariantID: rel.VariantID,
+		ProductID: v.ProductID,
+		Version:   rel.Version,
+		Build:     rel.Build,
+		Status:    "queued",
+		SHA256:    rel.SHA256,
+	}
+	if useCache {
+		queueLANResign(db, cfg, rel)
+		res.Via = "lan_cache"
+		return res, nil
+	}
+	res.Via = "server"
+	go resignOnServer(db, cfg, rel)
+	return res, nil
+}
+
+// AdminResignRelease queues an iOS release for manual server-side or office-cache re-signing.
+func AdminResignRelease(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		var rel store.Release
+		if err := db.Where("id = ?", strings.TrimSpace(c.Param("releaseID"))).First(&rel).Error; err != nil {
+			errJSON(c, http.StatusNotFound, "NOT_FOUND", "release not found")
+			return
+		}
+		var v store.Variant
+		if err := db.Where("id = ?", rel.VariantID).First(&v).Error; err != nil {
+			errJSON(c, http.StatusNotFound, "NOT_FOUND", "variant not found")
+			return
+		}
+		if !middleware.PrincipalFrom(c).CanAccessProduct(v.ProductID) {
+			errJSON(c, http.StatusNotFound, "NOT_FOUND", "release not found")
+			return
+		}
+		var req struct {
+			NoLANCache bool `json:"no_lan_cache"`
+		}
+		if c.Request.ContentLength > 0 {
+			if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
+				errJSON(c, http.StatusBadRequest, "BAD_REQUEST", "invalid JSON body")
+				return
+			}
+		}
+		res, err := triggerManualIOSResign(db, cfg, rel, v, req.NoLANCache)
+		if err != nil {
+			var mErr *manualResignError
+			if errors.As(err, &mErr) {
+				errJSON(c, mErr.Status, mErr.Code, mErr.Message)
+				return
+			}
+			errJSON(c, http.StatusInternalServerError, "RESIGN_FAILED", err.Error())
+			return
+		}
+		okJSON(c, http.StatusOK, res)
+	}
 }
 
 // recordResign records the result of re-signing rel as a resign or

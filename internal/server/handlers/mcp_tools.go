@@ -190,6 +190,7 @@ func NewMCPServer(db *gorm.DB, cfg *config.Config, principal *middleware.Princip
 	mcp.AddTool(srv, &mcp.Tool{Name: "aota_update_product", Description: "Change a product's name, slug, description, or release retention. Omitted fields are kept.", Annotations: &mcp.ToolAnnotations{IdempotentHint: true}}, t.updateProduct)
 	mcp.AddTool(srv, &mcp.Tool{Name: "aota_update_variant", Description: "Change a variant's display name, minimum OS, visibility, or sort order. Omitted fields are kept.", Annotations: &mcp.ToolAnnotations{IdempotentHint: true}}, t.updateVariant)
 	mcp.AddTool(srv, &mcp.Tool{Name: "aota_update_release", Description: "Change a release's changelog, channel, or minimum OS. Omitted fields are kept; an empty string clears a field.", Annotations: &mcp.ToolAnnotations{IdempotentHint: true}}, t.updateRelease)
+	mcp.AddTool(srv, &mcp.Tool{Name: "aota_resign_release", Description: "Manually queue an iOS release for re-signing with the latest Ad Hoc provisioning profile (including newly registered devices). Uses the office cache for S3 builds unless no_lan_cache is true.", Annotations: &mcp.ToolAnnotations{IdempotentHint: true}}, t.resignRelease)
 	mcp.AddTool(srv, &mcp.Tool{Name: "aota_publish_product", Description: "Make the product's install page public; it lists published variants that have at least one release. Fails when no such variant exists. Call only after the user authorizes it.", Annotations: &mcp.ToolAnnotations{IdempotentHint: true}}, t.publish)
 	mcp.AddTool(srv, &mcp.Tool{Name: "aota_unpublish_product", Description: "Hide the product's install page from the public. Releases are kept.", Annotations: &mcp.ToolAnnotations{IdempotentHint: true}}, t.unpublish)
 	mcp.AddTool(srv, &mcp.Tool{Name: "aota_delete_product", Description: "Permanently delete a product with all variants, releases, and stored files. Irreversible: call only when the user explicitly asked, and pass the product ID again as confirm.", Annotations: destructive}, t.deleteProduct)
@@ -386,6 +387,28 @@ func (t *mcpProductTools) updateRelease(ctx context.Context, _ *mcp.CallToolRequ
 		return nil, mcpReleaseOutput{}, err
 	}
 	return nil, releaseOutput(r), nil
+}
+
+type mcpResignReleaseInput struct {
+	Release    string `json:"release" jsonschema:"Release ID (rel_...) of the iOS build to re-sign"`
+	NoLANCache bool   `json:"no_lan_cache,omitempty" jsonschema:"Set true to re-sign directly on the server instead of queuing on the office LAN cache"`
+}
+
+func (t *mcpProductTools) resignRelease(ctx context.Context, _ *mcp.CallToolRequest, in mcpResignReleaseInput) (*mcp.CallToolResult, ManualResignResult, error) {
+	db := t.db.WithContext(ctx)
+	r, err := t.release(db, in.Release)
+	if err != nil {
+		return nil, ManualResignResult{}, err
+	}
+	v, err := t.variant(db, r.VariantID)
+	if err != nil {
+		return nil, ManualResignResult{}, err
+	}
+	res, err := triggerManualIOSResign(t.db, t.cfg, r, v, in.NoLANCache)
+	if err != nil {
+		return nil, ManualResignResult{}, err
+	}
+	return nil, res, nil
 }
 
 func (t *mcpProductTools) publish(ctx context.Context, _ *mcp.CallToolRequest, in mcpProductInput) (*mcp.CallToolResult, mcpProductReceipt, error) {

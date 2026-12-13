@@ -273,3 +273,89 @@ func TestReadIPABundlesInfersIdentifierWhenEmpty(t *testing.T) {
 		t.Fatal("expected mismatch error when explicit policy identifier differs")
 	}
 }
+
+func TestManualIOSResignEndpointAndPermissions(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db := openEventsTestDB(t)
+	cfg := config.Default()
+	cfg.Server.SecretKey = make([]byte, 32)
+	cfg.Server.LANCache.Origin = "https://lan-ota.example.com"
+
+	prod := store.Product{ID: "prd_resign", Slug: "cinenote", Name: "CineNote", Published: true}
+	vIOS := store.Variant{ID: "var_resign_ios", ProductID: prod.ID, Platform: "ios", Identifier: "com.qhdlab.cinenote", Published: true}
+	vAnd := store.Variant{ID: "var_resign_and", ProductID: prod.ID, Platform: "android", Identifier: "com.qhdlab.cinenote", Published: true}
+	relIOS := store.Release{ID: "rel_resign_ios", VariantID: vIOS.ID, Version: "0.1", Build: 3, StoragePath: "s3://uploads/cinenote.ipa", SHA256: strings.Repeat("b", 64), SizeBytes: 2048}
+	relLANOnly := store.Release{ID: "rel_resign_lan", VariantID: vIOS.ID, Version: "0.1", Build: 4, StoragePath: "s3://uploads/cinenote4.ipa", SHA256: strings.Repeat("c", 64), SizeBytes: 2048, LANOnly: true}
+	relAnd := store.Release{ID: "rel_resign_and", VariantID: vAnd.ID, Version: "0.1", Build: 1, StoragePath: "s3://uploads/cinenote.apk", SHA256: strings.Repeat("d", 64), SizeBytes: 2048}
+	for _, rec := range []any{&prod, &vIOS, &vAnd, &relIOS, &relLANOnly, &relAnd} {
+		if err := db.Create(rec).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() {
+		lanResign.Lock()
+		delete(lanResign.jobs, relIOS.ID)
+		delete(lanResign.jobs, relLANOnly.ID)
+		lanResign.Unlock()
+	})
+
+	r := gin.New()
+	r.POST("/releases/:releaseID/resign", AdminResignRelease(db, cfg))
+	post := func(releaseID, body string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/releases/"+releaseID+"/resign", strings.NewReader(body))
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		r.ServeHTTP(w, req)
+		return w
+	}
+
+	// 1. Non-iOS release is rejected with 400.
+	if w := post(relAnd.ID, `{}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("android resign: got %d (%s), want 400", w.Code, w.Body.String())
+	}
+
+	// 2. Without team iOS cert or variant signing policy -> 422 SIGNING_NOT_CONFIGURED.
+	if w := post(relIOS.ID, `{}`); w.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("unconfigured signing: got %d (%s), want 422", w.Code, w.Body.String())
+	}
+
+	// 3. Configure team iOS identity -> default-on signing queues S3 release on lan_cache.
+	if _, err := saveSigningSecret(db, cfg.Server.SecretKey, teamSigningScope, generatedIOSIdentity, []byte("pem")); err != nil {
+		t.Fatal(err)
+	}
+	w := post(relIOS.ID, `{}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("manual resign via lan_cache: got %d (%s), want 200", w.Code, w.Body.String())
+	}
+	var resp struct {
+		OK   bool               `json:"ok"`
+		Data ManualResignResult `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil || !resp.OK {
+		t.Fatalf("decode response: %v (%s)", err, w.Body.String())
+	}
+	if resp.Data.Status != "queued" || resp.Data.Via != "lan_cache" || resp.Data.ReleaseID != relIOS.ID {
+		t.Fatalf("unexpected resign result: %+v", resp.Data)
+	}
+	lanResign.Lock()
+	_, queued := lanResign.jobs[relIOS.ID]
+	lanResign.Unlock()
+	if !queued {
+		t.Fatal("expected release to be queued in lanResign.jobs")
+	}
+
+	// 4. LAN-only build cannot bypass the office cache (409 LAN_ONLY).
+	if w := post(relLANOnly.ID, `{"no_lan_cache":true}`); w.Code != http.StatusConflict {
+		t.Fatalf("lan_only with no_lan_cache: got %d (%s), want 409", w.Code, w.Body.String())
+	}
+
+	// 5. Explicitly disabled iOS variant refuses re-signing (422).
+	if err := db.Save(&store.SigningPolicy{VariantID: vIOS.ID, Disabled: true}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if w := post(relIOS.ID, `{}`); w.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("disabled signing: got %d (%s), want 422", w.Code, w.Body.String())
+	}
+}
