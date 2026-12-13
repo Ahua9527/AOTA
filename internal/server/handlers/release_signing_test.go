@@ -7,9 +7,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/openprx/fenfa/internal/apple"
-	"github.com/openprx/fenfa/internal/config"
-	"github.com/openprx/fenfa/internal/store"
+	"github.com/Ahua9527/AOTA/internal/apple"
+	"github.com/Ahua9527/AOTA/internal/config"
+	"github.com/Ahua9527/AOTA/internal/store"
 )
 
 func signingTestConfig(root string) *config.Config {
@@ -78,14 +78,14 @@ func TestDockerfileSigningRuntimeUID(t *testing.T) {
 	if !strings.Contains(text, "-u 10001 appuser") {
 		t.Fatal("Dockerfile must run runtime user with UID 10001 for signing mounts")
 	}
-	if !strings.Contains(text, "/opt/fenfa-signing/apksigner.jar") {
-		t.Fatal("Dockerfile must install apksigner.jar at /opt/fenfa-signing/apksigner.jar")
+	if !strings.Contains(text, "/opt/aota-signing/apksigner.jar") {
+		t.Fatal("Dockerfile must install apksigner.jar at /opt/aota-signing/apksigner.jar")
 	}
 }
 
 func TestSigningSecretsSealAndStage(t *testing.T) {
 	if _, err := sealSigningSecret(nil, teamSigningScope, "developer-id.p12", []byte("x")); err != errNoSecretKey {
-		t.Fatalf("sealing without FENFA_SECRET_KEY: got %v, want errNoSecretKey", err)
+		t.Fatalf("sealing without AOTA_SECRET_KEY: got %v, want errNoSecretKey", err)
 	}
 	key := []byte("0123456789abcdef0123456789abcdef")
 	seal := func(scope, name, data string) store.SigningSecret {

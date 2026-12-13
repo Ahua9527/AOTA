@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/openprx/fenfa/internal/client"
+	"github.com/Ahua9527/AOTA/internal/client"
 )
 
 func (a *App) runVariant(ctx context.Context, args []string) error {

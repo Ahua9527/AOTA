@@ -11,9 +11,9 @@ import (
 // Property: config.Load rejects empty or example tokens and invalid MCP primary_domain origins for arbitrary configs.
 func TestPropertyConfigLoadRejectsWeakTokensAndBadMCPOrigins(t *testing.T) {
 	rng := rand.New(rand.NewSource(61001))
-	t.Setenv("FENFA_ADMIN_TOKEN", "")
-	t.Setenv("FENFA_PRIMARY_DOMAIN", "")
-	t.Setenv("FENFA_MCP_ENABLED", "")
+	t.Setenv("AOTA_ADMIN_TOKEN", "")
+	t.Setenv("AOTA_PRIMARY_DOMAIN", "")
+	t.Setenv("AOTA_MCP_ENABLED", "")
 
 	placeholders := []string{"", "   ", "dev-admin-token", "dev-upload-token", "change-me"}
 	for _, bad := range placeholders {

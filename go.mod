@@ -1,4 +1,4 @@
-module github.com/openprx/fenfa
+module github.com/Ahua9527/AOTA
 
 go 1.25.8
 

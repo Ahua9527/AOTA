@@ -14,9 +14,9 @@ import (
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 
-	"github.com/openprx/fenfa/internal/config"
-	"github.com/openprx/fenfa/internal/server"
-	"github.com/openprx/fenfa/internal/store"
+	"github.com/Ahua9527/AOTA/internal/config"
+	"github.com/Ahua9527/AOTA/internal/server"
+	"github.com/Ahua9527/AOTA/internal/store"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -24,7 +24,7 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestMCPProductWorkflow(t *testing.T) {
-	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "fenfa.db")), &gorm.Config{})
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "aota.db")), &gorm.Config{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +55,7 @@ func TestMCPProductWorkflow(t *testing.T) {
 	server.RegisterRoutes(router, db, cfg)
 	ts.Start()
 	ctx := t.Context()
-	client := mcp.NewClient(&mcp.Implementation{Name: "fenfa-test", Version: "1"}, nil)
+	client := mcp.NewClient(&mcp.Implementation{Name: "aota-test", Version: "1"}, nil)
 	bearerTransport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		req := r.Clone(r.Context())
 		req.Header.Set("Authorization", "Bearer test-admin")

@@ -14,16 +14,16 @@ import (
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 
-	"github.com/openprx/fenfa/internal/config"
-	"github.com/openprx/fenfa/internal/server"
-	"github.com/openprx/fenfa/internal/store"
+	"github.com/Ahua9527/AOTA/internal/config"
+	"github.com/Ahua9527/AOTA/internal/server"
+	"github.com/Ahua9527/AOTA/internal/store"
 )
 
 // TestPersonalTokensScopeRESTAndMCP checks that a personal token reaches only
 // its granted products over REST and MCP, owns products it creates, and cannot
 // use admin-only endpoints; and that MCP deletes require an exact confirmation.
 func TestPersonalTokensScopeRESTAndMCP(t *testing.T) {
-	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "fenfa.db")), &gorm.Config{})
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "aota.db")), &gorm.Config{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +112,7 @@ func TestPersonalTokensScopeRESTAndMCP(t *testing.T) {
 			req.Header.Set("Authorization", "Bearer "+token)
 			return ts.Client().Transport.RoundTrip(req)
 		})}}
-		s, err := mcp.NewClient(&mcp.Implementation{Name: "fenfa-test", Version: "1"}, nil).Connect(t.Context(), transport, nil)
+		s, err := mcp.NewClient(&mcp.Implementation{Name: "aota-test", Version: "1"}, nil).Connect(t.Context(), transport, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

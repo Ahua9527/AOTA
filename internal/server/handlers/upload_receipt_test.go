@@ -18,10 +18,10 @@ import (
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 
-	"github.com/openprx/fenfa/internal/config"
-	"github.com/openprx/fenfa/internal/lancache"
-	"github.com/openprx/fenfa/internal/server/middleware"
-	"github.com/openprx/fenfa/internal/store"
+	"github.com/Ahua9527/AOTA/internal/config"
+	"github.com/Ahua9527/AOTA/internal/lancache"
+	"github.com/Ahua9527/AOTA/internal/server/middleware"
+	"github.com/Ahua9527/AOTA/internal/store"
 )
 
 var receiptPackage = []byte("linux package bytes")

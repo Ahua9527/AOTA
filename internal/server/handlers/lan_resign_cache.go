@@ -12,9 +12,9 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"github.com/openprx/fenfa/internal/client"
-	"github.com/openprx/fenfa/internal/lancache"
-	"github.com/openprx/fenfa/internal/store"
+	"github.com/Ahua9527/AOTA/internal/client"
+	"github.com/Ahua9527/AOTA/internal/lancache"
+	"github.com/Ahua9527/AOTA/internal/store"
 )
 
 // RunLANResigns runs on the office cache. Every 30 seconds it takes the

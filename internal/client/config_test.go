@@ -35,11 +35,13 @@ func TestConfigSaveLoadAndPrecedence(t *testing.T) {
 		t.Fatalf("expected 0600 permissions, got %o", perm)
 	}
 
-	// Clear env vars to test profile fallback
-	t.Setenv("FENFA_SERVER", "")
-	t.Setenv("FENFA_URL", "")
-	t.Setenv("FENFA_TOKEN", "")
-	t.Setenv("FENFA_PROFILE", "")
+	// Clear AOTA env vars and verify legacy FENFA_* env vars are ignored.
+	t.Setenv("AOTA_SERVER", "")
+	t.Setenv("AOTA_URL", "")
+	t.Setenv("AOTA_TOKEN", "")
+	t.Setenv("AOTA_PROFILE", "")
+	t.Setenv("FENFA_SERVER", "https://legacy.invalid")
+	t.Setenv("FENFA_TOKEN", "legacy-token")
 
 	res, err := Resolve(ResolveOptions{ConfigPath: cfgPath})
 	if err != nil {
@@ -50,13 +52,13 @@ func TestConfigSaveLoadAndPrecedence(t *testing.T) {
 	}
 
 	// Env overrides profile
-	t.Setenv("FENFA_SERVER", "http://127.0.0.1:8000/")
-	t.Setenv("FENFA_TOKEN", "env-token")
+	t.Setenv("AOTA_SERVER", "http://127.0.0.1:8000/")
+	t.Setenv("AOTA_TOKEN", "env-token")
 	res, err = Resolve(ResolveOptions{ConfigPath: cfgPath})
 	if err != nil {
 		t.Fatalf("Resolve env: %v", err)
 	}
-	if res.Server != "http://127.0.0.1:8000" || res.ServerSource != "env:FENFA_SERVER" || res.Token != "env-token" {
+	if res.Server != "http://127.0.0.1:8000" || res.ServerSource != "env:AOTA_SERVER" || res.Token != "env-token" {
 		t.Fatalf("unexpected env resolution: %+v", res)
 	}
 

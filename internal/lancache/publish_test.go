@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/openprx/fenfa/internal/client"
+	"github.com/Ahua9527/AOTA/internal/client"
 )
 
 func digest(b []byte) string {
@@ -24,7 +24,7 @@ func digest(b []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// fakeServer is enough of the Fenfa server for the cache's sync and uploads.
+// fakeServer is enough of the AOTA server for the cache's sync and uploads.
 type fakeServer struct {
 	mu       sync.Mutex
 	lanOnly  []LANOnly // nil: the server is too old to list them

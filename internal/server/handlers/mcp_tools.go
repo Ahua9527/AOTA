@@ -13,10 +13,10 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"gorm.io/gorm"
 
-	"github.com/openprx/fenfa/internal/config"
-	"github.com/openprx/fenfa/internal/server/middleware"
-	"github.com/openprx/fenfa/internal/store"
-	"github.com/openprx/fenfa/skills"
+	"github.com/Ahua9527/AOTA/internal/config"
+	"github.com/Ahua9527/AOTA/internal/server/middleware"
+	"github.com/Ahua9527/AOTA/internal/store"
+	"github.com/Ahua9527/AOTA/skills"
 )
 
 type mcpCreateProductInput struct {

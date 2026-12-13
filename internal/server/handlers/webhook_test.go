@@ -18,14 +18,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/openprx/fenfa/internal/config"
-	"github.com/openprx/fenfa/internal/store"
+	"github.com/Ahua9527/AOTA/internal/config"
+	"github.com/Ahua9527/AOTA/internal/store"
 )
 
 // TestWebhookNotifierBatchesAndSigns covers the quiet-period batching, the
 // restart-safe cursor, retry on failure, and both payload signatures.
 func TestWebhookNotifierBatchesAndSigns(t *testing.T) {
-	db, err := store.OpenDB(filepath.Join(t.TempDir(), "fenfa.db"))
+	db, err := store.OpenDB(filepath.Join(t.TempDir(), "aota.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,7 +53,7 @@ func TestWebhookNotifierBatchesAndSigns(t *testing.T) {
 		} else {
 			mac := hmac.New(sha256.New, []byte("jsonsecret"))
 			mac.Write(body)
-			if got := r.Header.Get("X-Fenfa-Signature"); got != "sha256="+hex.EncodeToString(mac.Sum(nil)) {
+			if got := r.Header.Get("X-AOTA-Signature"); got != "sha256="+hex.EncodeToString(mac.Sum(nil)) {
 				t.Errorf("bad JSON signature %q", got)
 			}
 			w.WriteHeader(status)

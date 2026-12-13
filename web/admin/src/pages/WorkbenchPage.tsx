@@ -181,7 +181,7 @@ function EditProductModal({ product, onClose, onSaved }: { product: ProductDetai
 const WEBHOOK_KINDS: [WebhookKind, string][] = [['dingtalk', '钉钉机器人'], ['json', '通用 JSON']]
 const WEBHOOK_HINTS: Record<WebhookKind, string> = {
   dingtalk: '在钉钉群设置 → 机器人 → 添加自定义机器人，复制 Webhook 地址。安全设置推荐「加签」，把 SEC 开头的密钥填在下方；如果用「自定义关键词」，关键词请设为「新版本」。',
-  json: 'AOTA 会把版本信息以 JSON POST 到这个地址。填写密钥后，请求头 X-Fenfa-Signature 带有 sha256=HMAC-SHA256(密钥, 请求体)。',
+  json: 'AOTA 会把版本信息以 JSON POST 到这个地址。填写密钥后，请求头 X-AOTA-Signature 带有 sha256=HMAC-SHA256(密钥, 请求体)。',
 }
 
 function WebhookModal({ productID, onClose }: { productID: string; onClose: () => void }) {

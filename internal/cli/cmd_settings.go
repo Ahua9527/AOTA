@@ -7,7 +7,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/openprx/fenfa/internal/client"
+	"github.com/Ahua9527/AOTA/internal/client"
 )
 
 func (a *App) runSettings(ctx context.Context, args []string) error {

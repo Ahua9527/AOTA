@@ -21,8 +21,8 @@ import (
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 
-	"github.com/openprx/fenfa/internal/config"
-	"github.com/openprx/fenfa/internal/store"
+	"github.com/Ahua9527/AOTA/internal/config"
+	"github.com/Ahua9527/AOTA/internal/store"
 )
 
 // Formal AST Proof 1: internal/server/middleware uses subtle.ConstantTimeCompare for token verification

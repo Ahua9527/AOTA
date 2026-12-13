@@ -10,12 +10,12 @@ import (
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 
-	"github.com/openprx/fenfa/internal/config"
-	"github.com/openprx/fenfa/internal/lancache"
-	"github.com/openprx/fenfa/internal/server/handlers"
-	"github.com/openprx/fenfa/internal/server/middleware"
-	"github.com/openprx/fenfa/internal/store"
-	web "github.com/openprx/fenfa/internal/web"
+	"github.com/Ahua9527/AOTA/internal/config"
+	"github.com/Ahua9527/AOTA/internal/lancache"
+	"github.com/Ahua9527/AOTA/internal/server/handlers"
+	"github.com/Ahua9527/AOTA/internal/server/middleware"
+	"github.com/Ahua9527/AOTA/internal/store"
+	web "github.com/Ahua9527/AOTA/internal/web"
 )
 
 func isAllowedUploadOrigin(origin string, db *gorm.DB, cfg *config.Config, reqHost string) bool {

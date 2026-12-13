@@ -17,8 +17,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"github.com/openprx/fenfa/internal/lancache"
-	"github.com/openprx/fenfa/internal/store"
+	"github.com/Ahua9527/AOTA/internal/lancache"
+	"github.com/Ahua9527/AOTA/internal/store"
 )
 
 // LANPublishHandler runs on the office cache. It takes the same /upload and
@@ -32,7 +32,7 @@ func LANPublishHandler(dir, origin string, key []byte, wake chan<- struct{}, fil
 	r.Use(gin.Recovery(), func(c *gin.Context) {
 		// Answers the uploader's probe (HEAD /) too: this cache passes on
 		// request_key and source_sha256 when the server keeps upload receipts.
-		c.Header("X-Fenfa-Upload-Receipts", "1")
+		c.Header("X-AOTA-Upload-Receipts", "1")
 	})
 	r.POST("/upload", pub.upload(false))
 	r.POST("/smart-upload", pub.upload(true))

@@ -9,7 +9,7 @@ LDFLAGS  = -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT)
 build: client server
 
 client:
-	CGO_ENABLED=0 go build -trimpath -ldflags="$(LDFLAGS)" -o aota ./cmd/fenfa
+	CGO_ENABLED=0 go build -trimpath -ldflags="$(LDFLAGS)" -o aota ./cmd/aota
 
 server: front admin
 	@mkdir -p bin
@@ -37,5 +37,5 @@ test:
 	go test ./...
 
 clean:
-	rm -f aota fenfa bin/aota-server bin/fenfa-server
+	rm -f aota bin/aota-server
 	rm -rf internal/web/dist

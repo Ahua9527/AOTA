@@ -12,7 +12,7 @@ import (
 	"strings"
 	"text/tabwriter"
 
-	"github.com/openprx/fenfa/internal/client"
+	"github.com/Ahua9527/AOTA/internal/client"
 )
 
 type GlobalOptions struct {

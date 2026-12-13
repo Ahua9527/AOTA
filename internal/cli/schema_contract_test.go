@@ -5,13 +5,13 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/openprx/fenfa/internal/client"
+	"github.com/Ahua9527/AOTA/internal/client"
 )
 
 func TestSchemaMatchesCodeContracts(t *testing.T) {
 	code, env, _, stderr := runCLI(t, "", "schema")
 	if code != client.ExitOK || env["ok"] != true {
-		t.Fatalf("fenfa schema failed: code=%d stderr=%s", code, stderr)
+		t.Fatalf("aota schema failed: code=%d stderr=%s", code, stderr)
 	}
 	data := env["data"].(map[string]any)
 
@@ -47,7 +47,7 @@ func TestSchemaMatchesCodeContracts(t *testing.T) {
 	}
 	for _, ext := range SupportedExtensions {
 		if !seenExt[ext] {
-			t.Errorf("SupportedExtensions %q missing from fenfa schema artifact_detection", ext)
+			t.Errorf("SupportedExtensions %q missing from aota schema artifact_detection", ext)
 		}
 	}
 
@@ -81,7 +81,7 @@ func TestSchemaMatchesCodeContracts(t *testing.T) {
 	}
 	for _, top := range []string{"doctor", "auth", "product", "variant", "release", "device", "event", "settings", "skill"} {
 		if !seenTop[top] {
-			t.Errorf("top-level command %q missing from fenfa schema", top)
+			t.Errorf("top-level command %q missing from aota schema", top)
 		}
 	}
 }

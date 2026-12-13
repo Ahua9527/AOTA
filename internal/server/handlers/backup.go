@@ -17,12 +17,12 @@ import (
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 
-	s3client "github.com/openprx/fenfa/internal/s3"
-	"github.com/openprx/fenfa/internal/store"
+	s3client "github.com/Ahua9527/AOTA/internal/s3"
+	"github.com/Ahua9527/AOTA/internal/store"
 )
 
 const (
-	backupKeyPrefix     = "backups/fenfa-"
+	backupKeyPrefix     = "backups/aota-"
 	backupKeySuffix     = ".db.gz"
 	backupPollInterval  = 5 * time.Minute
 	backupRetryInterval = time.Hour
@@ -106,13 +106,13 @@ func uploadBackup(ctx context.Context, db *gorm.DB, s store.SystemSettings) (bac
 	if s.S3Endpoint == "" || s.S3Bucket == "" || s.S3AccessKey == "" || s.S3SecretKey == "" {
 		return backupResult{}, errBackupNoS3
 	}
-	dir, err := os.MkdirTemp("", "fenfa-backup-")
+	dir, err := os.MkdirTemp("", "aota-backup-")
 	if err != nil {
 		return backupResult{}, err
 	}
 	defer os.RemoveAll(dir)
-	archive := filepath.Join(dir, "fenfa.db.gz")
-	if err := snapshotDatabase(db, filepath.Join(dir, "fenfa.db"), archive); err != nil {
+	archive := filepath.Join(dir, "aota.db.gz")
+	if err := snapshotDatabase(db, filepath.Join(dir, "aota.db"), archive); err != nil {
 		return backupResult{}, err
 	}
 	f, err := os.Open(archive)

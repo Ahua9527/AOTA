@@ -124,7 +124,7 @@ func (c *Client) CreateAdHocProfile(bundleResourceID, identifier, certificateID 
 	if len(deviceIDs) == 0 {
 		return nil, nil, errors.New("no enabled iPhone, iPad, or other Ad Hoc devices are registered with Apple")
 	}
-	name := []rune(fmt.Sprintf("Fenfa %s %s", now.UTC().Format("20060102150405"), identifier))
+	name := []rune(fmt.Sprintf("AOTA %s %s", now.UTC().Format("20060102150405"), identifier))
 	devices := make([]map[string]string, len(deviceIDs))
 	for i, id := range deviceIDs {
 		devices[i] = map[string]string{"type": "devices", "id": id}

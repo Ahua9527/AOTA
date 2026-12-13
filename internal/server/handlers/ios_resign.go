@@ -16,9 +16,9 @@ import (
 
 	"gorm.io/gorm"
 
-	"github.com/openprx/fenfa/internal/config"
-	s3client "github.com/openprx/fenfa/internal/s3"
-	"github.com/openprx/fenfa/internal/store"
+	"github.com/Ahua9527/AOTA/internal/config"
+	s3client "github.com/Ahua9527/AOTA/internal/s3"
+	"github.com/Ahua9527/AOTA/internal/store"
 )
 
 // iosResignMu runs one background re-signing at a time.
@@ -145,7 +145,7 @@ func resignIOSRelease(ctx context.Context, db *gorm.DB, cfg *config.Config, rel 
 		s3Ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 		defer cancel()
 		ctx = s3Ctx
-		dir, err := os.MkdirTemp("", "fenfa-resign-")
+		dir, err := os.MkdirTemp("", "aota-resign-")
 		if err != nil {
 			return err
 		}

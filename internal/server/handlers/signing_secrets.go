@@ -17,8 +17,8 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 
-	"github.com/openprx/fenfa/internal/config"
-	"github.com/openprx/fenfa/internal/store"
+	"github.com/Ahua9527/AOTA/internal/config"
+	"github.com/Ahua9527/AOTA/internal/store"
 )
 
 const (
@@ -107,7 +107,7 @@ func signingCipher(key []byte) (cipher.AEAD, error) {
 }
 
 // writeSigningMaterials decrypts the team identity for platform and the
-// variant's own files into dir, using the FENFA_SIGNING_DIR file layout.
+// variant's own files into dir, using the AOTA_SIGNING_DIR file layout.
 func writeSigningMaterials(dir string, key []byte, platform string, secrets []store.SigningSecret) error {
 	files, err := signingMaterialFiles(key, platform, secrets)
 	if err != nil {

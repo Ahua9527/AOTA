@@ -8,7 +8,7 @@ import (
 	"net/url"
 	"os"
 
-	"github.com/openprx/fenfa/internal/client"
+	"github.com/Ahua9527/AOTA/internal/client"
 )
 
 func (a *App) runDevice(ctx context.Context, args []string) error {

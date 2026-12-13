@@ -11,10 +11,10 @@ import (
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 
-	"github.com/openprx/fenfa/internal/config"
-	"github.com/openprx/fenfa/internal/lancache"
-	"github.com/openprx/fenfa/internal/server/middleware"
-	"github.com/openprx/fenfa/internal/store"
+	"github.com/Ahua9527/AOTA/internal/config"
+	"github.com/Ahua9527/AOTA/internal/lancache"
+	"github.com/Ahua9527/AOTA/internal/server/middleware"
+	"github.com/Ahua9527/AOTA/internal/store"
 )
 
 // LAN-first publishing: the CLI uploads a package to the office cache, which
@@ -116,7 +116,7 @@ func lanPublishStorage(c *gin.Context, db *gorm.DB) bool {
 }
 
 // LANPublishPrepare returns the variant and the decrypted signing materials.
-// Variants signed from FENFA_SIGNING_DIR, and macOS variants, which need the
+// Variants signed from AOTA_SIGNING_DIR, and macOS variants, which need the
 // App Store Connect key to notarize, are left to the normal upload paths.
 // When the request key already has a release, it answers with that release
 // instead ("replayed": true), and the cache passes it on to the uploader.

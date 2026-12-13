@@ -76,7 +76,7 @@ type Client struct {
 
 func New(baseURL, token string) *Client {
 	return &Client{
-		BaseURL: NormalizeServerURL(baseURL), Token: strings.TrimSpace(token), UserAgent: "fenfa-cli",
+		BaseURL: NormalizeServerURL(baseURL), Token: strings.TrimSpace(token), UserAgent: "aota-cli",
 		HTTP: &http.Client{Timeout: 30 * time.Second}, UploadHTTP: &http.Client{Timeout: 0},
 	}
 }
@@ -330,7 +330,7 @@ func (c *Client) LANCache(ctx context.Context) (string, *http.Client, bool, erro
 		var resp *http.Response
 		if resp, err = hc.Do(probe); err == nil {
 			resp.Body.Close()
-			passesKeys = resp.Header.Get("X-Fenfa-Upload-Receipts") == "1"
+			passesKeys = resp.Header.Get("X-AOTA-Upload-Receipts") == "1"
 			if resp.StatusCode >= 500 {
 				err = fmt.Errorf("HEAD %s answered %s", origin, resp.Status)
 			}

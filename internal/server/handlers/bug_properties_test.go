@@ -29,9 +29,9 @@ import (
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 
-	"github.com/openprx/fenfa/internal/apple"
-	"github.com/openprx/fenfa/internal/config"
-	"github.com/openprx/fenfa/internal/store"
+	"github.com/Ahua9527/AOTA/internal/apple"
+	"github.com/Ahua9527/AOTA/internal/config"
+	"github.com/Ahua9527/AOTA/internal/store"
 )
 
 func openPropDB(t *testing.T) *gorm.DB {
@@ -67,7 +67,7 @@ func makeValidPNG(w, h int) []byte {
 // Property 1 (Historical 297e4d4): trimDomainURL & publicDomainsForRequest never yield trailing slashes or double-slashes in paths.
 func TestPropertyDomainNormalizationNoTrailingOrDoubleSlashes(t *testing.T) {
 	rng := rand.New(rand.NewSource(2970404))
-	hosts := []string{"https://dist.example.com", "http://localhost:8000", "https://dl.fenfa.io:8443"}
+	hosts := []string{"https://dist.example.com", "http://localhost:8000", "https://dl.aota.io:8443"}
 	for i := 0; i < 200; i++ {
 		raw := strings.Repeat(" ", rng.Intn(3)) + hosts[rng.Intn(len(hosts))] + strings.Repeat("/", rng.Intn(6)) + strings.Repeat(" ", rng.Intn(3))
 		got := trimDomainURL(raw)

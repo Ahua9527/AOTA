@@ -4,7 +4,7 @@ import (
 	"math/rand"
 	"testing"
 
-	"github.com/openprx/fenfa/internal/config"
+	"github.com/Ahua9527/AOTA/internal/config"
 )
 
 // Property: only configured admin tokens authenticate as admin; empty and

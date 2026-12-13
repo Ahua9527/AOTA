@@ -11,7 +11,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/openprx/fenfa/internal/client"
+	"github.com/Ahua9527/AOTA/internal/client"
 )
 
 type ReleaseManifest struct {
