@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from 'react'
+import { useTranslation } from 'react-i18next'
 import { Field, Modal, useFeedback } from './Feedback'
 import { createProduct } from '../lib/api'
 import { slugify } from '../lib/format'
@@ -10,6 +11,7 @@ export function CreateProductModal({
   onClose: () => void
   onCreated: () => Promise<void>
 }) {
+  const { t } = useTranslation()
   const { notify } = useFeedback()
   const [name, setName] = useState('')
   const [slug, setSlug] = useState('')
@@ -20,7 +22,7 @@ export function CreateProductModal({
   async function submit(e: FormEvent) {
     e.preventDefault()
     const trimmed = name.trim()
-    if (!trimmed) { setError('请输入产品名称'); return }
+    if (!trimmed) { setError(t('createProduct.errNameRequired')); return }
     setSaving(true); setError('')
     try {
       const res = await createProduct({
@@ -30,32 +32,34 @@ export function CreateProductModal({
         published: false,
       })
       await onCreated()
-      notify('产品已创建', 'success')
+      notify(t('createProduct.created'), 'success')
       onClose()
       navigate(`/products/${res.product.id}`)
     } catch (err) {
-      setError(err instanceof Error ? err.message : '创建失败')
+      setError(err instanceof Error ? err.message : t('createProduct.errCreateFailed'))
     } finally {
       setSaving(false)
     }
   }
 
+  const previewUrl = `${window.location.origin}/products/${slug.trim() || slugify(name) || 'your-app'}`
+
   return (
-    <Modal title="新建产品" subtitle="创建新的多端分发产品与独立安装页，默认未公开，可添加平台并上传首个版本后再发布。" onClose={() => { if (!saving) onClose() }}>
+    <Modal title={t('createProduct.title')} subtitle={t('createProduct.subtitle')} onClose={() => { if (!saving) onClose() }}>
       <form className="form-stack" onSubmit={submit}>
-        <Field label="产品名称">
-          <input className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder="例如 iSlate" autoFocus disabled={saving} />
+        <Field label={t('createProduct.nameLabel')}>
+          <input className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder={t('createProduct.namePlaceholder')} autoFocus disabled={saving} />
         </Field>
-        <Field label="路径别名" hint={`安装页地址：${window.location.origin}/products/${slug.trim() || slugify(name) || 'your-app'}`}>
-          <input className="input input--mono" value={slug} onChange={(e) => setSlug(e.target.value)} placeholder={slugify(name) || '例如 islate'} disabled={saving} />
+        <Field label={t('createProduct.slugLabel')} hint={t('createProduct.slugHint', { url: previewUrl })}>
+          <input className="input input--mono" value={slug} onChange={(e) => setSlug(e.target.value)} placeholder={slugify(name) || t('createProduct.slugPlaceholder')} disabled={saving} />
         </Field>
-        <Field label="一句话简介（可选）">
-          <input className="input" value={description} onChange={(e) => setDescription(e.target.value)} placeholder="在安装页标题下方展示给测试者" disabled={saving} />
+        <Field label={t('createProduct.descLabel')}>
+          <input className="input" value={description} onChange={(e) => setDescription(e.target.value)} placeholder={t('createProduct.descPlaceholder')} disabled={saving} />
         </Field>
         {error ? <p className="form-error" role="alert">{error}</p> : null}
         <div className="modal-actions">
-          <button type="button" className="btn btn--soft" onClick={onClose} disabled={saving}>取消</button>
-          <button type="submit" className="btn btn--primary cta-sheen" disabled={saving}>{saving ? '正在创建…' : '创建产品'}</button>
+          <button type="button" className="btn btn--soft" onClick={onClose} disabled={saving}>{t('common.cancel')}</button>
+          <button type="submit" className="btn btn--primary cta-sheen" disabled={saving}>{saving ? t('createProduct.creating') : t('createProduct.submit')}</button>
         </div>
       </form>
     </Modal>

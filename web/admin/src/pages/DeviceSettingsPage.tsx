@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
+import { useTranslation } from 'react-i18next'
 import { Field, Modal, useFeedback } from '../components/Feedback'
 import { Icon } from '../components/Icon'
-import { CopyButton, EmptyState, SegmentedControl, SpecularCard, StatusPill, Switch } from '../components/Primitives'
+import { CopyButton, EmptyState, SegmentedControl, SelectField, SpecularCard, StatusPill, Switch } from '../components/Primitives'
 import {
   downloadWithToken, getAppleStatus, getSettings, listEvents, listIOSDevices, listIOSVariants, listVariants,
   registerDevicesBatch, registerDeviceToApple, renameIOSDevice, runBackup, translateApiMessage, updateSettings, type AppleStatus,
@@ -13,12 +14,11 @@ import type { EventItem, IOSDevice, IOSVariantOption, SystemSettings, VariantOpt
 export type DeviceSettingsView = 'devices' | 'records' | 'settings' | 'signing'
 
 const EVENT_TYPES = ['visit', 'click', 'download', 'install', 'bind', 'upload', 'resign', 'resign_failed']
-const resigningNote = (n?: number) => (n ? `正在后台重签 ${n} 个 iOS 版本，结果见「分发记录」。` : '')
 const STAT_META = [
-  ['visit', '页面访问', 'eye'],
-  ['click', '下载点击', 'external'],
-  ['download', '文件下载', 'download'],
-  ['upload', '版本上传', 'upload'],
+  ['visit', 'records.statVisit', 'eye'],
+  ['click', 'records.statClick', 'external'],
+  ['download', 'records.statDownload', 'download'],
+  ['upload', 'records.statUpload', 'upload'],
 ] as const
 
 const EMPTY_SETTINGS = {
@@ -30,6 +30,7 @@ const EMPTY_SETTINGS = {
 type BackupStatus = Pick<SystemSettings, 'last_backup_at' | 'last_backup_key' | 'last_backup_error'>
 
 export function DeviceSettingsPage({ view, onDevicesChanged }: { view: DeviceSettingsView; onDevicesChanged?: () => void }) {
+  const { t } = useTranslation()
   if (view === 'devices') return <DevicesPanel onChanged={onDevicesChanged} />
   if (view === 'records') return <RecordsPanel />
   if (view === 'signing') {
@@ -37,8 +38,8 @@ export function DeviceSettingsPage({ view, onDevicesChanged }: { view: DeviceSet
       <div className="page-stack">
         <header className="page-header">
           <div>
-            <h1 className="page-title">签名与证书</h1>
-            <p className="page-desc">管理团队级 iOS 分发证书与 macOS Developer ID，支撑全自动服务端签名与公证。</p>
+            <h1 className="page-title">{t('signing.pageTitle')}</h1>
+            <p className="page-desc">{t('signing.pageDesc')}</p>
           </div>
         </header>
         <SigningPanel />
@@ -51,6 +52,7 @@ export function DeviceSettingsPage({ view, onDevicesChanged }: { view: DeviceSet
 type DeviceFilter = 'all' | 'pending' | 'registered'
 
 function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
+  const { t } = useTranslation()
   const { notify } = useFeedback()
   const [devices, setDevices] = useState<IOSDevice[]>([])
   const [total, setTotal] = useState(0)
@@ -81,20 +83,28 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
         return new Set([...cur].filter((id) => ok.has(id)))
       })
     } catch (e) {
-      setError(e instanceof Error ? e.message : '加载失败')
+      setError(e instanceof Error ? e.message : t('common.loadFailed'))
     } finally {
       setLoading(false)
     }
-  }, [query, variantFilter])
+  }, [query, variantFilter, t])
 
   useEffect(() => {
-    const t = window.setTimeout(() => void load(), query ? 240 : 0)
-    return () => window.clearTimeout(t)
+    const timer = window.setTimeout(() => void load(), query ? 240 : 0)
+    return () => window.clearTimeout(timer)
   }, [load, query])
 
   const variantNames = useMemo(
     () => new Map(variants.map((v) => [v.id, v.display_name && v.display_name !== v.product_name ? `${v.product_name} · ${v.display_name}` : v.product_name])),
     [variants],
+  )
+
+  const variantOptions = useMemo(
+    () => [
+      { value: '', label: t('devices.allIOSVariants') },
+      ...variants.map((v) => ({ value: v.id, label: variantNames.get(v.id) || v.product_name })),
+    ],
+    [variants, variantNames, t],
   )
 
   const pendingCount = useMemo(() => devices.filter((d) => !d.apple_registered).length, [devices])
@@ -109,6 +119,7 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
   const selectable = visible.filter((d) => !d.apple_registered)
   const allSelected = selectable.length > 0 && selectable.every((d) => selected.has(d.id))
   const toggle = (id: string) => setSelected((cur) => { const n = new Set(cur); n.has(id) ? n.delete(id) : n.add(id); return n })
+  const resigningNote = (n?: number) => (n ? t('devices.resigningNote', { count: n }) : '')
 
   async function registerOne(d: IOSDevice) {
     setBusy(true)
@@ -117,9 +128,10 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
       setDevices((cur) => cur.map((x) => (x.id === d.id ? { ...x, apple_registered: true } : x)))
       setSelected((cur) => { const n = new Set(cur); n.delete(d.id); return n })
       onChanged?.()
-      notify(r.resigning ? `已登记 ${d.device_name || d.udid}。${resigningNote(r.resigning)}` : `已登记 ${d.device_name || d.udid}`, 'success')
+      const base = t('devices.registeredOne', { name: d.device_name || d.udid })
+      notify(r.resigning ? `${base}. ${resigningNote(r.resigning)}` : base, 'success')
     } catch (e) {
-      notify(e instanceof Error ? e.message : '登记失败', 'danger')
+      notify(e instanceof Error ? e.message : t('devices.registerFailed'), 'danger')
     } finally {
       setBusy(false)
     }
@@ -132,12 +144,17 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
       const r = await registerDevicesBatch(ids)
       const failed = r.results.filter((x) => !x.success).map((x) => x.device_id)
       setSelected(new Set(failed))
-      setNotice(`成功 ${r.success_count} 台，失败 ${r.fail_count} 台。${failed.length ? '失败项已保留勾选，可一键重试。' : ''}${resigningNote(r.resigning)}`)
-      notify(failed.length ? `${r.fail_count} 台登记失败，可重试` : '批量登记完成', failed.length ? 'danger' : 'success')
+      setNotice(t('devices.batchSummary', {
+        ok: r.success_count,
+        fail: r.fail_count,
+        retry: failed.length ? t('devices.batchRetryHint') : '',
+        resign: resigningNote(r.resigning),
+      }))
+      notify(failed.length ? t('devices.batchPartialFail', { count: r.fail_count }) : t('devices.batchDone'), failed.length ? 'danger' : 'success')
       await load()
       onChanged?.()
     } catch (e) {
-      notify(e instanceof Error ? e.message : '批量登记失败', 'danger')
+      notify(e instanceof Error ? e.message : t('devices.batchFailed'), 'danger')
     } finally {
       setBusy(false)
     }
@@ -146,16 +163,16 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
   async function saveName(e: FormEvent) {
     e.preventDefault(); if (!renaming || busy) return
     const next = name.trim()
-    if (!next || [...next].length > 128) { setRenameError('设备名称须为 1 至 128 个字符'); return }
+    if (!next || [...next].length > 128) { setRenameError(t('devices.errDeviceNameLen')); return }
     setBusy(true); setRenameError('')
     try {
       const u = await renameIOSDevice(renaming.id, next)
       setDevices((cur) => cur.map((x) => (x.id === renaming.id ? { ...x, ...u } : x)))
       setRenaming(null)
-      notify('设备名称已更新', 'success')
+      notify(t('devices.deviceRenamed'), 'success')
       if (query.trim()) await load()
     } catch (err) {
-      setRenameError(err instanceof Error ? err.message : '保存失败')
+      setRenameError(err instanceof Error ? err.message : t('common.saveFailed'))
     } finally {
       setBusy(false)
     }
@@ -165,8 +182,8 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
     <div className="page-stack">
       <header className="page-header">
         <div>
-          <h1 className="page-title">iOS 设备</h1>
-          <p className="page-desc">管理测试者通过安装页提交的 UDID，一键同步至 Apple Developer 并自动触发重签。</p>
+          <h1 className="page-title">{t('devices.title')}</h1>
+          <p className="page-desc">{t('devices.desc')}</p>
         </div>
         <div className="row-actions">
           <button
@@ -175,18 +192,18 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
             onClick={async () => {
               try {
                 await downloadWithToken(`/admin/exports/ios_devices.csv${variantFilter ? `?variant_id=${encodeURIComponent(variantFilter)}` : ''}`, 'ios_devices.csv')
-                notify('CSV 已导出', 'success')
+                notify(t('devices.csvExported'), 'success')
               } catch (e) {
-                notify(e instanceof Error ? e.message : '导出失败', 'danger')
+                notify(e instanceof Error ? e.message : t('common.exportFailed'), 'danger')
               }
             }}
           >
             <Icon name="download" size={14} />
-            <span>导出 CSV</span>
+            <span>{t('devices.exportCsv')}</span>
           </button>
           <button type="button" className="btn btn--primary btn--sm cta-sheen" disabled={!selected.size || busy} onClick={() => void registerSelected()}>
             <Icon name="apple" size={14} />
-            <span>{selected.size ? `批量登记 Apple (${selected.size})` : '批量登记 Apple'}</span>
+            <span>{selected.size ? t('devices.batchRegisterCount', { count: selected.size }) : t('devices.batchRegister')}</span>
           </button>
         </div>
       </header>
@@ -195,21 +212,24 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
         <div className="toolbar-group toolbar-group--wrap">
           <div className="search-wrap">
             <Icon name="search" size={15} className="search-icon" />
-            <input className="input input--search" type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜索设备名称或 UDID…" aria-label="搜索设备" />
+            <input className="input input--search" type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder={t('devices.searchPlaceholder')} aria-label={t('devices.searchAria')} />
           </div>
-          <select className="input input--compact" value={variantFilter} onChange={(e) => setVariantFilter(e.target.value)} aria-label="按 iOS 变体筛选">
-            <option value="">全部 iOS 变体</option>
-            {variants.map((v) => <option key={v.id} value={v.id}>{variantNames.get(v.id)}</option>)}
-          </select>
+          <SelectField
+            compact
+            value={variantFilter}
+            onChange={setVariantFilter}
+            options={variantOptions}
+            ariaLabel={t('devices.variantFilterAria')}
+          />
         </div>
         <SegmentedControl<DeviceFilter>
-          ariaLabel="按登记状态筛选"
+          ariaLabel={t('devices.statusFilterAria')}
           value={statusFilter}
           onChange={setStatusFilter}
           options={[
-            { value: 'all', label: '全部', count: devices.length },
-            { value: 'pending', label: '待登记', count: pendingCount },
-            { value: 'registered', label: '已登记', count: registeredCount },
+            { value: 'all', label: t('common.all'), count: devices.length },
+            { value: 'pending', label: t('devices.statusPending'), count: pendingCount },
+            { value: 'registered', label: t('devices.statusRegistered'), count: registeredCount },
           ]}
         />
       </div>
@@ -225,14 +245,14 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
             onChange={() => setSelected(allSelected ? new Set() : new Set(selectable.map((d) => d.id)))}
             disabled={!selectable.length}
           />
-          <span>全选当前待登记设备 · {selectable.length} 台待登记 / 共 {total} 台</span>
+          <span>{t('devices.selectAllPending', { pending: selectable.length, total })}</span>
         </label>
       </div>
 
       {loading ? (
         <div className="skeleton-list" />
       ) : visible.length === 0 ? (
-        <EmptyState icon="smartphone" title="没有匹配的 iOS 设备" description="当测试者在 iPhone / iPad 上打开安装页并安装描述文件后，设备会自动出现在这里。" />
+        <EmptyState icon="smartphone" title={t('devices.emptyTitle')} description={t('devices.emptyDesc')} />
       ) : (
         <div className="surface-list">
           {visible.map((d, idx) => (
@@ -241,22 +261,22 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
                 <input type="checkbox" checked={selected.has(d.id)} disabled={d.apple_registered} onChange={() => toggle(d.id)} aria-label={d.device_name || d.udid} />
                 <div className="data-row-main">
                   <div className="data-row-title-line">
-                    <span className="data-row-title">{d.device_name || d.model_name || '未命名设备'}</span>
+                    <span className="data-row-title">{d.device_name || d.model_name || t('common.unnamedDevice')}</span>
                     {d.os_version || d.model ? <span className="mini-tag">{d.os_version || d.model}</span> : null}
                   </div>
                   <div className="udid-line">
                     <code className="udid-code">{d.udid}</code>
-                    <CopyButton value={d.udid} label="UDID" copiedLabel="已复制" variant="ghost" size="xs" />
+                    <CopyButton value={d.udid} label={t('devices.copyUdid')} copiedLabel={t('common.copied')} variant="ghost" size="xs" />
                   </div>
                 </div>
               </div>
 
               <div className="device-right">
-                <StatusPill tone={d.apple_registered ? 'ready' : 'warn'} label={d.apple_registered ? '已登记 Apple' : '待登记'} beacon={!d.apple_registered} />
+                <StatusPill tone={d.apple_registered ? 'ready' : 'warn'} label={d.apple_registered ? t('devices.registeredApple') : t('devices.statusPending')} beacon={!d.apple_registered} />
                 <span className="device-date tabular">{formatShortDate(d.apple_registered_at || d.created_at)}</span>
-                <button type="button" className="btn btn--ghost btn--xs" disabled={busy} onClick={() => { setName(d.device_name); setRenameError(''); setRenaming(d) }}>重命名</button>
+                <button type="button" className="btn btn--ghost btn--xs" disabled={busy} onClick={() => { setName(d.device_name); setRenameError(''); setRenaming(d) }}>{t('devices.renameBtn')}</button>
                 {!d.apple_registered ? (
-                  <button type="button" className="btn btn--soft btn--xs" disabled={busy} onClick={() => void registerOne(d)}>登记 Apple</button>
+                  <button type="button" className="btn btn--soft btn--xs" disabled={busy} onClick={() => void registerOne(d)}>{t('devices.registerAppleBtn')}</button>
                 ) : null}
               </div>
             </div>
@@ -265,15 +285,15 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
       )}
 
       {renaming ? (
-        <Modal title="重命名设备" subtitle="修改设备在 AOTA 后台中的显示名称，便于快速辨认测试机。" onClose={() => { if (!busy) setRenaming(null) }}>
+        <Modal title={t('devices.renameModalTitle')} subtitle={t('devices.renameModalSub')} onClose={() => { if (!busy) setRenaming(null) }}>
           <form className="form-stack" onSubmit={saveName}>
-            <Field label="设备名称">
+            <Field label={t('devices.deviceNameLabel')}>
               <input className="input" value={name} onChange={(e) => setName(e.target.value)} autoFocus required disabled={busy} />
             </Field>
             {renameError ? <p className="form-error" role="alert">{renameError}</p> : null}
             <div className="modal-actions">
-              <button type="button" className="btn btn--soft" disabled={busy} onClick={() => setRenaming(null)}>取消</button>
-              <button type="submit" className="btn btn--primary cta-sheen" disabled={busy || !name.trim()}>{busy ? '正在保存…' : '保存'}</button>
+              <button type="button" className="btn btn--soft" disabled={busy} onClick={() => setRenaming(null)}>{t('common.cancel')}</button>
+              <button type="submit" className="btn btn--primary cta-sheen" disabled={busy || !name.trim()}>{busy ? t('common.saving') : t('common.save')}</button>
             </div>
           </form>
         </Modal>
@@ -283,6 +303,7 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
 }
 
 function RecordsPanel() {
+  const { t } = useTranslation()
   const { notify } = useFeedback()
   const [variants, setVariants] = useState<VariantOption[]>([])
   const [f, setF] = useState({ type: '', variantID: '', from: '', to: '' })
@@ -303,13 +324,29 @@ function RecordsPanel() {
     setLoading(true); setError('')
     listEvents({ type: f.type || undefined, variantID: f.variantID || undefined, from: f.from || undefined, to: f.to || undefined, limit: 200 })
       .then((d) => { setEvents(d.items || []); setTotal(d.total || 0) })
-      .catch((e: unknown) => setError(e instanceof Error ? e.message : '加载失败'))
+      .catch((e: unknown) => setError(e instanceof Error ? e.message : t('common.loadFailed')))
       .finally(() => setLoading(false))
-  }, [f])
+  }, [f, t])
 
   const variantNames = useMemo(
     () => new Map(variants.map((v) => [v.id, `${v.product_name} · ${[platformLabel(v.platform), v.arch, v.installer_type ? `.${v.installer_type}` : ''].filter(Boolean).join(' ')}`])),
     [variants],
+  )
+
+  const eventTypeOptions = useMemo(
+    () => [
+      { value: '', label: t('records.allEventTypes') },
+      ...EVENT_TYPES.map((et) => ({ value: et, label: eventTypeLabel(et) })),
+    ],
+    [t],
+  )
+
+  const variantOptions = useMemo(
+    () => [
+      { value: '', label: t('records.allVariants') },
+      ...variants.map((v) => ({ value: v.id, label: variantNames.get(v.id) || v.product_name })),
+    ],
+    [variants, variantNames, t],
   )
 
   async function exportEventsCSV() {
@@ -318,64 +355,73 @@ function RecordsPanel() {
     if (f.variantID) q.set('variant_id', f.variantID)
     if (f.from) q.set('from', f.from)
     if (f.to) q.set('to', f.to)
-    try { await downloadWithToken(`/admin/exports/events.csv?${q}`, 'events.csv'); notify('事件 CSV 已导出', 'success') }
-    catch (e) { notify(e instanceof Error ? e.message : '导出失败', 'danger') }
+    try { await downloadWithToken(`/admin/exports/events.csv?${q}`, 'events.csv'); notify(t('records.eventsCsvExported'), 'success') }
+    catch (e) { notify(e instanceof Error ? e.message : t('common.exportFailed'), 'danger') }
   }
 
   async function exportReleasesCSV() {
-    try { await downloadWithToken('/admin/exports/releases.csv', 'releases.csv'); notify('版本 CSV 已导出', 'success') }
-    catch (e) { notify(e instanceof Error ? e.message : '导出失败', 'danger') }
+    try { await downloadWithToken('/admin/exports/releases.csv', 'releases.csv'); notify(t('records.releasesCsvExported'), 'success') }
+    catch (e) { notify(e instanceof Error ? e.message : t('common.exportFailed'), 'danger') }
   }
 
   return (
     <div className="page-stack">
       <header className="page-header">
         <div>
-          <h1 className="page-title">分发记录</h1>
-          <p className="page-desc">追踪安装页访问、下载安装、UDID 登记与后台重签的完整审计流水。</p>
+          <h1 className="page-title">{t('records.title')}</h1>
+          <p className="page-desc">{t('records.desc')}</p>
         </div>
         <div className="row-actions">
           <button type="button" className="btn btn--soft btn--sm" onClick={() => void exportReleasesCSV()}>
             <Icon name="download" size={14} />
-            <span>导出版本 CSV</span>
+            <span>{t('records.exportReleasesCsv')}</span>
           </button>
           <button type="button" className="btn btn--soft btn--sm" onClick={() => void exportEventsCSV()}>
             <Icon name="download" size={14} />
-            <span>导出事件 CSV</span>
+            <span>{t('records.exportEventsCsv')}</span>
           </button>
         </div>
       </header>
 
-      <section className="kpi-grid" aria-label="分发统计">
-        {STAT_META.map(([k, label, icon], idx) => (
+      <section className="kpi-grid" aria-label={t('records.statsAria')}>
+        {STAT_META.map(([k, labelKey, icon], idx) => (
           <SpecularCard className="kpi-card stagger-item" style={{ '--i': idx } as React.CSSProperties} key={k}>
             <div className="kpi-top">
-              <span className="kpi-label">{label}</span>
+              <span className="kpi-label">{t(labelKey)}</span>
               <Icon name={icon} size={15} className="kpi-icon" />
             </div>
             <div className="kpi-value">{(stats[k] || 0).toLocaleString()}</div>
-            <div className="kpi-sub">累计事件数</div>
+            <div className="kpi-sub">{t('records.statSub')}</div>
           </SpecularCard>
         ))}
       </section>
 
       <div className="toolbar toolbar--spread">
         <div className="toolbar-group toolbar-group--wrap">
-          <select className="input input--compact" value={f.type} onChange={(e) => setF({ ...f, type: e.target.value })} aria-label="筛选事件类型">
-            <option value="">全部事件类型</option>
-            {EVENT_TYPES.map((t) => <option key={t} value={t}>{eventTypeLabel(t)}</option>)}
-          </select>
-          <select className="input input--compact" value={f.variantID} onChange={(e) => setF({ ...f, variantID: e.target.value })} aria-label="筛选平台变体">
-            <option value="">全部变体</option>
-            {variants.map((v) => <option key={v.id} value={v.id}>{variantNames.get(v.id)}</option>)}
-          </select>
-          <input className="input input--compact" type="date" value={f.from} onChange={(e) => setF({ ...f, from: e.target.value })} aria-label="开始日期" />
-          <input className="input input--compact" type="date" value={f.to} onChange={(e) => setF({ ...f, to: e.target.value })} aria-label="结束日期" />
+          <SelectField
+            compact
+            value={f.type}
+            onChange={(type) => setF({ ...f, type })}
+            options={eventTypeOptions}
+            ariaLabel={t('records.filterTypeAria')}
+          />
+          <SelectField
+            compact
+            value={f.variantID}
+            onChange={(variantID) => setF({ ...f, variantID })}
+            options={variantOptions}
+            ariaLabel={t('records.filterVariantAria')}
+          />
+          <input className="input input--compact" type="date" value={f.from} onChange={(e) => setF({ ...f, from: e.target.value })} aria-label={t('records.dateFromAria')} />
+          <input className="input input--compact" type="date" value={f.to} onChange={(e) => setF({ ...f, to: e.target.value })} aria-label={t('records.dateToAria')} />
           {(f.type || f.variantID || f.from || f.to) ? (
-            <button type="button" className="btn btn--ghost btn--xs" onClick={() => setF({ type: '', variantID: '', from: '', to: '' })}>清除筛选</button>
+            <button type="button" className="btn btn--ghost btn--xs" onClick={() => setF({ type: '', variantID: '', from: '', to: '' })}>{t('common.clearFilters')}</button>
           ) : null}
         </div>
-        <span className="muted-text tabular">共 {total.toLocaleString()} 条{events.length ? ` · 显示最近 ${events.length} 条` : ''}</span>
+        <span className="muted-text tabular">
+          {t('records.totalCount', { total: total.toLocaleString() })}
+          {events.length ? t('records.recentSuffix', { count: events.length }) : ''}
+        </span>
       </div>
 
       {error ? <p className="form-error">{error}</p> : null}
@@ -383,7 +429,7 @@ function RecordsPanel() {
       {loading ? (
         <div className="skeleton-list" />
       ) : events.length === 0 ? (
-        <EmptyState icon="activity" title="暂无匹配的分发记录" description="尝试放宽筛选条件或日期范围。" />
+        <EmptyState icon="activity" title={t('records.emptyTitle')} description={t('records.emptyDesc')} />
       ) : (
         <div className="surface-list">
           {events.map((ev, i) => (
@@ -393,7 +439,7 @@ function RecordsPanel() {
               <span className="event-target">{variantNames.get(ev.variant_id) || ev.variant_id || ev.release_id || '—'}</span>
               <span className="event-ip tabular">{ev.ip || '—'}</span>
               {ev.type === 'resign_failed' ? (
-                <span className="event-ua text-danger" title={ev.extra}>{ev.extra || '重签失败'}</span>
+                <span className="event-ua text-danger" title={ev.extra}>{ev.extra || t('events.resign_failed')}</span>
               ) : (
                 <span className="event-ua" title={ev.ua}>{ev.ua || '—'}</span>
               )}
@@ -406,6 +452,7 @@ function RecordsPanel() {
 }
 
 function SettingsPanel() {
+  const { t } = useTranslation()
   const { notify } = useFeedback()
   const [f, setF] = useState(EMPTY_SETTINGS)
   const [flags, setFlags] = useState({ s3Configured: false, s3AccessKeySet: false, applePrivateKeySet: false })
@@ -444,16 +491,16 @@ function SettingsPanel() {
         setFlags({ s3Configured: s.s3_configured, s3AccessKeySet: s.s3_access_key_set, applePrivateKeySet: s.apple_private_key_set })
         pickBackup(s)
       })
-      .catch((e: unknown) => setError(e instanceof Error ? e.message : '加载设置失败'))
+      .catch((e: unknown) => setError(e instanceof Error ? e.message : t('settings.loadFailed')))
       .finally(() => setLoading(false))
-  }, [])
+  }, [t])
 
   async function save(e: FormEvent) {
     e.preventDefault()
-    if (!f.organization.trim() || !f.primaryDomain.trim()) { setError('组织名称与主域名不能为空'); return }
+    if (!f.organization.trim() || !f.primaryDomain.trim()) { setError(t('settings.errOrgDomain')); return }
     const hours = Number(f.backupHours), keep = Number(f.backupKeep)
-    if (!Number.isInteger(hours) || hours < 1 || hours > 168) { setError('备份间隔须为 1 至 168 小时'); return }
-    if (!Number.isInteger(keep) || keep < 1 || keep > 365) { setError('保留份数须为 1 至 365'); return }
+    if (!Number.isInteger(hours) || hours < 1 || hours > 168) { setError(t('settings.errBackupHours')); return }
+    if (!Number.isInteger(keep) || keep < 1 || keep > 365) { setError(t('settings.errBackupKeep')); return }
     setSaving(true); setError(''); setSaveMessage('')
     const payload: Record<string, unknown> = {
       organization: f.organization.trim(),
@@ -480,10 +527,10 @@ function SettingsPanel() {
       const u = await updateSettings(payload)
       setFlags({ s3Configured: u.s3_configured, s3AccessKeySet: u.s3_access_key_set, applePrivateKeySet: u.apple_private_key_set })
       setF((c) => ({ ...c, s3AccessKey: '', s3SecretKey: '', applePrivateKey: '' }))
-      setSaveMessage('所有更改已保存')
-      notify('系统设置已保存', 'success')
+      setSaveMessage(t('settings.savedBadge'))
+      notify(t('settings.savedToast'), 'success')
     } catch (err) {
-      setError(err instanceof Error ? err.message : '保存失败')
+      setError(err instanceof Error ? err.message : t('common.saveFailed'))
     } finally {
       setSaving(false)
     }
@@ -493,9 +540,9 @@ function SettingsPanel() {
     setTestingApple(true); setAppleStatus(null)
     try {
       const s = await getAppleStatus()
-      setAppleStatus({ ...s, message: s.connected ? 'Apple Developer API 已连通' : translateApiMessage(s.message) })
+      setAppleStatus({ ...s, message: s.connected ? t('settings.appleConnected') : translateApiMessage(s.message) })
     } catch (e) {
-      setAppleStatus({ configured: false, connected: false, message: e instanceof Error ? e.message : '连接测试失败' })
+      setAppleStatus({ configured: false, connected: false, message: e instanceof Error ? e.message : t('settings.appleTestFailed') })
     } finally {
       setTestingApple(false)
     }
@@ -503,8 +550,8 @@ function SettingsPanel() {
 
   async function backupNow() {
     setBackingUp(true)
-    try { const r = await runBackup(); notify(`备份已上传：${r.key}`, 'success') }
-    catch (e) { notify(e instanceof Error ? e.message : '备份失败', 'danger') }
+    try { const r = await runBackup(); notify(t('settings.backupUploaded', { key: r.key }), 'success') }
+    catch (e) { notify(e instanceof Error ? e.message : t('settings.backupFailed'), 'danger') }
     finally { setBackingUp(false); getSettings().then(pickBackup).catch(() => undefined) }
   }
 
@@ -520,13 +567,13 @@ function SettingsPanel() {
     <form className="page-stack" onSubmit={save}>
       <header className="page-header">
         <div>
-          <h1 className="page-title">系统设置</h1>
-          <p className="page-desc">配置站点域名、对象存储引擎、Apple Developer API 凭据及数据库自动备份。</p>
+          <h1 className="page-title">{t('settings.title')}</h1>
+          <p className="page-desc">{t('settings.desc')}</p>
         </div>
         <div className="row-actions">
           {saveMessage ? <StatusPill tone="ready" label={saveMessage} /> : null}
           <button type="submit" className="btn btn--primary cta-sheen" disabled={saving}>
-            {saving ? '正在保存…' : '保存全部设置'}
+            {saving ? t('common.saving') : t('settings.saveAll')}
           </button>
         </div>
       </header>
@@ -537,16 +584,16 @@ function SettingsPanel() {
         <section className="panel-card">
           <div className="panel-head">
             <div>
-              <h2 className="panel-title">组织与域名</h2>
-              <p className="panel-desc">安装页、描述文件回调和直连上传的站点域名配置。</p>
+              <h2 className="panel-title">{t('settings.orgCardTitle')}</h2>
+              <p className="panel-desc">{t('settings.orgCardDesc')}</p>
             </div>
           </div>
           <div className="form-stack">
             {([
-              ['组织名称', 'organization', '例如 AOTA Studio'],
-              ['主域名', 'primaryDomain', 'https://ota.example.com'],
-              ['分发下载域名（可选）', 'downloadDomain', '留空则使用主域名'],
-              ['上传直连域名（可选）', 'uploadDomain', 'https://up.example.com'],
+              [t('settings.orgNameLabel'), 'organization', t('settings.orgNamePh')],
+              [t('settings.primaryDomainLabel'), 'primaryDomain', 'https://ota.example.com'],
+              [t('settings.downloadDomainLabel'), 'downloadDomain', t('settings.downloadDomainPh')],
+              [t('settings.uploadDomainLabel'), 'uploadDomain', t('settings.uploadDomainPh')],
             ] as const).map(([l, k, ph]) => (
               <Field key={k} label={l}>
                 <input className="input" value={f[k]} onChange={(e) => set(k, e.target.value)} placeholder={ph} />
@@ -558,71 +605,71 @@ function SettingsPanel() {
         <section className="panel-card">
           <div className="panel-head">
             <div>
-              <h2 className="panel-title">存储引擎</h2>
-              <p className="panel-desc">选择本地磁盘或 S3 / Cloudflare R2 对象存储托管安装包。</p>
+              <h2 className="panel-title">{t('settings.storageCardTitle')}</h2>
+              <p className="panel-desc">{t('settings.storageCardDesc')}</p>
             </div>
-            <StatusPill tone={f.storageType === 's3' ? (flags.s3Configured ? 'ready' : 'warn') : 'muted'} label={f.storageType === 's3' ? 'S3 / R2' : '本地磁盘'} />
+            <StatusPill tone={f.storageType === 's3' ? (flags.s3Configured ? 'ready' : 'warn') : 'muted'} label={f.storageType === 's3' ? t('settings.s3R2') : t('settings.localDisk')} />
           </div>
           <div className="form-stack">
             <SegmentedControl<'local' | 's3'>
-              ariaLabel="存储类型"
+              ariaLabel={t('settings.storageTypeAria')}
               value={f.storageType}
               onChange={(st) => set('storageType', st)}
               options={[
-                { value: 'local', label: '本地磁盘', icon: <Icon name="hard-drive" size={14} /> },
-                { value: 's3', label: 'S3 / R2', icon: <Icon name="cloud" size={14} /> },
+                { value: 'local', label: t('settings.localDisk'), icon: <Icon name="hard-drive" size={14} /> },
+                { value: 's3', label: t('settings.s3R2'), icon: <Icon name="cloud" size={14} /> },
               ]}
             />
-            <Field label="Endpoint"><input className="input input--mono" value={f.s3Endpoint} onChange={(e) => set('s3Endpoint', e.target.value)} placeholder="https://r2.cloudflarestorage.com" /></Field>
-            <Field label="Bucket"><input className="input input--mono" value={f.s3Bucket} onChange={(e) => set('s3Bucket', e.target.value)} placeholder="aota-releases" /></Field>
+            <Field label={t('settings.s3EndpointLabel')}><input className="input input--mono" value={f.s3Endpoint} onChange={(e) => set('s3Endpoint', e.target.value)} placeholder="https://r2.cloudflarestorage.com" /></Field>
+            <Field label={t('settings.s3BucketLabel')}><input className="input input--mono" value={f.s3Bucket} onChange={(e) => set('s3Bucket', e.target.value)} placeholder="aota-releases" /></Field>
             <div className="field-row">
-              <Field label="Access Key ID">
-                <input className="input input--mono" value={f.s3AccessKey} onChange={(e) => set('s3AccessKey', e.target.value)} placeholder={flags.s3AccessKeySet ? '已配置，留空保持不变' : 'Access Key ID'} />
+              <Field label={t('settings.s3AccessKeyLabel')}>
+                <input className="input input--mono" value={f.s3AccessKey} onChange={(e) => set('s3AccessKey', e.target.value)} placeholder={flags.s3AccessKeySet ? t('signing.configuredKeep') : 'Access Key ID'} />
               </Field>
-              <Field label="Secret Access Key">
-                <input className="input" type="password" value={f.s3SecretKey} onChange={(e) => set('s3SecretKey', e.target.value)} placeholder={flags.s3Configured ? '已配置，留空保持不变' : 'Secret Access Key'} autoComplete="new-password" />
+              <Field label={t('settings.s3SecretKeyLabel')}>
+                <input className="input" type="password" value={f.s3SecretKey} onChange={(e) => set('s3SecretKey', e.target.value)} placeholder={flags.s3Configured ? t('signing.configuredKeep') : 'Secret Access Key'} autoComplete="new-password" />
               </Field>
             </div>
-            <Field label="Public URL（可选）"><input className="input" value={f.s3PublicURL} onChange={(e) => set('s3PublicURL', e.target.value)} placeholder="https://cdn.example.com" /></Field>
-            <p className="hint-line">{f.storageType === 's3' ? '新上传的安装包将直存至 S3 / R2 对象存储。' : '当前使用本地磁盘存储，填写的 S3 凭据仍可供定时备份复用。'}</p>
+            <Field label={t('settings.s3PublicUrlLabel')}><input className="input" value={f.s3PublicURL} onChange={(e) => set('s3PublicURL', e.target.value)} placeholder="https://cdn.example.com" /></Field>
+            <p className="hint-line">{f.storageType === 's3' ? t('settings.s3ActiveHint') : t('settings.localActiveHint')}</p>
           </div>
         </section>
 
         <section className="panel-card panel-card--wide">
           <div className="panel-head">
             <div>
-              <h2 className="panel-title">Apple Developer API</h2>
-              <p className="panel-desc">用于自动登记 iOS 测试设备 UDID、签发 Ad-Hoc 描述文件及提交 macOS 公证。</p>
+              <h2 className="panel-title">{t('settings.appleCardTitle')}</h2>
+              <p className="panel-desc">{t('settings.appleCardDesc')}</p>
             </div>
             <StatusPill
               tone={appleStatus ? (appleStatus.connected ? 'ready' : 'danger') : flags.applePrivateKeySet ? 'signal' : 'muted'}
-              label={appleStatus ? appleStatus.message : flags.applePrivateKeySet ? '已配置凭据' : '未配置'}
+              label={appleStatus ? appleStatus.message : flags.applePrivateKeySet ? t('settings.appleConfigured') : t('settings.appleUnconfigured')}
               beacon={Boolean(appleStatus?.connected)}
             />
           </div>
           <div className="form-stack">
             <div className="field-row-3">
               {([
-                ['Key ID', 'appleKeyID', 'ABC123DEF4'],
-                ['Issuer ID', 'appleIssuerID', '00000000-0000-0000-0000-000000000000'],
-                ['Team ID', 'appleTeamID', '9X4V7K8M2P'],
+                [t('settings.appleKeyIdLabel'), 'appleKeyID', 'ABC123DEF4'],
+                [t('settings.appleIssuerIdLabel'), 'appleIssuerID', '00000000-0000-0000-0000-000000000000'],
+                [t('settings.appleTeamIdLabel'), 'appleTeamID', '9X4V7K8M2P'],
               ] as const).map(([l, k, ph]) => (
                 <Field key={k} label={l}><input className="input input--mono" value={f[k]} onChange={(e) => set(k, e.target.value)} placeholder={ph} /></Field>
               ))}
             </div>
-            <Field label="Private Key (.p8)">
+            <Field label={t('settings.applePrivateKeyLabel')}>
               <textarea
                 className="input textarea input--mono"
                 value={f.applePrivateKey}
                 onChange={(e) => set('applePrivateKey', e.target.value)}
                 rows={4}
-                placeholder={flags.applePrivateKeySet ? '已配置，留空保持不变' : '-----BEGIN PRIVATE KEY-----'}
+                placeholder={flags.applePrivateKeySet ? t('signing.configuredKeep') : '-----BEGIN PRIVATE KEY-----'}
               />
             </Field>
             <div className="row-actions">
               <button type="button" className="btn btn--soft btn--sm" onClick={() => void testApple()} disabled={testingApple}>
                 <Icon name="apple" size={14} />
-                <span>{testingApple ? '正在测试连通性…' : '测试 Apple API 连接'}</span>
+                <span>{testingApple ? t('settings.testingApple') : t('settings.testAppleBtn')}</span>
               </button>
             </div>
           </div>
@@ -631,40 +678,40 @@ function SettingsPanel() {
         <section className="panel-card panel-card--wide">
           <div className="panel-head">
             <div>
-              <h2 className="panel-title">数据库定时备份</h2>
-              <p className="panel-desc">自动备份数据库（产品、版本记录、设备、设置与加密签名材料）到上方 S3 / R2 存储桶。</p>
+              <h2 className="panel-title">{t('settings.backupCardTitle')}</h2>
+              <p className="panel-desc">{t('settings.backupCardDesc')}</p>
             </div>
             <button type="button" className="btn btn--soft btn--sm" onClick={() => void backupNow()} disabled={backingUp || !flags.s3Configured}>
               <Icon name="cloud" size={14} />
-              <span>{backingUp ? '正在备份…' : '立即备份'}</span>
+              <span>{backingUp ? t('settings.backingUp') : t('settings.backupNow')}</span>
             </button>
           </div>
           <div className="form-stack">
             <Switch
               checked={f.backupEnabled}
               onChange={(v) => set('backupEnabled', v)}
-              label="启用定时备份到 S3 / R2"
-              description="不含本地存储的安装包文件；恢复签名材料需要相同的 AOTA_SECRET_KEY，请确保备份桶为私有。"
+              label={t('settings.backupSwitchLabel')}
+              description={t('settings.backupSwitchDesc')}
             />
             <div className="field-row">
-              <Field label="备份间隔（小时）"><input className="input" type="number" min={1} max={168} value={f.backupHours} onChange={(e) => set('backupHours', e.target.value)} /></Field>
-              <Field label="保留备份份数"><input className="input" type="number" min={1} max={365} value={f.backupKeep} onChange={(e) => set('backupKeep', e.target.value)} /></Field>
+              <Field label={t('settings.backupHoursLabel')}><input className="input" type="number" min={1} max={168} value={f.backupHours} onChange={(e) => set('backupHours', e.target.value)} /></Field>
+              <Field label={t('settings.backupKeepLabel')}><input className="input" type="number" min={1} max={365} value={f.backupKeep} onChange={(e) => set('backupKeep', e.target.value)} /></Field>
             </div>
             <p className={joinClasses('hint-line tabular', backup.last_backup_error && 'text-danger')}>
               {backup.last_backup_error
-                ? `上次备份失败：${backup.last_backup_error}`
+                ? t('settings.lastBackupError', { error: backup.last_backup_error })
                 : backup.last_backup_at
-                  ? `上次备份成功：${formatDateTime(backup.last_backup_at)} · ${backup.last_backup_key}`
-                  : '尚未执行过备份'}
+                  ? t('settings.lastBackupOk', { time: formatDateTime(backup.last_backup_at), key: backup.last_backup_key })
+                  : t('settings.noBackupYet')}
             </p>
           </div>
         </section>
       </div>
 
       <div className="settings-footer-bar">
-        <span className="muted-text">{saveMessage || '修改完成后点击保存立即生效'}</span>
+        <span className="muted-text">{saveMessage || t('settings.footerHint')}</span>
         <button type="submit" className="btn btn--primary cta-sheen" disabled={saving}>
-          {saving ? '正在保存…' : '保存全部设置'}
+          {saving ? t('common.saving') : t('settings.saveAll')}
         </button>
       </div>
     </form>

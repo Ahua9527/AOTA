@@ -1,6 +1,8 @@
 import { useState, type FormEvent } from 'react'
+import { useTranslation } from 'react-i18next'
 import { AppIcon } from './AppIcon'
 import { BrandMark, Icon } from './Icon'
+import { LanguageToggle } from './LanguageToggle'
 import { unlockProduct } from '../lib/api'
 import { joinClasses } from '../lib/format'
 import type { AccessMode, ProductInfo } from '../types'
@@ -15,6 +17,7 @@ export function AccessGate({
   shareInvalid: boolean
   onUnlocked: () => void
 }) {
+  const { t } = useTranslation()
   const [password, setPassword] = useState('')
   const [revealed, setRevealed] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -29,7 +32,7 @@ export function AccessGate({
       await unlockProduct(productKey, { password })
       onUnlocked()
     } catch (err) {
-      setError(err instanceof Error ? err.message : '验证失败，请重试')
+      setError(err instanceof Error ? err.message : t('common.verifyFailedRetry'))
       setBusy(false)
       setShake(true)
       window.setTimeout(() => setShake(false), 380)
@@ -37,7 +40,7 @@ export function AccessGate({
   }
 
   const askPassword = mode === 'password'
-  const meta = shareInvalid ? '分享链接已失效或过期' : askPassword ? '此安装页已开启密码保护' : '此安装页仅限有效分享链接访问'
+  const meta = shareInvalid ? t('gate.shareInvalidMeta') : askPassword ? t('gate.passwordMeta') : t('gate.linkOnlyMeta')
 
   return (
     <div className="gate-shell">
@@ -47,10 +50,13 @@ export function AccessGate({
           <BrandMark size={20} />
           <span className="wordmark">AOTA</span>
         </span>
-        <span className="top-pill">
-          <Icon name="lock" size={12} />
-          <span>受保护访问</span>
-        </span>
+        <div className="m-top-right">
+          <span className="top-pill">
+            <Icon name="lock" size={12} />
+            <span>{t('gate.protectedBadge')}</span>
+          </span>
+          <LanguageToggle variant="icon" />
+        </div>
       </header>
       <main className="gate-stage">
         <section className={joinClasses('gate-card', shake && 'anim-shake')}>
@@ -59,15 +65,15 @@ export function AccessGate({
           <p className="m-meta">{meta}</p>
           {askPassword ? (
             <form className="gate-form" onSubmit={submit}>
-              {shareInvalid ? <p className="gate-note">也可直接输入访问密码继续。</p> : null}
+              {shareInvalid ? <p className="gate-note">{t('gate.shareInvalidFallback')}</p> : null}
               <div className="gate-input-wrap">
                 <input
                   className="gate-input"
                   type={revealed ? 'text' : 'password'}
                   value={password}
                   onChange={(e) => { setPassword(e.target.value); if (error) setError('') }}
-                  placeholder="输入访问密码"
-                  aria-label="访问密码"
+                  placeholder={t('gate.passwordPlaceholder')}
+                  aria-label={t('gate.passwordAria')}
                   autoComplete="current-password"
                   autoFocus
                 />
@@ -76,7 +82,7 @@ export function AccessGate({
                     type="button"
                     className="gate-eye"
                     onClick={() => setRevealed((v) => !v)}
-                    aria-label={revealed ? '隐藏密码' : '显示密码'}
+                    aria-label={revealed ? t('gate.hidePassword') : t('gate.showPassword')}
                   >
                     <Icon name={revealed ? 'eye-off' : 'eye'} size={17} />
                   </button>
@@ -84,12 +90,12 @@ export function AccessGate({
               </div>
               {error ? <p className="gate-error" role="alert">{error}</p> : null}
               <button type="submit" className="cta cta--primary cta--wide cta-sheen" disabled={busy || !password}>
-                <span>{busy ? '正在验证…' : '解锁并进入'}</span>
+                <span>{busy ? t('gate.verifying') : t('gate.unlockEnter')}</span>
               </button>
             </form>
           ) : (
             <p className="gate-note">
-              {shareInvalid ? '该分享链接已过期或被发布者吊销，请重新索取。' : '请向应用发布者索取带有有效令牌的分享链接。'}
+              {shareInvalid ? t('gate.linkExpiredNote') : t('gate.linkRequiredNote')}
             </p>
           )}
         </section>

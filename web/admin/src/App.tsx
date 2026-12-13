@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useTranslation } from 'react-i18next'
 import { CommandPalette } from './components/CommandPalette'
 import { CreateProductModal } from './components/CreateProductModal'
 import { FeedbackProvider } from './components/Feedback'
 import { BrandMark, Icon, type IconName } from './components/Icon'
+import { LanguageMenu, Tooltip } from './components/Primitives'
 import { AUTH_ERROR_EVENT, clearToken, getToken, listIOSDevices, listProducts, whoAmI } from './lib/api'
 import { glyphColor, joinClasses } from './lib/format'
 import { navigate, parseRoute, useHashRoute } from './lib/router'
@@ -22,23 +24,15 @@ interface NavItem {
   badgeTone?: 'muted' | 'warn'
 }
 
-const VIEW_TITLES: Record<string, string> = {
-  products: '产品库',
-  devices: 'iOS 设备',
-  signing: '签名与证书',
-  records: '分发记录',
-  tokens: '个人 Token',
-  settings: '系统设置',
-}
-
 export function App() {
+  const { t, i18n } = useTranslation()
   const route = parseRoute(useHashRoute())
   const [authed, setAuthed] = useState(() => Boolean(getToken()))
   const [notice, setNotice] = useState('')
   const [products, setProducts] = useState<ProductSummary[]>([])
   const [loading, setLoading] = useState(false)
   const [isAdmin, setIsAdmin] = useState(false)
-  const [who, setWho] = useState('')
+  const [whoName, setWhoName] = useState('')
   const [pendingDevices, setPendingDevices] = useState(0)
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
@@ -68,10 +62,10 @@ export function App() {
       .then((w) => {
         const admin = w.scope === 'admin'
         setIsAdmin(admin)
-        setWho(admin ? '管理员' : w.name || '个人 Token')
+        setWhoName(admin ? '' : w.name || '')
         if (admin) void refreshPendingDevices()
       })
-      .catch(() => { setIsAdmin(false); setWho('') })
+      .catch(() => { setIsAdmin(false); setWhoName('') })
   }, [authed, refreshPendingDevices])
 
   const logout = useCallback((msg: string) => {
@@ -79,18 +73,17 @@ export function App() {
     setAuthed(false)
     setProducts([])
     setIsAdmin(false)
-    setWho('')
+    setWhoName('')
     setPendingDevices(0)
     setNotice(msg)
   }, [])
 
   useEffect(() => {
-    const onErr = () => logout('登录已失效，请重新输入 Token。')
+    const onErr = () => logout(i18n.t('nav.sessionExpired'))
     window.addEventListener(AUTH_ERROR_EVENT, onErr)
     return () => window.removeEventListener(AUTH_ERROR_EVENT, onErr)
-  }, [logout])
+  }, [logout, i18n])
 
-  // Global ⌘K / Ctrl+K shortcut for Command Palette
   useEffect(() => {
     if (!authed) return
     const onKey = (e: KeyboardEvent) => {
@@ -103,7 +96,6 @@ export function App() {
     return () => window.removeEventListener('keydown', onKey)
   }, [authed])
 
-  // Close mobile sidebar drawer on route change
   useEffect(() => { setMobileNavOpen(false) }, [route.name, route.name === 'product' ? route.id : ''])
 
   const activeProduct = useMemo(
@@ -111,14 +103,31 @@ export function App() {
     [route, products],
   )
 
+  const viewTitles = useMemo<Record<string, string>>(() => ({
+    products: t('nav.products'),
+    devices: t('nav.devices'),
+    signing: t('nav.signing'),
+    records: t('nav.records'),
+    tokens: t('nav.tokens'),
+    settings: t('nav.settings'),
+  }), [t])
+
   useEffect(() => {
-    document.title = activeProduct ? `${activeProduct.name} · AOTA` : `${VIEW_TITLES[route.name] || '管理后台'} · AOTA`
-  }, [activeProduct, route.name])
+    if (!authed) {
+      document.title = `${t('login.title')} · AOTA`
+      return
+    }
+    document.title = activeProduct
+      ? `${activeProduct.name} · AOTA`
+      : `${viewTitles[route.name] || t('nav.adminTitle')} · AOTA`
+  }, [authed, activeProduct, route.name, viewTitles, t])
 
   const installHref = useMemo(() => {
     const target = activeProduct || products.find((p) => p.published) || products[0]
     return target ? `${window.location.origin}/products/${target.slug}` : ''
   }, [activeProduct, products])
+
+  const whoDisplay = isAdmin ? t('nav.adminUser') : (whoName || t('nav.roleMember'))
 
   if (!authed) {
     return (
@@ -129,53 +138,54 @@ export function App() {
   }
 
   const opsItems: NavItem[] = [
-    { key: 'devices', href: '#/devices', label: 'iOS 设备', icon: 'smartphone', badge: pendingDevices > 0 ? pendingDevices : undefined, badgeTone: 'warn' },
-    { key: 'signing', href: '#/signing', label: '签名与证书', icon: 'shield' },
-    { key: 'records', href: '#/records', label: '分发记录', icon: 'activity' },
-    { key: 'tokens', href: '#/tokens', label: '个人 Token', icon: 'key' },
-    { key: 'settings', href: '#/settings', label: '系统设置', icon: 'settings' },
+    { key: 'devices', href: '#/devices', label: t('nav.devices'), icon: 'smartphone', badge: pendingDevices > 0 ? pendingDevices : undefined, badgeTone: 'warn' },
+    { key: 'signing', href: '#/signing', label: t('nav.signing'), icon: 'shield' },
+    { key: 'records', href: '#/records', label: t('nav.records'), icon: 'activity' },
+    { key: 'tokens', href: '#/tokens', label: t('nav.tokens'), icon: 'key' },
+    { key: 'settings', href: '#/settings', label: t('nav.settings'), icon: 'settings' },
   ]
 
   const adminViewActive = isAdmin && (route.name === 'devices' || route.name === 'records' || route.name === 'settings' || route.name === 'signing')
   const tokensActive = isAdmin && route.name === 'tokens'
-  const headerTitle = activeProduct ? activeProduct.name : VIEW_TITLES[route.name] || '产品库'
+  const headerTitle = activeProduct ? activeProduct.name : viewTitles[route.name] || t('nav.products')
 
   return (
     <FeedbackProvider>
       <div className={joinClasses('shell', sidebarCollapsed && 'shell--collapsed')}>
         {mobileNavOpen ? <div className="rail-backdrop" onClick={() => setMobileNavOpen(false)} aria-hidden="true" /> : null}
-        <aside className={joinClasses('rail', mobileNavOpen && 'rail--mobile-open')} aria-label="主导航">
+        <aside className={joinClasses('rail', mobileNavOpen && 'rail--mobile-open')} aria-label={t('nav.mainAria')}>
           <div className="rail-top">
             <a className="brand-lockup" href="#/products">
               <BrandMark size={22} />
               <span className="brand-name">AOTA</span>
             </a>
-            <button
-              type="button"
-              className="rail-toggle"
-              onClick={() => setSidebarCollapsed((v) => !v)}
-              title={sidebarCollapsed ? '展开侧栏' : '收起侧栏'}
-              aria-label={sidebarCollapsed ? '展开侧栏' : '收起侧栏'}
-            >
-              <Icon name="sidebar" size={16} />
-            </button>
+            <Tooltip content={sidebarCollapsed ? t('nav.expandSidebar') : t('nav.collapseSidebar')}>
+              <button
+                type="button"
+                className="rail-toggle"
+                onClick={() => setSidebarCollapsed((v) => !v)}
+                aria-label={sidebarCollapsed ? t('nav.expandSidebar') : t('nav.collapseSidebar')}
+              >
+                <Icon name="sidebar" size={16} />
+              </button>
+            </Tooltip>
           </div>
 
           <div className="rail-scroll">
             <div className="rail-section">
-              <div className="rail-label">分发工作区</div>
+              <div className="rail-label">{t('nav.workspaceSection')}</div>
               <a
                 href="#/products"
                 className={joinClasses('rail-item', route.name === 'products' && 'rail-item--active')}
-                title="产品库"
+                title={t('nav.products')}
               >
                 <Icon name="grid" size={16} className="rail-item-icon" />
-                <span className="rail-item-text">产品库</span>
+                <span className="rail-item-text">{t('nav.products')}</span>
                 <span className="rail-badge">{products.length}</span>
               </a>
 
               {products.length > 0 ? (
-                <div className="rail-sublist" aria-label="快捷产品">
+                <div className="rail-sublist" aria-label={t('nav.quickProductsAria')}>
                   {products.slice(0, 6).map((p) => {
                     const active = route.name === 'product' && route.id === p.id
                     return (
@@ -199,7 +209,7 @@ export function App() {
 
             {isAdmin ? (
               <div className="rail-section">
-                <div className="rail-label">团队与运维</div>
+                <div className="rail-label">{t('nav.opsSection')}</div>
                 {opsItems.map((item) => {
                   const active = route.name === item.key
                   return (
@@ -225,14 +235,16 @@ export function App() {
 
           <div className="rail-foot">
             <div className="rail-account">
-              <span className="rail-account-avatar" aria-hidden="true">{isAdmin ? 'A' : (who.slice(0, 1).toUpperCase() || 'M')}</span>
+              <span className="rail-account-avatar" aria-hidden="true">{isAdmin ? 'A' : (whoDisplay.slice(0, 1).toUpperCase() || 'M')}</span>
               <div className="rail-account-meta">
-                <span className="rail-account-name">{who || '已登录'}</span>
-                <span className="rail-account-role">{isAdmin ? '全站管理权限' : '个人 Token'}</span>
+                <span className="rail-account-name">{whoDisplay || t('nav.signedIn')}</span>
+                <span className="rail-account-role">{isAdmin ? t('nav.roleAdmin') : t('nav.roleMember')}</span>
               </div>
-              <button type="button" className="rail-logout" onClick={() => logout('')} title="退出登录" aria-label="退出登录">
-                <Icon name="logout" size={15} />
-              </button>
+              <Tooltip content={t('nav.logout')}>
+                <button type="button" className="rail-logout" onClick={() => logout('')} aria-label={t('nav.logout')}>
+                  <Icon name="logout" size={15} />
+                </button>
+              </Tooltip>
             </div>
           </div>
         </aside>
@@ -244,13 +256,13 @@ export function App() {
                 type="button"
                 className="mobile-menu-btn"
                 onClick={() => setMobileNavOpen(true)}
-                aria-label="打开导航菜单"
+                aria-label={t('nav.openMenu')}
               >
                 <Icon name="sidebar" size={17} />
               </button>
               {activeProduct ? (
-                <nav className="crumb" aria-label="当前位置">
-                  <button type="button" className="crumb-parent" onClick={() => navigate('/products')}>产品库</button>
+                <nav className="crumb" aria-label={t('nav.breadcrumbAria')}>
+                  <button type="button" className="crumb-parent" onClick={() => navigate('/products')}>{t('nav.products')}</button>
                   <Icon name="chevron-right" size={14} className="crumb-sep" />
                   <span className="crumb-current">{activeProduct.name}</span>
                 </nav>
@@ -262,22 +274,23 @@ export function App() {
               )}
             </div>
 
-            <button type="button" className="cmd-trigger" onClick={() => setPaletteOpen(true)} aria-label="打开快捷搜索">
+            <button type="button" className="cmd-trigger" onClick={() => setPaletteOpen(true)} aria-label={t('nav.searchTriggerAria')}>
               <Icon name="search" size={14} />
-              <span className="cmd-trigger-text">搜索产品或跳转…</span>
+              <span className="cmd-trigger-text">{t('nav.searchTrigger')}</span>
               <kbd className="kbd">⌘K</kbd>
             </button>
 
             <div className="topbar-right">
+              <LanguageMenu compact />
               {installHref ? (
-                <a className="btn btn--soft btn--sm" href={installHref} target="_blank" rel="noreferrer">
-                  <span>安装页</span>
+                <a className="btn btn--soft btn--sm topbar-install-btn" href={installHref} target="_blank" rel="noreferrer">
+                  <span>{t('nav.installPage')}</span>
                   <Icon name="external" size={13} />
                 </a>
               ) : null}
               <button type="button" className="btn btn--primary btn--sm cta-sheen" onClick={() => setCreatingProduct(true)}>
                 <Icon name="plus" size={14} />
-                <span>新建产品</span>
+                <span>{t('nav.newProduct')}</span>
               </button>
             </div>
           </header>

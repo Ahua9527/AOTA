@@ -2,14 +2,21 @@ import {
   useCallback, useEffect, useLayoutEffect, useRef, useState,
   type CSSProperties, type PointerEvent, type ReactNode,
 } from 'react'
+import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
+import * as SelectPrimitive from '@radix-ui/react-select'
+import * as SwitchPrimitive from '@radix-ui/react-switch'
+import * as TabsPrimitive from '@radix-ui/react-tabs'
+import * as TooltipPrimitive from '@radix-ui/react-tooltip'
 import QRCode from 'qrcode'
+import { useTranslation } from 'react-i18next'
 import { CheckDrawIcon, Icon, type IconName } from './Icon'
+import { getLocale, setLocale, type Locale } from '../i18n'
 import { copyText } from '../lib/api'
 import { joinClasses } from '../lib/format'
 
 /**
- * Continuous sliding pill segmented control (Dinggao Spec 004).
- * Measures active button geometry and glides a GPU-accelerated indicator smoothly.
+ * Continuous sliding pill segmented control powered by Radix Tabs.
+ * Gives full WAI-ARIA Tabs + Arrow-key roving focus while gliding a GPU indicator smoothly.
  */
 export interface SegOption<T extends string> {
   value: T
@@ -33,6 +40,7 @@ export function SegmentedControl<T extends string>({
   const btnRefs = useRef<Map<string, HTMLButtonElement>>(new Map())
   const [pill, setPill] = useState<{ left: number; width: number; ready: boolean }>({ left: 0, width: 0, ready: false })
   const animatedRef = useRef(false)
+  const labelsSig = options.map((o) => `${o.value}:${o.label}:${o.count ?? ''}`).join('|')
 
   const measure = useCallback(() => {
     const track = trackRef.current
@@ -47,7 +55,7 @@ export function SegmentedControl<T extends string>({
     measure()
     const id = window.requestAnimationFrame(() => { animatedRef.current = true })
     return () => window.cancelAnimationFrame(id)
-  }, [measure, options.length])
+  }, [measure, labelsSig])
 
   useEffect(() => {
     const track = trackRef.current
@@ -58,46 +66,159 @@ export function SegmentedControl<T extends string>({
   }, [measure])
 
   return (
-    <div
-      ref={trackRef}
-      className={joinClasses('seg-track', `seg-track--${variant}`, `seg-track--${size}`, className)}
-      role="tablist"
-      aria-label={ariaLabel}
-    >
-      {pill.ready ? (
-        <span
-          className={joinClasses('seg-indicator', animatedRef.current && 'seg-indicator--animated')}
-          style={{ width: `${pill.width}px`, transform: `translate3d(${pill.left}px, 0, 0)` }}
-          aria-hidden="true"
-        />
-      ) : null}
-      {options.map((opt) => {
-        const active = opt.value === value
-        return (
-          <button
-            key={opt.value}
-            ref={(el) => { if (el) btnRefs.current.set(opt.value, el); else btnRefs.current.delete(opt.value) }}
-            type="button"
-            role="tab"
-            aria-selected={active}
-            className={joinClasses('seg-item', active && 'seg-item--on')}
-            onClick={() => onChange(opt.value)}
-          >
-            {opt.icon ? <span className="seg-icon">{opt.icon}</span> : null}
-            <span>{opt.label}</span>
-            {opt.count !== undefined ? <span className="seg-count">{opt.count}</span> : null}
-          </button>
-        )
-      })}
-    </div>
+    <TabsPrimitive.Root value={value} onValueChange={(v) => onChange(v as T)} className="seg-root">
+      <TabsPrimitive.List
+        ref={trackRef}
+        className={joinClasses('seg-track', `seg-track--${variant}`, `seg-track--${size}`, className)}
+        aria-label={ariaLabel}
+      >
+        {pill.ready ? (
+          <span
+            className={joinClasses('seg-indicator', animatedRef.current && 'seg-indicator--animated')}
+            style={{ width: `${pill.width}px`, transform: `translate3d(${pill.left}px, 0, 0)` }}
+            aria-hidden="true"
+          />
+        ) : null}
+        {options.map((opt) => {
+          const active = opt.value === value
+          return (
+            <TabsPrimitive.Trigger
+              key={opt.value}
+              value={opt.value}
+              ref={(el) => { if (el) btnRefs.current.set(opt.value, el); else btnRefs.current.delete(opt.value) }}
+              className={joinClasses('seg-item', active && 'seg-item--on')}
+            >
+              {opt.icon ? <span className="seg-icon">{opt.icon}</span> : null}
+              <span>{opt.label}</span>
+              {opt.count !== undefined ? <span className="seg-count">{opt.count}</span> : null}
+            </TabsPrimitive.Trigger>
+          )
+        })}
+      </TabsPrimitive.List>
+    </TabsPrimitive.Root>
   )
 }
 
 /**
- * In-place morph copy button (Dinggao Spec 020: locked width, 1.8s hold, checkmark stroke draw, no toast spam).
+ * Accessible Select dropdown powered by Radix Select (replaces native OS <select>).
+ */
+const EMPTY_SENTINEL = '__aota_empty__'
+
+export interface SelectOption {
+  value: string
+  label: string
+}
+
+export function SelectField({
+  value, onChange, options, placeholder, ariaLabel, disabled, compact = false, className,
+}: {
+  value: string
+  onChange: (next: string) => void
+  options: SelectOption[]
+  placeholder?: string
+  ariaLabel?: string
+  disabled?: boolean
+  compact?: boolean
+  className?: string
+}) {
+  const encoded = value === '' ? EMPTY_SENTINEL : value
+  return (
+    <SelectPrimitive.Root
+      value={encoded}
+      disabled={disabled}
+      onValueChange={(next) => onChange(next === EMPTY_SENTINEL ? '' : next)}
+    >
+      <SelectPrimitive.Trigger
+        aria-label={ariaLabel}
+        className={joinClasses('radix-select-trigger', compact && 'radix-select-trigger--compact', className)}
+      >
+        <SelectPrimitive.Value placeholder={placeholder} />
+        <SelectPrimitive.Icon className="radix-select-icon">
+          <Icon name="chevron-down" size={14} />
+        </SelectPrimitive.Icon>
+      </SelectPrimitive.Trigger>
+      <SelectPrimitive.Portal>
+        <SelectPrimitive.Content className="radix-select-content" position="popper" sideOffset={6} align="start">
+          <SelectPrimitive.Viewport className="radix-select-viewport">
+            {options.map((opt) => {
+              const itemVal = opt.value === '' ? EMPTY_SENTINEL : opt.value
+              return (
+                <SelectPrimitive.Item key={itemVal} value={itemVal} className="radix-select-item">
+                  <SelectPrimitive.ItemText>{opt.label}</SelectPrimitive.ItemText>
+                  <SelectPrimitive.ItemIndicator className="radix-select-check">
+                    <Icon name="check" size={14} />
+                  </SelectPrimitive.ItemIndicator>
+                </SelectPrimitive.Item>
+              )
+            })}
+          </SelectPrimitive.Viewport>
+        </SelectPrimitive.Content>
+      </SelectPrimitive.Portal>
+    </SelectPrimitive.Root>
+  )
+}
+
+/**
+ * Language dropdown menu powered by Radix DropdownMenu (shared `aota_locale` key across admin & front).
+ */
+export function LanguageMenu({ compact = false }: { compact?: boolean }) {
+  const { t, i18n } = useTranslation()
+  const current: Locale = i18n.language === 'en' ? 'en' : getLocale()
+
+  return (
+    <DropdownMenu.Root>
+      <DropdownMenu.Trigger asChild>
+        <button
+          type="button"
+          className={joinClasses('btn btn--soft btn--sm lang-btn', compact && 'lang-btn--compact')}
+          aria-label={t('common.language')}
+        >
+          <Icon name="globe" size={14} />
+          <span className="lang-btn-code">{current === 'en' ? 'EN' : '中'}</span>
+        </button>
+      </DropdownMenu.Trigger>
+      <DropdownMenu.Portal>
+        <DropdownMenu.Content className="radix-menu-content" align="end" sideOffset={6}>
+          <DropdownMenu.RadioGroup value={current} onValueChange={(v) => setLocale(v as Locale)}>
+            <DropdownMenu.RadioItem value="zh-CN" className="radix-menu-item">
+              <span>{t('common.langZh')}</span>
+              <DropdownMenu.ItemIndicator className="radix-menu-check">
+                <Icon name="check" size={14} />
+              </DropdownMenu.ItemIndicator>
+            </DropdownMenu.RadioItem>
+            <DropdownMenu.RadioItem value="en" className="radix-menu-item">
+              <span>{t('common.langEn')}</span>
+              <DropdownMenu.ItemIndicator className="radix-menu-check">
+                <Icon name="check" size={14} />
+              </DropdownMenu.ItemIndicator>
+            </DropdownMenu.RadioItem>
+          </DropdownMenu.RadioGroup>
+        </DropdownMenu.Content>
+      </DropdownMenu.Portal>
+    </DropdownMenu.Root>
+  )
+}
+
+/** Accessible Tooltip powered by Radix Tooltip. */
+export function Tooltip({ content, children }: { content: string; children: ReactNode }) {
+  if (!content) return <>{children}</>
+  return (
+    <TooltipPrimitive.Root>
+      <TooltipPrimitive.Trigger asChild>{children}</TooltipPrimitive.Trigger>
+      <TooltipPrimitive.Portal>
+        <TooltipPrimitive.Content className="radix-tooltip" sideOffset={6}>
+          {content}
+        </TooltipPrimitive.Content>
+      </TooltipPrimitive.Portal>
+    </TooltipPrimitive.Root>
+  )
+}
+
+/**
+ * In-place morph copy button (locked width, 1.8s hold, checkmark stroke draw, no toast spam).
  */
 export function CopyButton({
-  value, label = '复制', copiedLabel = '已复制', icon = 'copy',
+  value, label, copiedLabel, icon = 'copy',
   variant = 'soft', size = 'sm', className, disabled, onCopied, onFailed,
 }: {
   value: string
@@ -111,6 +232,7 @@ export function CopyButton({
   onCopied?: () => void
   onFailed?: () => void
 }) {
+  const { t } = useTranslation()
   const [copied, setCopied] = useState(false)
   const timerRef = useRef<number | null>(null)
 
@@ -129,6 +251,9 @@ export function CopyButton({
     }
   }
 
+  const idleText = label ?? t('common.copy')
+  const doneText = copiedLabel ?? t('common.copied')
+
   return (
     <button
       type="button"
@@ -138,15 +263,13 @@ export function CopyButton({
     >
       <span className="copy-morph-inner">
         {copied ? <CheckDrawIcon size={size === 'xs' ? 13 : 14} /> : <Icon name={icon} size={size === 'xs' ? 13 : 14} />}
-        <span>{copied ? copiedLabel : label}</span>
+        <span>{copied ? doneText : idleText}</span>
       </span>
     </button>
   )
 }
 
-/**
- * Pointer-tracking subtle optical specular card (Dinggao specular-light).
- */
+/** Pointer-tracking subtle optical specular card. */
 export function SpecularCard({
   children, className, style, as = 'div',
 }: {
@@ -203,7 +326,7 @@ export function StatusPill({
   )
 }
 
-/** Tactile pill switch control. */
+/** Accessible tactile switch powered by Radix Switch. */
 export function Switch({
   checked, onChange, disabled, label, description,
 }: {
@@ -214,27 +337,27 @@ export function Switch({
   description?: string
 }) {
   return (
-    <label className={joinClasses('switch-row', disabled && 'switch-row--disabled')}>
-      <span className="switch-copy">
+    <div className={joinClasses('switch-row', disabled && 'switch-row--disabled')}>
+      <span className="switch-copy" onClick={() => { if (!disabled) onChange(!checked) }}>
         <span className="switch-label">{label}</span>
         {description ? <span className="switch-desc">{description}</span> : null}
       </span>
-      <button
-        type="button"
-        role="switch"
-        aria-checked={checked}
+      <SwitchPrimitive.Root
+        checked={checked}
         disabled={disabled}
+        aria-label={label}
+        onCheckedChange={onChange}
         className={joinClasses('switch-track', checked && 'switch-track--on')}
-        onClick={() => !disabled && onChange(!checked)}
       >
-        <span className="switch-thumb" />
-      </button>
-    </label>
+        <SwitchPrimitive.Thumb className="switch-thumb" />
+      </SwitchPrimitive.Root>
+    </div>
   )
 }
 
 /** Crisp framed QR code rendered locally via `qrcode`. */
-export function QrCodeImage({ value, size = 148, alt = '安装页二维码' }: { value: string; size?: number; alt?: string }) {
+export function QrCodeImage({ value, size = 148, alt }: { value: string; size?: number; alt?: string }) {
+  const { t } = useTranslation()
   const [url, setUrl] = useState('')
   useEffect(() => {
     let cancelled = false
@@ -247,7 +370,7 @@ export function QrCodeImage({ value, size = 148, alt = '安装页二维码' }: {
 
   return (
     <div className="qr-frame" style={{ width: size + 20, height: size + 20 }}>
-      {url ? <img src={url} width={size} height={size} alt={alt} /> : <div className="qr-skeleton" style={{ width: size, height: size }} />}
+      {url ? <img src={url} width={size} height={size} alt={alt || t('library.qrImgAlt', { name: 'AOTA' })} /> : <div className="qr-skeleton" style={{ width: size, height: size }} />}
     </div>
   )
 }

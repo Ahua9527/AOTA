@@ -1,4 +1,9 @@
-import { createContext, useCallback, useContext, useEffect, useId, useRef, useState, type ReactNode } from 'react'
+import { createContext, useCallback, useContext, useRef, useState, type ReactNode } from 'react'
+import * as AlertDialog from '@radix-ui/react-alert-dialog'
+import * as Dialog from '@radix-ui/react-dialog'
+import * as TooltipPrimitive from '@radix-ui/react-tooltip'
+import { Toaster, toast } from 'sonner'
+import { useTranslation } from 'react-i18next'
 import { Icon } from './Icon'
 import { joinClasses } from '../lib/format'
 
@@ -23,15 +28,14 @@ export function useFeedback(): FeedbackValue {
 }
 
 export function FeedbackProvider({ children }: { children: ReactNode }) {
-  const [toast, setToast] = useState<{ id: number; message: string; tone: Tone } | null>(null)
+  const { t } = useTranslation()
   const [confirmOpt, setConfirmOpt] = useState<ConfirmOptions | null>(null)
   const resolverRef = useRef<((v: boolean) => void) | null>(null)
-  const timerRef = useRef<number | null>(null)
 
   const notify = useCallback((message: string, tone: Tone = 'default') => {
-    if (timerRef.current) window.clearTimeout(timerRef.current)
-    setToast({ id: Date.now(), message, tone })
-    timerRef.current = window.setTimeout(() => setToast(null), 2800)
+    if (tone === 'success') toast.success(message)
+    else if (tone === 'danger') toast.error(message)
+    else toast(message)
   }, [])
 
   const confirm = useCallback((options: ConfirmOptions) => {
@@ -40,47 +44,58 @@ export function FeedbackProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const finish = useCallback((v: boolean) => {
-    resolverRef.current?.(v)
+    const resolve = resolverRef.current
     resolverRef.current = null
     setConfirmOpt(null)
+    resolve?.(v)
   }, [])
 
-  useEffect(() => {
-    if (!confirmOpt) return
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') finish(false) }
-    document.addEventListener('keydown', onKey)
-    return () => document.removeEventListener('keydown', onKey)
-  }, [confirmOpt, finish])
-
-  useEffect(() => () => { if (timerRef.current) window.clearTimeout(timerRef.current) }, [])
-
   return (
-    <FeedbackContext.Provider value={{ notify, confirm }}>
-      {children}
-      {toast ? (
-        <div key={toast.id} className={joinClasses('toast', toast.tone !== 'default' && `toast--${toast.tone}`)} role="status" aria-live="polite">
-          <span className="toast-dot" aria-hidden="true" />
-          <span>{toast.message}</span>
-        </div>
-      ) : null}
-      {confirmOpt ? (
-        <div className="modal-mask" onClick={() => finish(false)}>
-          <div className="modal modal--confirm" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-head">
-              <h2 className="modal-title">{confirmOpt.title}</h2>
-              <button type="button" className="icon-close" onClick={() => finish(false)} aria-label="关闭"><Icon name="x" size={16} /></button>
-            </div>
-            <p className="modal-text">{confirmOpt.message}</p>
-            <div className="modal-actions">
-              <button type="button" className="btn btn--soft" onClick={() => finish(false)}>{confirmOpt.cancelText || '取消'}</button>
-              <button type="button" className={joinClasses('btn', confirmOpt.danger ? 'btn--danger' : 'btn--primary')} onClick={() => finish(true)}>
-                {confirmOpt.confirmText || '确认'}
-              </button>
-            </div>
-          </div>
-        </div>
-      ) : null}
-    </FeedbackContext.Provider>
+    <TooltipPrimitive.Provider delayDuration={320} skipDelayDuration={120}>
+      <FeedbackContext.Provider value={{ notify, confirm }}>
+        {children}
+
+        <Toaster
+          position="bottom-right"
+          toastOptions={{
+            className: 'aota-toast',
+            duration: 3000,
+          }}
+          richColors
+        />
+
+        <AlertDialog.Root open={Boolean(confirmOpt)} onOpenChange={(open) => { if (!open) finish(false) }}>
+          <AlertDialog.Portal>
+            <AlertDialog.Overlay className="modal-mask" />
+            <AlertDialog.Content className="modal modal--confirm modal--portal">
+              <div className="modal-head">
+                <AlertDialog.Title className="modal-title">{confirmOpt?.title}</AlertDialog.Title>
+                <AlertDialog.Cancel asChild>
+                  <button type="button" className="icon-close" aria-label={t('common.close')}>
+                    <Icon name="x" size={16} />
+                  </button>
+                </AlertDialog.Cancel>
+              </div>
+              <AlertDialog.Description className="modal-text">{confirmOpt?.message}</AlertDialog.Description>
+              <div className="modal-actions">
+                <AlertDialog.Cancel asChild>
+                  <button type="button" className="btn btn--soft">{confirmOpt?.cancelText || t('common.cancel')}</button>
+                </AlertDialog.Cancel>
+                <AlertDialog.Action asChild>
+                  <button
+                    type="button"
+                    className={joinClasses('btn', confirmOpt?.danger ? 'btn--danger' : 'btn--primary')}
+                    onClick={() => finish(true)}
+                  >
+                    {confirmOpt?.confirmText || t('common.confirm')}
+                  </button>
+                </AlertDialog.Action>
+              </div>
+            </AlertDialog.Content>
+          </AlertDialog.Portal>
+        </AlertDialog.Root>
+      </FeedbackContext.Provider>
+    </TooltipPrimitive.Provider>
   )
 }
 
@@ -93,32 +108,31 @@ export function Modal({
   children: ReactNode
   size?: 'normal' | 'wide'
 }) {
-  const titleID = useId()
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose() }
-    document.addEventListener('keydown', onKey)
-    return () => document.removeEventListener('keydown', onKey)
-  }, [onClose])
+  const { t } = useTranslation()
 
   return (
-    <div className="modal-mask" onClick={onClose}>
-      <section
-        className={joinClasses('modal', size === 'wide' && 'modal--wide')}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={titleID}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="modal-head">
-          <div>
-            <h2 className="modal-title" id={titleID}>{title}</h2>
-            {subtitle ? <p className="modal-subtitle">{subtitle}</p> : null}
+    <Dialog.Root open onOpenChange={(open) => { if (!open) onClose() }}>
+      <Dialog.Portal>
+        <Dialog.Overlay className="modal-mask" />
+        <Dialog.Content
+          className={joinClasses('modal modal--portal', size === 'wide' && 'modal--wide')}
+          aria-describedby={subtitle ? undefined : undefined}
+        >
+          <div className="modal-head">
+            <div>
+              <Dialog.Title className="modal-title">{title}</Dialog.Title>
+              {subtitle ? <Dialog.Description className="modal-subtitle">{subtitle}</Dialog.Description> : null}
+            </div>
+            <Dialog.Close asChild>
+              <button type="button" className="icon-close" aria-label={t('common.close')}>
+                <Icon name="x" size={16} />
+              </button>
+            </Dialog.Close>
           </div>
-          <button type="button" className="icon-close" onClick={onClose} aria-label="关闭"><Icon name="x" size={16} /></button>
-        </div>
-        {children}
-      </section>
-    </div>
+          {children}
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
   )
 }
 

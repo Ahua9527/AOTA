@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useState } from 'react'
 import { flushSync } from 'react-dom'
+import { useTranslation } from 'react-i18next'
 import { AccessGate } from './components/AccessGate'
 import { DesktopPage, mobilePlatformFromQuery } from './components/DesktopPage'
 import { BrandMark } from './components/Icon'
+import { LanguageToggle } from './components/LanguageToggle'
 import { MobilePage } from './components/MobilePage'
 import { useClientInfo, useMediaQuery } from './hooks'
 import { AccessRequiredError, fetchProduct, unlockProduct } from './lib/api'
@@ -21,6 +23,7 @@ function chooseMobileVariant(vs: VariantItem[], client: ClientInfo, req: Platfor
 }
 
 export function App() {
+  const { t, i18n } = useTranslation()
   const [data, setData] = useState<ProductPayload | null>(null)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(true)
@@ -36,11 +39,10 @@ export function App() {
   const key = productKeyFromPath()
 
   useEffect(() => {
-    if (!key) { setLoading(false); setError('未指定产品'); return }
+    if (!key) { setLoading(false); setError(i18n.t('common.noProduct')); return }
     const ac = new AbortController()
     setLoading(true); setError('')
     void (async () => {
-      // A share link is exchanged for an access cookie once, before the first load.
       if (shareToken && unlocks === 0) {
         try { await unlockProduct(key, { share: shareToken }) } catch { setShareInvalid(true) }
       }
@@ -50,13 +52,11 @@ export function App() {
       if (ac.signal.aborted) return
       setLoading(false)
       if (e instanceof AccessRequiredError) { setGate(e); document.title = `${e.product.name} · AOTA` }
-      else setError(e instanceof Error ? e.message : '加载失败')
+      else setError(e instanceof Error ? e.message : i18n.t('common.loadFailed'))
     })
     return () => ac.abort()
-  }, [key, shareToken, unlocks])
+  }, [key, shareToken, unlocks, i18n])
 
-  // While a build is still uploading to S3, re-check now and then so an open page turns
-  // installable by itself. Backs off to once a minute and pauses in a background tab.
   const uploading = Boolean(data?.variants.some((v) => v.releases.some((r) => r.uploading)))
   useEffect(() => {
     if (!uploading) return
@@ -68,9 +68,7 @@ export function App() {
       if (busy || document.hidden) return
       busy = true
       let next: ProductPayload | null = null
-      try { next = await fetchProduct(key, ac.signal) } catch { /* keep the page as is and try again later */ }
-      // Commit at once: the install page cancels office probes for builds this refresh replaced
-      // while committing, so none of them can still finish and download an old build.
+      try { next = await fetchProduct(key, ac.signal) } catch { /* keep current view */ }
       if (next) flushSync(() => setData(next))
       busy = false
       if (!ac.signal.aborted) later()
@@ -86,7 +84,7 @@ export function App() {
       <div className="state-panel">
         <div className="ambient-glow" aria-hidden="true" />
         <div className="spinner" aria-hidden="true" />
-        <p>正在打开安装页…</p>
+        <p>{t('common.openingPage')}</p>
       </div>
     )
   }
@@ -105,9 +103,12 @@ export function App() {
     return (
       <div className="state-panel state-panel--error">
         <div className="ambient-glow" aria-hidden="true" />
-        <span className="brand-lockup"><BrandMark size={22} /><span className="wordmark">AOTA</span></span>
-        <h1>无法打开此安装页</h1>
-        <p>{error || '产品不存在或尚未公开'}</p>
+        <div className="state-panel-top">
+          <span className="brand-lockup"><BrandMark size={22} /><span className="wordmark">AOTA</span></span>
+          <LanguageToggle variant="icon" />
+        </div>
+        <h1>{t('common.cannotOpenTitle')}</h1>
+        <p>{error || t('common.notFoundOrDraft')}</p>
       </div>
     )
   }
@@ -124,9 +125,12 @@ export function App() {
     return (
       <div className="state-panel state-panel--error">
         <div className="ambient-glow" aria-hidden="true" />
-        <span className="brand-lockup"><BrandMark size={22} /><span className="wordmark">AOTA</span></span>
-        <h1>暂无可安装版本</h1>
-        <p>此平台还没有发布安装包。</p>
+        <div className="state-panel-top">
+          <span className="brand-lockup"><BrandMark size={22} /><span className="wordmark">AOTA</span></span>
+          <LanguageToggle variant="icon" />
+        </div>
+        <h1>{t('common.noReleaseTitle')}</h1>
+        <p>{t('common.noReleaseDesc')}</p>
       </div>
     )
   }
