@@ -292,6 +292,18 @@ type ProductWebhook struct {
 	UpdatedAt  time.Time
 }
 
+// AdminWebhook sends admin-facing notifications (such as newly bound iOS
+// devices awaiting Apple Developer registration) to a DingTalk bot or a
+// generic JSON endpoint. URL and Secret are credentials and are never
+// returned by the API.
+type AdminWebhook struct {
+	ID        string `gorm:"primaryKey;size:64"`
+	Kind      string `gorm:"size:16"` // "dingtalk" or "json"
+	URL       string `gorm:"type:text"`
+	Secret    string `gorm:"size:512"`
+	UpdatedAt time.Time
+}
+
 // SigningSecret is one AES-256-GCM sealed signing file. Scope is "team" for
 // Apple identities shared by every variant, or a variant ID.
 type SigningSecret struct {

@@ -227,10 +227,6 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
               {copiedKey === 'page' ? <CheckDrawIcon size={14} /> : <Icon name="copy" size={14} />}
               <span>{copiedKey === 'page' ? t('desktop.copiedLink') : t('desktop.copyPageLink')}</span>
             </button>
-            <a className="d-pill-btn d-pill-btn--ghost" href="/admin">
-              <span>{t('common.adminConsole')}</span>
-              <Icon name="external" size={13} />
-            </a>
           </nav>
         </div>
       </header>

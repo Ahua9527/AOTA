@@ -7,7 +7,7 @@ import type { Platform } from '../types'
 
 export type IconName =
   | 'share' | 'download' | 'check' | 'safari' | 'chevron' | 'copy' | 'lock' | 'shield'
-  | 'clock' | 'external' | 'refresh' | 'alert' | 'x' | 'eye' | 'eye-off' | 'layers'
+  | 'clock' | 'refresh' | 'alert' | 'x' | 'eye' | 'eye-off' | 'layers'
   | 'apple' | 'android' | 'macos' | 'windows' | 'linux' | 'arrow-up-right' | 'globe'
   | 'sun' | 'moon'
 
@@ -21,7 +21,6 @@ const LUCIDE_MAP: Partial<Record<IconName, LucideIcon>> = {
   lock: Lock,
   shield: ShieldCheck,
   clock: Clock,
-  external: ArrowUpRight,
   refresh: RefreshCw,
   alert: AlertTriangle,
   x: X,

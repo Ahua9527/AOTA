@@ -21,7 +21,7 @@ export function parsedMinOSLabel(v?: string): string {
   return api ? `Android ${ANDROID_VERSIONS[api] || `API ${api}`}` : v || ''
 }
 
-const KNOWN_EVENTS = new Set(['visit', 'click', 'download', 'install', 'bind', 'upload', 'resign', 'resign_failed'])
+const KNOWN_EVENTS = new Set(['visit', 'click', 'download', 'install', 'bind', 'upload', 'device.pending', 'resign', 'resign_failed'])
 export const eventTypeLabel = (t: string) => (KNOWN_EVENTS.has(t) ? i18n.t(`events.${t}`) : t)
 export const joinClasses = (...parts: Array<string | false | null | undefined>) => parts.filter(Boolean).join(' ')
 export const slugify = (v: string) => v.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
