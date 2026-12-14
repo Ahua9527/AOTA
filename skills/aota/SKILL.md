@@ -6,8 +6,8 @@ description: Complete onboarding and operating guide for AI Agents using AOTA (m
 # AOTA Agent Guide
 
 AOTA splits automation across two surfaces:
-- **Remote MCP (`/mcp`)** — Streamable HTTP endpoint for creating/inspecting products and variants, updating metadata, publishing/unpublishing, deleting with confirmation, and (with admin tokens) listing iOS devices and events. **Binaries cannot be sent over MCP.**
-- **Standalone CLI (`aota`)** — Run on the build machine to parse and upload installers, run multi-platform batch publishes, trigger manual iOS re-signing (`aota release resign`), verify connectivity, self-upgrade (`aota update`), and run admin tasks (`device`, `settings`, `token`).
+- **Remote MCP (`/mcp`)** — Streamable HTTP endpoint for creating/inspecting products and variants, updating metadata, configuring/testing DingTalk & JSON notification webhooks, publishing/unpublishing, deleting with confirmation, and (with admin tokens) managing the global admin UDID webhook and listing iOS devices and events. **Binaries cannot be sent over MCP.**
+- **Standalone CLI (`aota`)** — Run on the build machine to parse and upload installers, run multi-platform batch publishes, trigger manual iOS re-signing (`aota release resign`), configure/test webhooks (`aota webhook`), verify connectivity, self-upgrade (`aota update`), and run admin tasks (`device`, `settings`, `token`).
 
 ## 0. One-Shot Setup Flow (CLI + Skill + Login + Remote MCP)
 
@@ -89,7 +89,7 @@ Always inspect live schemas instead of guessing flags or payloads:
 
 - **Verify active credentials before operating**: Run `aota auth status --json` or `aota doctor --json`.
 - **Personal token (`ffp_...`)**: Sees and fully controls only its assigned products and products it creates (unassigned products return `not found`). Works across MCP, CLI, REST API, and `/admin`.
-- **Admin token**: Required for system settings, bound iOS devices (`device *`, `aota_list_devices`), distribution events (`event *`, `aota_list_events`), Apple Developer registration, and personal token management (`token *`). Never print a secret returned by `aota token create` except once to the person it belongs to.
+- **Admin token**: Required for system settings, global admin UDID notification webhook (`webhook * --admin`, `aota_*_admin_webhook`), bound iOS devices (`device *`, `aota_list_devices`), distribution events (`event *`, `aota_list_events`), Apple Developer registration, and personal token management (`token *`). Never print a secret returned by `aota token create` except once to the person it belongs to.
 
 To discover new UDID submissions, poll `aota_list_events` with `type: "device.pending"` and then read the matching pending records with `aota_list_devices` and `unregistered: true`. The CLI equivalent is `aota device list --unregistered`. This polling contract works with Muse Bot without depending on a vendor-specific push channel.
 
@@ -107,9 +107,19 @@ To discover new UDID submissions, poll `aota_list_events` with `type: "device.pe
 | Re-sign iOS release | `aota_resign_release` | Manually queue an iOS release to re-sign with the latest Ad Hoc profile |
 | Publish / unpublish | `aota_publish_product`, `aota_unpublish_product` | Refuses publish if no published variant has a release |
 | Delete resources | `aota_delete_product`, `aota_delete_variant`, `aota_delete_release` | Requires `confirm` repeating the exact `prd_`/`var_`/`rel_` ID |
+| Product webhook | `aota_get_product_webhook`, `aota_set_product_webhook`, `aota_test_product_webhook`, `aota_delete_product_webhook` | Configure/test/remove per-product DingTalk or JSON notifications; delete requires `confirm` == exact `prd_...` ID |
+| Admin webhook | `aota_get_admin_webhook`, `aota_set_admin_webhook`, `aota_test_admin_webhook`, `aota_delete_admin_webhook` | Admin token required; global DingTalk/JSON webhook for pending iOS UDID alerts; delete requires `confirm` == `"admin-webhook"` |
 | Admin read-only | `aota_list_events`, `aota_list_devices` | Admin token required |
 
 Also available: prompt template `aota_release_workflow` and resource `aota://skill`.
+
+CLI equivalent for webhooks (prefer `--webhook-url-file` / `--secret-file` so DingTalk access tokens and signing secrets stay out of command history):
+```sh
+aota webhook set <product> --kind dingtalk --webhook-url-file "$URL_FILE" --secret-file "$SECRET_FILE" --json
+aota webhook test <product> --json
+aota webhook set --admin --kind dingtalk --webhook-url-file "$URL_FILE" --secret-file "$SECRET_FILE" --json
+aota webhook test --admin --json
+```
 
 ## 4. Standard Workflows
 
@@ -151,4 +161,4 @@ When the user asks to publish a brand-new product (e.g., *"Use AOTA to publish a
 1. **Always pass `--json` on CLI commands** for deterministic structured parsing. On partial batch failures (exit `6` or `PRODUCT_PUBLISH_FAILED`), preserve any returned release IDs and retry only failed uploads or `aota product publish <id> --json`.
 2. **Expect LAN-first uploads (`lan_only: true`).** When `aota doctor --json` reports a reachable `upload.lan_cache`, `aota release upload` and `aota release publish` submit through the office cache first. The returned release immediately has `lan_only: true` — office networks can install right away while public downloads and update checks wait until the cache finishes uploading to cloud storage, when `lan_only` clears automatically. Inform the user it is office-only for now and **do not re-upload it**. Pass `--no-lan-cache` only when the user explicitly asks to bypass the cache.
 3. **Recover safely using upload receipts.** Once the cache or server accepts a file, network errors (such as `ORIGIN_UNREACHABLE`) may still mean the release was recorded. When upload receipts are active, the CLI stores request keys locally in `pending-uploads/` until confirmed: **rerun the exact same command** (in CI, pass the same `--idempotency-key` across retries) so AOTA replays the recorded release instead of creating duplicates. Otherwise inspect `aota release list <product> --json` or `aota_inspect_product` before retrying.
-4. **Destructive & visibility changes require explicit user intent.** Never pass `--yes` to `product|variant|release|token delete`, never call `aota_delete_*`, and never publish/unpublish unless the user explicitly asked.
+4. **Destructive & visibility changes require explicit user intent.** Never pass `--yes` to `product|variant|release|token|webhook delete`, never call `aota_delete_*`, and never publish/unpublish unless the user explicitly asked.

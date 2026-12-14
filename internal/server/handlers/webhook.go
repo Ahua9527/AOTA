@@ -668,18 +668,182 @@ func validateWebhookInput(kind, rawURL string, requiredURL bool) (string, string
 	return "", ""
 }
 
+type webhookError struct {
+	Status  int
+	Code    string
+	Message string
+}
+
+func (e *webhookError) Error() string { return e.Message }
+
+func writeWebhookError(c *gin.Context, err error) {
+	var we *webhookError
+	if errors.As(err, &we) {
+		errJSON(c, we.Status, we.Code, we.Message)
+		return
+	}
+	errJSON(c, http.StatusInternalServerError, "DB", err.Error())
+}
+
+func getAdminWebhook(db *gorm.DB) (productWebhookView, error) {
+	var h store.AdminWebhook
+	if err := db.Where("id = ?", adminDeviceWebhookID).First(&h).Error; err != nil {
+		if isMissingRecord(err) {
+			return productWebhookView{}, nil
+		}
+		return productWebhookView{}, &webhookError{Status: http.StatusInternalServerError, Code: "DB", Message: err.Error()}
+	}
+	return webhookView(adminWebhookEndpoint(h)), nil
+}
+
+func putAdminWebhook(db *gorm.DB, kind, rawURL, secret string) (productWebhookView, error) {
+	kind = strings.ToLower(strings.TrimSpace(kind))
+	rawURL, secret = strings.TrimSpace(rawURL), strings.TrimSpace(secret)
+	var h store.AdminWebhook
+	err := db.Where("id = ?", adminDeviceWebhookID).First(&h).Error
+	if err != nil && !isMissingRecord(err) {
+		return productWebhookView{}, &webhookError{Status: http.StatusInternalServerError, Code: "DB", Message: err.Error()}
+	}
+	isNew := err != nil
+	if code, msg := validateWebhookInput(kind, rawURL, isNew); code != "" {
+		return productWebhookView{}, &webhookError{Status: http.StatusBadRequest, Code: code, Message: msg}
+	}
+	if isNew {
+		h = store.AdminWebhook{ID: adminDeviceWebhookID}
+	}
+	if rawURL != "" {
+		h.URL = rawURL
+	}
+	if secret != "" {
+		h.Secret = secret
+	}
+	h.Kind, h.UpdatedAt = kind, time.Now()
+	if err := db.Save(&h).Error; err != nil {
+		return productWebhookView{}, &webhookError{Status: http.StatusInternalServerError, Code: "DB", Message: err.Error()}
+	}
+	return webhookView(adminWebhookEndpoint(h)), nil
+}
+
+func deleteAdminWebhook(db *gorm.DB) (productWebhookView, error) {
+	if err := db.Where("id = ?", adminDeviceWebhookID).Delete(&store.AdminWebhook{}).Error; err != nil {
+		return productWebhookView{}, &webhookError{Status: http.StatusInternalServerError, Code: "DB", Message: err.Error()}
+	}
+	return productWebhookView{}, nil
+}
+
+func testAdminWebhook(ctx context.Context, db *gorm.DB, cfg *config.Config) error {
+	var h store.AdminWebhook
+	if err := db.Where("id = ?", adminDeviceWebhookID).First(&h).Error; err != nil {
+		if isMissingRecord(err) {
+			return &webhookError{Status: http.StatusNotFound, Code: "NOT_FOUND", Message: "admin webhook not configured"}
+		}
+		return &webhookError{Status: http.StatusInternalServerError, Code: "DB", Message: err.Error()}
+	}
+	d := publicDomainsForRequest(db, cfg, nil)
+	s, _ := getCachedSettings(db)
+	name := coalesceFirstNonEmpty(strings.TrimSpace(s.Organization), "AOTA")
+	pl := webhookPayload{
+		Event:    webhookEventTest,
+		Product:  webhookProduct{ID: "test", Slug: "test", Name: name, URL: d.Primary + "/admin/#/devices"},
+		Releases: []webhookRelease{},
+		Device: &webhookDevice{
+			ID:        "dev_test",
+			UDID:      "00008140-000000000000TEST",
+			Name:      "测试设备",
+			Model:     "iPhone17,1",
+			OSVersion: "18.2",
+			AdminURL:  d.Primary + "/admin/#/devices",
+		},
+	}
+	if err := sendWebhook(ctx, adminWebhookEndpoint(h), pl); err != nil {
+		return &webhookError{Status: http.StatusBadGateway, Code: "WEBHOOK_FAILED", Message: err.Error()}
+	}
+	return nil
+}
+
+func getProductWebhook(db *gorm.DB, productID string) (productWebhookView, error) {
+	var h store.ProductWebhook
+	if err := db.Where("product_id = ?", productID).First(&h).Error; err != nil {
+		if isMissingRecord(err) {
+			return productWebhookView{}, nil
+		}
+		return productWebhookView{}, &webhookError{Status: http.StatusInternalServerError, Code: "DB", Message: err.Error()}
+	}
+	return webhookView(productWebhookEndpoint(h)), nil
+}
+
+func putProductWebhook(db *gorm.DB, productID, kind, rawURL, secret string) (productWebhookView, error) {
+	kind = strings.ToLower(strings.TrimSpace(kind))
+	rawURL, secret = strings.TrimSpace(rawURL), strings.TrimSpace(secret)
+	var h store.ProductWebhook
+	err := db.Where("product_id = ?", productID).First(&h).Error
+	if err != nil && !isMissingRecord(err) {
+		return productWebhookView{}, &webhookError{Status: http.StatusInternalServerError, Code: "DB", Message: err.Error()}
+	}
+	isNew := err != nil
+	if code, msg := validateWebhookInput(kind, rawURL, isNew); code != "" {
+		return productWebhookView{}, &webhookError{Status: http.StatusBadRequest, Code: code, Message: msg}
+	}
+	if isNew {
+		h = store.ProductWebhook{ProductID: productID, NotifiedAt: time.Now()}
+	}
+	if rawURL != "" {
+		h.URL = rawURL
+	}
+	if secret != "" {
+		h.Secret = secret
+	}
+	h.Kind, h.UpdatedAt = kind, time.Now()
+	if err := db.Save(&h).Error; err != nil {
+		return productWebhookView{}, &webhookError{Status: http.StatusInternalServerError, Code: "DB", Message: err.Error()}
+	}
+	return webhookView(productWebhookEndpoint(h)), nil
+}
+
+func deleteProductWebhook(db *gorm.DB, productID string) (productWebhookView, error) {
+	if err := db.Where("product_id = ?", productID).Delete(&store.ProductWebhook{}).Error; err != nil {
+		return productWebhookView{}, &webhookError{Status: http.StatusInternalServerError, Code: "DB", Message: err.Error()}
+	}
+	return productWebhookView{}, nil
+}
+
+func testProductWebhook(ctx context.Context, db *gorm.DB, cfg *config.Config, p store.Product) error {
+	var h store.ProductWebhook
+	if err := db.Where("product_id = ?", p.ID).First(&h).Error; err != nil {
+		if isMissingRecord(err) {
+			return &webhookError{Status: http.StatusNotFound, Code: "NOT_FOUND", Message: "webhook not configured"}
+		}
+		return &webhookError{Status: http.StatusInternalServerError, Code: "DB", Message: err.Error()}
+	}
+	var published []store.Variant
+	if err := db.Where("product_id = ? AND published = ?", p.ID, true).Order("sort_order, created_at").Find(&published).Error; err != nil {
+		return &webhookError{Status: http.StatusInternalServerError, Code: "DB", Message: err.Error()}
+	}
+	variants := make(map[string]store.Variant, len(published))
+	var rels []store.Release
+	for _, v := range published {
+		variants[v.ID] = v
+		var r store.Release
+		if err := db.Where("variant_id = ?", v.ID).Order("created_at desc").First(&r).Error; err == nil {
+			rels = append(rels, r)
+		} else if !isMissingRecord(err) {
+			return &webhookError{Status: http.StatusInternalServerError, Code: "DB", Message: err.Error()}
+		}
+	}
+	if err := sendWebhook(ctx, productWebhookEndpoint(h), buildWebhookPayload(db, cfg, webhookEventTest, p, variants, rels)); err != nil {
+		return &webhookError{Status: http.StatusBadGateway, Code: "WEBHOOK_FAILED", Message: err.Error()}
+	}
+	return nil
+}
+
 func AdminGetAdminWebhook(db *gorm.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		var h store.AdminWebhook
-		if err := db.Where("id = ?", adminDeviceWebhookID).First(&h).Error; err != nil {
-			if isMissingRecord(err) {
-				okJSON(c, http.StatusOK, productWebhookView{})
-				return
-			}
-			errJSON(c, http.StatusInternalServerError, "DB", err.Error())
+		view, err := getAdminWebhook(db)
+		if err != nil {
+			writeWebhookError(c, err)
 			return
 		}
-		okJSON(c, http.StatusOK, webhookView(adminWebhookEndpoint(h)))
+		okJSON(c, http.StatusOK, view)
 	}
 }
 
@@ -694,71 +858,30 @@ func AdminPutAdminWebhook(db *gorm.DB) gin.HandlerFunc {
 			errJSON(c, http.StatusBadRequest, "INVALID_REQUEST", "invalid webhook payload")
 			return
 		}
-		in.URL, in.Secret = strings.TrimSpace(in.URL), strings.TrimSpace(in.Secret)
-		var h store.AdminWebhook
-		err := db.Where("id = ?", adminDeviceWebhookID).First(&h).Error
-		if err != nil && !isMissingRecord(err) {
-			errJSON(c, http.StatusInternalServerError, "DB", err.Error())
+		view, err := putAdminWebhook(db, in.Kind, in.URL, in.Secret)
+		if err != nil {
+			writeWebhookError(c, err)
 			return
 		}
-		isNew := err != nil
-		if code, msg := validateWebhookInput(in.Kind, in.URL, isNew); code != "" {
-			errJSON(c, http.StatusBadRequest, code, msg)
-			return
-		}
-		if isNew {
-			h = store.AdminWebhook{ID: adminDeviceWebhookID}
-		}
-		if in.URL != "" {
-			h.URL = in.URL
-		}
-		if in.Secret != "" {
-			h.Secret = in.Secret
-		}
-		h.Kind, h.UpdatedAt = in.Kind, time.Now()
-		if err := db.Save(&h).Error; err != nil {
-			errJSON(c, http.StatusInternalServerError, "DB", err.Error())
-			return
-		}
-		okJSON(c, http.StatusOK, webhookView(adminWebhookEndpoint(h)))
+		okJSON(c, http.StatusOK, view)
 	}
 }
 
 func AdminDeleteAdminWebhook(db *gorm.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if err := db.Where("id = ?", adminDeviceWebhookID).Delete(&store.AdminWebhook{}).Error; err != nil {
-			errJSON(c, http.StatusInternalServerError, "DB", err.Error())
+		view, err := deleteAdminWebhook(db)
+		if err != nil {
+			writeWebhookError(c, err)
 			return
 		}
-		okJSON(c, http.StatusOK, productWebhookView{})
+		okJSON(c, http.StatusOK, view)
 	}
 }
 
 func AdminTestAdminWebhook(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		var h store.AdminWebhook
-		if err := db.Where("id = ?", adminDeviceWebhookID).First(&h).Error; err != nil {
-			errJSON(c, http.StatusNotFound, "NOT_FOUND", "admin webhook not configured")
-			return
-		}
-		d := publicDomainsForRequest(db, cfg, nil)
-		s, _ := getCachedSettings(db)
-		name := coalesceFirstNonEmpty(strings.TrimSpace(s.Organization), "AOTA")
-		pl := webhookPayload{
-			Event:    webhookEventTest,
-			Product:  webhookProduct{ID: "test", Slug: "test", Name: name, URL: d.Primary + "/admin/#/devices"},
-			Releases: []webhookRelease{},
-			Device: &webhookDevice{
-				ID:        "dev_test",
-				UDID:      "00008140-000000000000TEST",
-				Name:      "测试设备",
-				Model:     "iPhone17,1",
-				OSVersion: "18.2",
-				AdminURL:  d.Primary + "/admin/#/devices",
-			},
-		}
-		if err := sendWebhook(c.Request.Context(), adminWebhookEndpoint(h), pl); err != nil {
-			errJSON(c, http.StatusBadGateway, "WEBHOOK_FAILED", err.Error())
+		if err := testAdminWebhook(c.Request.Context(), db, cfg); err != nil {
+			writeWebhookError(c, err)
 			return
 		}
 		okJSON(c, http.StatusOK, gin.H{"sent": true})
@@ -772,16 +895,12 @@ func AdminGetProductWebhook(db *gorm.DB) gin.HandlerFunc {
 			errJSON(c, http.StatusNotFound, "NOT_FOUND", "product not found")
 			return
 		}
-		var h store.ProductWebhook
-		if err := db.Where("product_id = ?", p.ID).First(&h).Error; err != nil {
-			if isMissingRecord(err) {
-				okJSON(c, http.StatusOK, productWebhookView{})
-				return
-			}
-			errJSON(c, http.StatusInternalServerError, "DB", err.Error())
+		view, err := getProductWebhook(db, p.ID)
+		if err != nil {
+			writeWebhookError(c, err)
 			return
 		}
-		okJSON(c, http.StatusOK, webhookView(productWebhookEndpoint(h)))
+		okJSON(c, http.StatusOK, view)
 	}
 }
 
@@ -804,33 +923,12 @@ func AdminPutProductWebhook(db *gorm.DB) gin.HandlerFunc {
 			errJSON(c, http.StatusBadRequest, "INVALID_REQUEST", "invalid webhook payload")
 			return
 		}
-		in.URL, in.Secret = strings.TrimSpace(in.URL), strings.TrimSpace(in.Secret)
-		var h store.ProductWebhook
-		err = db.Where("product_id = ?", p.ID).First(&h).Error
-		if err != nil && !isMissingRecord(err) {
-			errJSON(c, http.StatusInternalServerError, "DB", err.Error())
+		view, err := putProductWebhook(db, p.ID, in.Kind, in.URL, in.Secret)
+		if err != nil {
+			writeWebhookError(c, err)
 			return
 		}
-		isNew := err != nil
-		if code, msg := validateWebhookInput(in.Kind, in.URL, isNew); code != "" {
-			errJSON(c, http.StatusBadRequest, code, msg)
-			return
-		}
-		if isNew {
-			h = store.ProductWebhook{ProductID: p.ID, NotifiedAt: time.Now()}
-		}
-		if in.URL != "" {
-			h.URL = in.URL
-		}
-		if in.Secret != "" {
-			h.Secret = in.Secret
-		}
-		h.Kind, h.UpdatedAt = in.Kind, time.Now()
-		if err := db.Save(&h).Error; err != nil {
-			errJSON(c, http.StatusInternalServerError, "DB", err.Error())
-			return
-		}
-		okJSON(c, http.StatusOK, webhookView(productWebhookEndpoint(h)))
+		okJSON(c, http.StatusOK, view)
 	}
 }
 
@@ -841,11 +939,12 @@ func AdminDeleteProductWebhook(db *gorm.DB) gin.HandlerFunc {
 			errJSON(c, http.StatusNotFound, "NOT_FOUND", "product not found")
 			return
 		}
-		if err := db.Where("product_id = ?", p.ID).Delete(&store.ProductWebhook{}).Error; err != nil {
-			errJSON(c, http.StatusInternalServerError, "DB", err.Error())
+		view, err := deleteProductWebhook(db, p.ID)
+		if err != nil {
+			writeWebhookError(c, err)
 			return
 		}
-		okJSON(c, http.StatusOK, productWebhookView{})
+		okJSON(c, http.StatusOK, view)
 	}
 }
 
@@ -858,30 +957,8 @@ func AdminTestProductWebhook(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			errJSON(c, http.StatusNotFound, "NOT_FOUND", "product not found")
 			return
 		}
-		var h store.ProductWebhook
-		if err := db.Where("product_id = ?", p.ID).First(&h).Error; err != nil {
-			errJSON(c, http.StatusNotFound, "NOT_FOUND", "webhook not configured")
-			return
-		}
-		var published []store.Variant
-		if err := db.Where("product_id = ? AND published = ?", p.ID, true).Order("sort_order, created_at").Find(&published).Error; err != nil {
-			errJSON(c, http.StatusInternalServerError, "DB", err.Error())
-			return
-		}
-		variants := make(map[string]store.Variant, len(published))
-		var rels []store.Release
-		for _, v := range published {
-			variants[v.ID] = v
-			var r store.Release
-			if err := db.Where("variant_id = ?", v.ID).Order("created_at desc").First(&r).Error; err == nil {
-				rels = append(rels, r)
-			} else if !isMissingRecord(err) {
-				errJSON(c, http.StatusInternalServerError, "DB", err.Error())
-				return
-			}
-		}
-		if err := sendWebhook(c.Request.Context(), productWebhookEndpoint(h), buildWebhookPayload(db, cfg, webhookEventTest, p, variants, rels)); err != nil {
-			errJSON(c, http.StatusBadGateway, "WEBHOOK_FAILED", err.Error())
+		if err := testProductWebhook(c.Request.Context(), db, cfg, p); err != nil {
+			writeWebhookError(c, err)
 			return
 		}
 		okJSON(c, http.StatusOK, gin.H{"sent": true})

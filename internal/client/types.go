@@ -301,3 +301,20 @@ type SystemSettingsUpdate struct {
 	ApplePrivateKey  string   `json:"apple_private_key,omitempty"`
 	AppleTeamID      string   `json:"apple_team_id,omitempty"`
 }
+
+type WebhookConfig struct {
+	Configured bool   `json:"configured"`
+	Kind       string `json:"kind,omitempty"`
+	Host       string `json:"host,omitempty"`
+	SecretSet  bool   `json:"secret_set"`
+}
+
+type WebhookInput struct {
+	Kind   string `json:"kind"`
+	URL    string `json:"url,omitempty"`
+	Secret string `json:"secret,omitempty"`
+}
+
+type WebhookTestResult struct {
+	Sent bool `json:"sent"`
+}
