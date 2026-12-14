@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Modal, useFeedback } from '../components/Feedback'
 import { Icon, PlatformIcon } from '../components/Icon'
-import { CopyButton, EmptyState, QrCodeImage, SegmentedControl, SpecularCard, StatusPill, Tooltip } from '../components/Primitives'
+import { CopyButton, EmptyState, ProductIcon, QrCodeImage, SegmentedControl, SpecularCard, StatusPill, Tooltip } from '../components/Primitives'
 import { glyphColor, iosPlatformLabel, joinClasses, platformLabel, relativeDate } from '../lib/format'
 import { navigate } from '../lib/router'
 import type { AccessMode, ProductSummary } from '../types'
@@ -155,9 +155,7 @@ export function LibraryPage({
               <SpecularCard as="article" className="prod-card stagger-item" style={{ '--i': Math.min(idx, 7) } as React.CSSProperties} key={p.id}>
                 <div className="prod-card-head">
                   <a className="prod-identity" href={`#/products/${p.id}`}>
-                    <span className="prod-icon" style={{ color: glyphColor(p.name) }}>
-                      {p.icon_url ? <img src={p.icon_url} alt={p.name} /> : <span>{p.name.slice(0, 1).toUpperCase()}</span>}
-                    </span>
+                    <ProductIcon src={p.icon_url} name={p.name} className="prod-icon" style={{ color: glyphColor(p.name) }} />
                     <span className="prod-names">
                       <span className="prod-name">{p.name}</span>
                     </span>

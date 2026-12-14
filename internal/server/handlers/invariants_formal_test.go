@@ -224,7 +224,7 @@ func TestFormalFSMProductVariantReleaseLifecycle(t *testing.T) {
 		// UDID profile
 		if vid != "" {
 			wu := httptest.NewRecorder()
-			r.ServeHTTP(wu, httptest.NewRequest(http.MethodGet, "/udid/profile.mobileconfig?variant="+vid, nil))
+			r.ServeHTTP(wu, httptest.NewRequest(http.MethodGet, "/udid/profile.mobileconfig?variant="+vid+"&name=Test%20iPhone", nil))
 			if (!prodPub || !varPub) && wu.Code != http.StatusNotFound {
 				t.Fatalf("%s: unpublished variant UDID profile leaked: %d", step, wu.Code)
 			}
@@ -383,7 +383,7 @@ func TestFormalFSMUDIDEnrollmentSecurity(t *testing.T) {
 
 	// 1. Issue profile -> extracts nonce + pending cookie
 	wp := httptest.NewRecorder()
-	r.ServeHTTP(wp, httptest.NewRequest(http.MethodGet, "/udid/profile.mobileconfig?variant="+v.ID, nil))
+	r.ServeHTTP(wp, httptest.NewRequest(http.MethodGet, "/udid/profile.mobileconfig?variant="+v.ID+"&name=Test%20iPhone", nil))
 	if wp.Code != http.StatusOK {
 		t.Fatalf("profile status=%d", wp.Code)
 	}

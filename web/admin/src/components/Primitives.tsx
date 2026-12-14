@@ -13,6 +13,7 @@ import { CheckDrawIcon, Icon, type IconName } from './Icon'
 import { getLocale, setLocale, type Locale } from '../i18n'
 import { copyText } from '../lib/api'
 import { joinClasses } from '../lib/format'
+import { useIconTone } from '../lib/iconTone'
 import { useTheme, type ThemeMode } from '../lib/theme'
 
 /**
@@ -239,7 +240,106 @@ export function ThemeMenu({ compact = false }: { compact?: boolean }) {
 }
 
 /**
- * Integrated sidebar footer account menu: Language + Appearance (Light/Dark/System) + Sign Out.
+ * Visible sidebar footer preference bar: direct 1-click theme (System/Light/Dark)
+ * and language (中/EN) segmented controls shown directly above the account button,
+ * with a compact stacked icon fallback when the desktop sidebar is collapsed.
+ */
+export function RailPreferences() {
+  const { t, i18n } = useTranslation()
+  const currentLocale: Locale = i18n.language === 'en' ? 'en' : getLocale()
+  const { mode, setMode } = useTheme()
+
+  const themeOptions: Array<{ value: ThemeMode; icon: IconName; label: string }> = [
+    { value: 'system', icon: 'monitor', label: t('common.themeSystem') },
+    { value: 'light', icon: 'sun', label: t('common.themeLight') },
+    { value: 'dark', icon: 'moon', label: t('common.themeDark') },
+  ]
+  const activeTheme = themeOptions.find((o) => o.value === mode) || themeOptions[0]
+  const cycleTheme = () => {
+    const order: ThemeMode[] = ['system', 'light', 'dark']
+    setMode(order[(order.indexOf(mode) + 1) % order.length])
+  }
+  const toggleLocale = () => setLocale(currentLocale === 'en' ? 'zh-CN' : 'en')
+
+  return (
+    <>
+      <div className="rail-prefs">
+        <div className="rail-pref-group rail-pref-group--theme" role="radiogroup" aria-label={t('common.appearance')}>
+          {themeOptions.map((opt) => {
+            const active = mode === opt.value
+            return (
+              <Tooltip key={opt.value} content={opt.label}>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  aria-label={opt.label}
+                  className={joinClasses('rail-pref-btn', active && 'rail-pref-btn--active')}
+                  onClick={() => setMode(opt.value)}
+                >
+                  <Icon name={opt.icon} size={14} />
+                </button>
+              </Tooltip>
+            )
+          })}
+        </div>
+
+        <div className="rail-pref-group rail-pref-group--lang" role="radiogroup" aria-label={t('common.language')}>
+          <Tooltip content={t('common.langZh')}>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={currentLocale === 'zh-CN'}
+              aria-label={t('common.langZh')}
+              className={joinClasses('rail-pref-btn rail-pref-btn--text', currentLocale === 'zh-CN' && 'rail-pref-btn--active')}
+              onClick={() => setLocale('zh-CN')}
+            >
+              中
+            </button>
+          </Tooltip>
+          <Tooltip content={t('common.langEn')}>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={currentLocale === 'en'}
+              aria-label={t('common.langEn')}
+              className={joinClasses('rail-pref-btn rail-pref-btn--text', currentLocale === 'en' && 'rail-pref-btn--active')}
+              onClick={() => setLocale('en')}
+            >
+              EN
+            </button>
+          </Tooltip>
+        </div>
+      </div>
+
+      <div className="rail-prefs-collapsed">
+        <Tooltip content={`${t('common.appearance')}: ${activeTheme.label}`} side="right">
+          <button
+            type="button"
+            className="rail-pref-icon-btn"
+            aria-label={`${t('common.appearance')}: ${activeTheme.label}`}
+            onClick={cycleTheme}
+          >
+            <Icon name={activeTheme.icon} size={15} />
+          </button>
+        </Tooltip>
+        <Tooltip content={currentLocale === 'en' ? t('common.langEn') : t('common.langZh')} side="right">
+          <button
+            type="button"
+            className="rail-pref-icon-btn rail-pref-icon-btn--text"
+            aria-label={t('common.language')}
+            onClick={toggleLocale}
+          >
+            {currentLocale === 'en' ? 'EN' : '中'}
+          </button>
+        </Tooltip>
+      </div>
+    </>
+  )
+}
+
+/**
+ * Sidebar footer account menu: user identity + Sign Out.
  */
 export function AccountMenu({
   displayName, roleLabel, avatarText, onLogout,
@@ -249,9 +349,7 @@ export function AccountMenu({
   avatarText: string
   onLogout: () => void
 }) {
-  const { t, i18n } = useTranslation()
-  const currentLocale: Locale = i18n.language === 'en' ? 'en' : getLocale()
-  const { mode, setMode } = useTheme()
+  const { t } = useTranslation()
 
   return (
     <DropdownMenu.Root>
@@ -272,39 +370,6 @@ export function AccountMenu({
             <span className="account-menu-role">{roleLabel}</span>
           </div>
           <DropdownMenu.Separator className="radix-menu-sep" />
-
-          <DropdownMenu.Label className="radix-menu-label">{t('common.language')}</DropdownMenu.Label>
-          <DropdownMenu.RadioGroup value={currentLocale} onValueChange={(v) => setLocale(v as Locale)}>
-            <DropdownMenu.RadioItem value="zh-CN" className="radix-menu-item">
-              <span className="radix-menu-item-lead"><Icon name="globe" size={14} /><span>{t('common.langZh')}</span></span>
-              <DropdownMenu.ItemIndicator className="radix-menu-check"><Icon name="check" size={14} /></DropdownMenu.ItemIndicator>
-            </DropdownMenu.RadioItem>
-            <DropdownMenu.RadioItem value="en" className="radix-menu-item">
-              <span className="radix-menu-item-lead"><Icon name="globe" size={14} /><span>{t('common.langEn')}</span></span>
-              <DropdownMenu.ItemIndicator className="radix-menu-check"><Icon name="check" size={14} /></DropdownMenu.ItemIndicator>
-            </DropdownMenu.RadioItem>
-          </DropdownMenu.RadioGroup>
-
-          <DropdownMenu.Separator className="radix-menu-sep" />
-
-          <DropdownMenu.Label className="radix-menu-label">{t('common.appearance')}</DropdownMenu.Label>
-          <DropdownMenu.RadioGroup value={mode} onValueChange={(v) => setMode(v as ThemeMode)}>
-            <DropdownMenu.RadioItem value="system" className="radix-menu-item">
-              <span className="radix-menu-item-lead"><Icon name="monitor" size={14} /><span>{t('common.themeSystem')}</span></span>
-              <DropdownMenu.ItemIndicator className="radix-menu-check"><Icon name="check" size={14} /></DropdownMenu.ItemIndicator>
-            </DropdownMenu.RadioItem>
-            <DropdownMenu.RadioItem value="light" className="radix-menu-item">
-              <span className="radix-menu-item-lead"><Icon name="sun" size={14} /><span>{t('common.themeLight')}</span></span>
-              <DropdownMenu.ItemIndicator className="radix-menu-check"><Icon name="check" size={14} /></DropdownMenu.ItemIndicator>
-            </DropdownMenu.RadioItem>
-            <DropdownMenu.RadioItem value="dark" className="radix-menu-item">
-              <span className="radix-menu-item-lead"><Icon name="moon" size={14} /><span>{t('common.themeDark')}</span></span>
-              <DropdownMenu.ItemIndicator className="radix-menu-check"><Icon name="check" size={14} /></DropdownMenu.ItemIndicator>
-            </DropdownMenu.RadioItem>
-          </DropdownMenu.RadioGroup>
-
-          <DropdownMenu.Separator className="radix-menu-sep" />
-
           <DropdownMenu.Item className="radix-menu-item radix-menu-item--danger" onSelect={onLogout}>
             <span className="radix-menu-item-lead"><Icon name="logout" size={14} /><span>{t('nav.logout')}</span></span>
           </DropdownMenu.Item>
@@ -357,14 +422,50 @@ export function ClickToCopyUrl({
   )
 }
 
+/** Product icon tile with automatic light/dark contrast backdrop for transparent artwork. */
+export function ProductIcon({
+  src, name, className = 'prod-icon', style, alt,
+}: {
+  src?: string
+  name: string
+  className?: string
+  style?: CSSProperties
+  alt?: string
+}) {
+  const imgRef = useRef<HTMLImageElement>(null)
+  const { tone, failed, onLoad, onError } = useIconTone(src)
+  const showImg = Boolean(src) && !failed
+
+  useEffect(() => {
+    const el = imgRef.current
+    if (showImg && el?.complete && el.naturalWidth > 0) onLoad(el)
+  }, [showImg, src, onLoad])
+
+  return (
+    <span className={joinClasses(className, showImg && `icon-surface--${tone}`)} style={style}>
+      {showImg ? (
+        <img
+          ref={imgRef}
+          src={src}
+          alt={alt ?? name}
+          onLoad={(e) => onLoad(e.currentTarget)}
+          onError={onError}
+        />
+      ) : (
+        <span>{name.slice(0, 1).toUpperCase()}</span>
+      )}
+    </span>
+  )
+}
+
 /** Accessible Tooltip powered by Radix Tooltip. */
-export function Tooltip({ content, children }: { content: string; children: ReactNode }) {
+export function Tooltip({ content, side, children }: { content: string; side?: 'top' | 'right' | 'bottom' | 'left'; children: ReactNode }) {
   if (!content) return <>{children}</>
   return (
     <TooltipPrimitive.Root>
       <TooltipPrimitive.Trigger asChild>{children}</TooltipPrimitive.Trigger>
       <TooltipPrimitive.Portal>
-        <TooltipPrimitive.Content className="radix-tooltip" sideOffset={6}>
+        <TooltipPrimitive.Content className="radix-tooltip" side={side} sideOffset={6}>
           {content}
         </TooltipPrimitive.Content>
       </TooltipPrimitive.Portal>

@@ -27,6 +27,41 @@ import (
 // iosResignMu runs one background re-signing at a time.
 var iosResignMu sync.Mutex
 
+// resignNotify tracks newly registered iOS devices waiting for a queued
+// auto-resign of a release to complete so the product group can be notified.
+var resignNotify = struct {
+	sync.Mutex
+	pending map[string][]store.IOSDevice
+}{pending: map[string][]store.IOSDevice{}}
+
+func addResignNotifyDevices(releaseID string, devices []store.IOSDevice) {
+	if releaseID == "" || len(devices) == 0 {
+		return
+	}
+	resignNotify.Lock()
+	defer resignNotify.Unlock()
+	cur := resignNotify.pending[releaseID]
+	seen := make(map[string]bool, len(cur))
+	for _, d := range cur {
+		seen[d.ID] = true
+	}
+	for _, d := range devices {
+		if d.ID != "" && !seen[d.ID] {
+			seen[d.ID] = true
+			cur = append(cur, d)
+		}
+	}
+	resignNotify.pending[releaseID] = cur
+}
+
+func takeResignNotifyDevices(releaseID string) []store.IOSDevice {
+	resignNotify.Lock()
+	defer resignNotify.Unlock()
+	devs := resignNotify.pending[releaseID]
+	delete(resignNotify.pending, releaseID)
+	return devs
+}
+
 // releasesMissingDevices returns the newest release of every iOS variant with
 // server-side signing active (explicitly enabled, or default-on when a team
 // iOS identity is configured and not explicitly disabled) whose profile lacks
@@ -92,7 +127,16 @@ func listsUDIDs(provisioned string, udids []string) bool {
 // their testers can install without a new upload. Builds in S3 go to the
 // office cache when there is one (see queueLANResign). It returns how many
 // releases it queued; each result is recorded as a resign or resign_failed event.
-func resignForNewDevices(db *gorm.DB, cfg *config.Config, udids []string) int {
+func resignForNewDevices(db *gorm.DB, cfg *config.Config, devices []store.IOSDevice) int {
+	if len(devices) == 0 {
+		return 0
+	}
+	udids := make([]string, 0, len(devices))
+	for _, d := range devices {
+		if d.UDID != "" {
+			udids = append(udids, d.UDID)
+		}
+	}
 	if len(udids) == 0 {
 		return 0
 	}
@@ -109,6 +153,7 @@ func resignForNewDevices(db *gorm.DB, cfg *config.Config, udids []string) int {
 		return cfg.Server.LANCache.Origin != "" && strings.HasPrefix(r.StoragePath, "s3://")
 	}
 	for _, rel := range rels {
+		addResignNotifyDevices(rel.ID, devices)
 		if toCache(rel) {
 			queueLANResign(db, cfg, rel)
 		}
@@ -116,6 +161,7 @@ func resignForNewDevices(db *gorm.DB, cfg *config.Config, udids []string) int {
 	if !slices.ContainsFunc(rels, func(r store.Release) bool { return !toCache(r) }) {
 		return len(rels)
 	}
+	origRels := rels
 	go func() {
 		iosResignMu.Lock()
 		defer iosResignMu.Unlock()
@@ -125,9 +171,19 @@ func resignForNewDevices(db *gorm.DB, cfg *config.Config, udids []string) int {
 			log.Printf("[resign] find releases: %v", err)
 			return
 		}
+		stillMissing := make(map[string]bool, len(rels))
 		for _, rel := range rels {
+			stillMissing[rel.ID] = true
 			if !toCache(rel) {
-				recordResign(db, rel, resignIOSRelease(context.Background(), db, cfg, rel))
+				recordResign(db, cfg, rel, resignIOSRelease(context.Background(), db, cfg, rel))
+			}
+		}
+		// If a concurrent re-sign already covered these devices, notify for them now.
+		for _, rel := range origRels {
+			if !toCache(rel) && !stillMissing[rel.ID] {
+				if pendingDevs := takeResignNotifyDevices(rel.ID); len(pendingDevs) > 0 {
+					go notifyDevicesReadyAfterResign(db, cfg, rel, pendingDevs)
+				}
 			}
 		}
 	}()
@@ -240,14 +296,18 @@ func AdminResignRelease(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 }
 
 // recordResign records the result of re-signing rel as a resign or
-// resign_failed event.
-func recordResign(db *gorm.DB, rel store.Release, err error) {
+// resign_failed event, and notifies the product webhook if auto-resign
+// succeeded for newly registered device(s).
+func recordResign(db *gorm.DB, cfg *config.Config, rel store.Release, err error) {
 	ev := store.Event{Type: "resign", VariantID: rel.VariantID, ReleaseID: rel.ID}
 	if err != nil {
 		log.Printf("[resign] release %s: %v", rel.ID, err)
 		ev.Type, ev.Extra = "resign_failed", err.Error()
 	}
 	_ = db.Create(&ev).Error
+	if devs := takeResignNotifyDevices(rel.ID); err == nil && len(devs) > 0 {
+		go notifyDevicesReadyAfterResign(db, cfg, rel, devs)
+	}
 }
 
 // resignIOSRelease signs a copy of the stored IPA with the variant's policy,

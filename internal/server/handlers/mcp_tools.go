@@ -142,12 +142,13 @@ type mcpListEventsInput struct {
 }
 
 type mcpListDevicesInput struct {
-	VariantID string `json:"variant_id,omitempty" jsonschema:"Only devices bound to this iOS variant"`
-	Query     string `json:"q,omitempty" jsonschema:"Substring of the UDID, device name, model, or OS version"`
-	From      string `json:"from,omitempty" jsonschema:"Bound on or after YYYY-MM-DD"`
-	To        string `json:"to,omitempty" jsonschema:"Bound on or before YYYY-MM-DD"`
-	Limit     int    `json:"limit,omitempty" jsonschema:"Page size, 1-200 (default 50)"`
-	Offset    int    `json:"offset,omitempty"`
+	VariantID    string `json:"variant_id,omitempty" jsonschema:"Only devices bound to this iOS variant"`
+	Query        string `json:"q,omitempty" jsonschema:"Substring of the UDID, device name, model, or OS version"`
+	From         string `json:"from,omitempty" jsonschema:"Bound on or after YYYY-MM-DD"`
+	To           string `json:"to,omitempty" jsonschema:"Bound on or before YYYY-MM-DD"`
+	Limit        int    `json:"limit,omitempty" jsonschema:"Page size, 1-200 (default 50)"`
+	Offset       int    `json:"offset,omitempty"`
+	Unregistered bool   `json:"unregistered,omitempty" jsonschema:"Only devices awaiting Apple Developer registration"`
 }
 
 const mcpInstructions = `AOTA distributes app builds. Find products with aota_list_products, then read one with aota_inspect_product.
@@ -157,6 +158,9 @@ When the build host can reach the office cache, the CLI publishes through it: th
 lan_only true, office networks can install it, and it becomes public by itself when the cache finishes uploading it
 to S3. Do not upload such a release again.
 Publishing, unpublishing, and deleting change what testers see; do them only when the user asks.
+For UDID intake, poll aota_list_events with type "device.pending" and a recent from/to window, then call
+aota_list_devices with unregistered=true to retrieve the pending records. This is the supported read-only
+discovery path for an agent such as Muse Bot; the server does not assume a vendor-specific push channel.
 Read the aota://skill resource for the complete operating rules.`
 
 const releaseWorkflowPrompt = `Publish a new build of the AOTA product %q%s.
@@ -515,7 +519,7 @@ func (t *mcpProductTools) listDevices(ctx context.Context, _ *mcp.CallToolReques
 	if err != nil {
 		return nil, mcpListOutput{}, err
 	}
-	items, total, err := listIOSDevices(t.db.WithContext(ctx), deviceFilter{VariantID: in.VariantID, Query: in.Query, From: in.From, To: in.To}, limit, offset)
+	items, total, err := listIOSDevices(t.db.WithContext(ctx), deviceFilter{VariantID: in.VariantID, Query: in.Query, From: in.From, To: in.To, Unregistered: in.Unregistered}, limit, offset)
 	if err != nil {
 		return nil, mcpListOutput{}, err
 	}

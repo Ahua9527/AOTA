@@ -166,6 +166,8 @@ export const listIOSVariants = async (): Promise<IOSVariantOption[]> => (await a
 export const renameIOSDevice = (id: string, device_name: string) => jsonReq<{ device_name: string }>(`/admin/api/ios_devices/${enc(id)}`, 'PATCH', { device_name })
 export const listVariants = async (): Promise<VariantOption[]> => (await api<{ items: VariantOption[] }>('/admin/api/variants')).items || []
 export const registerDeviceToApple = (id: string) => jsonReq<{ message?: string; apple_device_id?: string; resigning?: number }>(`/admin/api/devices/${enc(id)}/register-apple`, 'POST')
+export const addIOSDevice = (input: { udid: string; device_name: string; variant_id?: string }) =>
+  jsonReq<{ id: string; apple_device_id?: string; resigning?: number }>('/admin/api/ios_devices', 'POST', input)
 export const registerDevicesBatch = (ids: string[]) => jsonReq<{ success_count: number; fail_count: number; results: BatchRegisterResult[]; resigning?: number }>('/admin/api/devices/register-apple', 'POST', { device_ids: ids })
 
 export interface EventFilters { type?: string; variantID?: string; limit?: number; offset?: number; from?: string; to?: string }
@@ -205,6 +207,10 @@ export const updateSettings = (input: Record<string, unknown>) => jsonReq<System
 export const runBackup = () => jsonReq<BackupResult>('/admin/api/backup/run', 'POST')
 export interface AppleStatus { configured: boolean; connected: boolean; message: string }
 export const getAppleStatus = () => api<AppleStatus>('/admin/api/apple/status')
+export const getAdminWebhook = () => api<ProductWebhook>('/admin/api/admin-webhook')
+export const saveAdminWebhook = (input: { kind: WebhookKind; url?: string; secret?: string }) => jsonReq<ProductWebhook>('/admin/api/admin-webhook', 'PUT', input)
+export const deleteAdminWebhook = () => jsonReq<ProductWebhook>('/admin/api/admin-webhook', 'DELETE')
+export const testAdminWebhook = () => jsonReq<{ sent: boolean }>('/admin/api/admin-webhook/test', 'POST')
 
 export async function copyText(value: string): Promise<boolean> {
   try { if (navigator.clipboard?.writeText) { await navigator.clipboard.writeText(value); return true } } catch {}

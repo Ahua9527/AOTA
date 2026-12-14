@@ -112,6 +112,8 @@ export function MobilePage({
   const [usedLAN, setUsedLAN] = useState(false)
   const [officeOnly, setOfficeOnly] = useState(false)
   const [deviceName, setDeviceName] = useState('')
+  const label = deviceName.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '')
+  const validLabel = label !== '' && [...label].length <= 128 && !/\p{Cc}/u.test(label)
   const lanProbe = useRef<AbortController | null>(null)
   const build = `${variant.id}:${release.id}`
   const [shownBuild, setShownBuild] = useState(build)
@@ -176,12 +178,17 @@ export function MobilePage({
   }
 
   function startProfile() {
+    if (!validLabel) {
+      setPhase('unbound') // Re-downloading after a reload requires a new label.
+      return
+    }
     markProfileStarted(); setPhase('profile')
     const p = new URLSearchParams({ variant: variant.id })
     if (release.id) p.set('release', release.id)
-    if (deviceName.trim()) p.set('name', deviceName.trim())
-    const href = `/udid/profile.mobileconfig?${p.toString()}`
-    track('bind', href); window.location.href = href
+    const path = '/udid/profile.mobileconfig'
+    track('bind', path)
+    p.set('name', label)
+    window.location.href = `${path}?${p.toString()}`
   }
 
   function downloadAndroid(ticket = '') {
@@ -451,22 +458,26 @@ export function MobilePage({
 
           <div className="m-action-area">
             {isIOS && phase === 'unbound' && (!checkingReg || deviceName) ? (
-              <input
-                className="gate-input gate-input--compact"
-                value={deviceName}
-                onChange={(e) => setDeviceName(e.target.value)}
-                maxLength={64}
-                placeholder={t('mobile.deviceNamePlaceholder')}
-                aria-label={t('mobile.deviceNameAria')}
-                autoComplete="off"
-              />
+              <>
+                <input
+                  className="gate-input gate-input--compact"
+                  value={deviceName}
+                  onChange={(e) => setDeviceName(e.target.value)}
+                  required
+                  placeholder={t('mobile.deviceNamePlaceholder')}
+                  aria-label={t('mobile.deviceNameAria')}
+                  aria-invalid={!!deviceName && !validLabel}
+                  autoComplete="off"
+                />
+                {deviceName && !validLabel ? <p className="gate-error" role="alert">{t('mobile.deviceNameInvalid')}</p> : null}
+              </>
             ) : null}
 
             <button
               type="button"
               className={ctaClass}
               onClick={onCta}
-              disabled={probingLAN || checkingReg || (!isAndroid && (phase === 'done' || (phase === 'ready' && !canInstall)))}
+              disabled={probingLAN || checkingReg || (isIOS && phase === 'unbound' && !validLabel) || (!isAndroid && (phase === 'done' || (phase === 'ready' && !canInstall)))}
             >
               {isDone ? <CheckDrawIcon size={18} /> : !probingLAN && !checkingReg && (isAndroid || phase === 'ready') ? <Icon name="download" size={17} /> : null}
               <span>{ctaLabel}</span>

@@ -37,7 +37,7 @@ func (a *App) runDeviceList(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	data, err := c.ListDevices(ctx, client.ListDevicesOptions{VariantID: *variantID, Query: *query, From: *from, To: *to, Limit: *limit, Offset: *offset})
+	data, err := c.ListDevices(ctx, client.ListDevicesOptions{VariantID: *variantID, Query: *query, From: *from, To: *to, Limit: *limit, Offset: *offset, Unregistered: *onlyUnreg})
 	if err != nil {
 		return err
 	}
@@ -48,7 +48,9 @@ func (a *App) runDeviceList(ctx context.Context, args []string) error {
 				f = append(f, d)
 			}
 		}
-		data.Items, data.Total = f, int64(len(f))
+		if len(f) != len(data.Items) {
+			data.Items, data.Total = f, int64(len(f))
+		}
 	}
 	rows := make([][]any, 0, len(data.Items))
 	for _, d := range data.Items {
@@ -78,7 +80,7 @@ func (a *App) runDeviceRegister(ctx context.Context, args []string) error {
 	}
 	ids := append([]string(nil), pos...)
 	if *allUnreg {
-		list, err := c.ListDevices(ctx, client.ListDevicesOptions{VariantID: *variantID, Limit: 1000})
+		list, err := c.ListDevices(ctx, client.ListDevicesOptions{VariantID: *variantID, Unregistered: true, Limit: 1000})
 		if err != nil {
 			return err
 		}

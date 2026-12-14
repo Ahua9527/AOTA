@@ -146,6 +146,13 @@ func intStr(n int) string {
 	return ""
 }
 
+func boolStr(v bool) string {
+	if v {
+		return "true"
+	}
+	return ""
+}
+
 func decodeEnvelope(resp *http.Response, out any) error {
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -478,11 +485,12 @@ func (p *progressWriter) Write(b []byte) (int, error) {
 type ListDevicesOptions struct {
 	VariantID, AppID, Query, From, To string
 	Limit, Offset                     int
+	Unregistered                      bool
 }
 
 func (c *Client) ListDevices(ctx context.Context, o ListDevicesOptions) (*IOSDeviceListData, error) {
 	return doReq[IOSDeviceListData](c, ctx, http.MethodGet, "/admin/api/ios_devices",
-		buildQuery("variant_id", o.VariantID, "app_id", o.AppID, "q", o.Query, "from", o.From, "to", o.To, "limit", intStr(o.Limit), "offset", intStr(o.Offset)), nil)
+		buildQuery("variant_id", o.VariantID, "app_id", o.AppID, "q", o.Query, "from", o.From, "to", o.To, "limit", intStr(o.Limit), "offset", intStr(o.Offset), "unregistered", boolStr(o.Unregistered)), nil)
 }
 func (c *Client) RegisterDevice(ctx context.Context, deviceID string) (map[string]any, error) {
 	var data map[string]any

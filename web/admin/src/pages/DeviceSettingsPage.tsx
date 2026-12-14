@@ -4,16 +4,17 @@ import { Field, Modal, useFeedback } from '../components/Feedback'
 import { Icon } from '../components/Icon'
 import { CopyButton, EmptyState, SegmentedControl, SelectField, SpecularCard, StatusPill, Switch } from '../components/Primitives'
 import {
-  downloadWithToken, getAppleStatus, getSettings, listEvents, listIOSDevices, listIOSVariants, listVariants,
-  registerDevicesBatch, registerDeviceToApple, renameIOSDevice, runBackup, translateApiMessage, updateSettings, type AppleStatus,
+  deleteAdminWebhook, downloadWithToken, getAdminWebhook, getAppleStatus, getSettings, listEvents, listIOSDevices,
+  listIOSVariants, listVariants, registerDeviceToApple, renameIOSDevice, runBackup, addIOSDevice,
+  saveAdminWebhook, testAdminWebhook, translateApiMessage, updateSettings, type AppleStatus,
 } from '../lib/api'
 import { eventTypeLabel, formatDateTime, formatShortDate, joinClasses, platformLabel } from '../lib/format'
 import { SigningPanel } from './Signing'
-import type { EventItem, IOSDevice, IOSVariantOption, SystemSettings, VariantOption } from '../types'
+import type { EventItem, IOSDevice, IOSVariantOption, ProductWebhook, SystemSettings, VariantOption, WebhookKind } from '../types'
 
 export type DeviceSettingsView = 'devices' | 'records' | 'settings' | 'signing'
 
-const EVENT_TYPES = ['visit', 'click', 'download', 'install', 'bind', 'upload', 'resign', 'resign_failed']
+const EVENT_TYPES = ['visit', 'click', 'download', 'install', 'bind', 'upload', 'device.pending', 'resign', 'resign_failed']
 const STAT_META = [
   ['visit', 'records.statVisit', 'eye'],
   ['click', 'records.statClick', 'external'],
@@ -55,16 +56,13 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
   const { t } = useTranslation()
   const { notify } = useFeedback()
   const [devices, setDevices] = useState<IOSDevice[]>([])
-  const [total, setTotal] = useState(0)
   const [variants, setVariants] = useState<IOSVariantOption[]>([])
   const [query, setQuery] = useState('')
   const [variantFilter, setVariantFilter] = useState('')
   const [statusFilter, setStatusFilter] = useState<DeviceFilter>('all')
-  const [selected, setSelected] = useState<Set<string>>(new Set())
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
-  const [notice, setNotice] = useState('')
   const [renaming, setRenaming] = useState<IOSDevice | null>(null)
   const [name, setName] = useState('')
   const [renameError, setRenameError] = useState('')
@@ -77,11 +75,6 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
       const data = await listIOSDevices({ q: query.trim(), variantID: variantFilter })
       const items = data.items || []
       setDevices(items)
-      setTotal(data.total || 0)
-      setSelected((cur) => {
-        const ok = new Set(items.filter((d) => !d.apple_registered).map((d) => d.id))
-        return new Set([...cur].filter((id) => ok.has(id)))
-      })
     } catch (e) {
       setError(e instanceof Error ? e.message : t('common.loadFailed'))
     } finally {
@@ -116,17 +109,18 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
     return devices
   }, [devices, statusFilter])
 
-  const selectable = visible.filter((d) => !d.apple_registered)
-  const allSelected = selectable.length > 0 && selectable.every((d) => selected.has(d.id))
-  const toggle = (id: string) => setSelected((cur) => { const n = new Set(cur); n.has(id) ? n.delete(id) : n.add(id); return n })
   const resigningNote = (n?: number) => (n ? t('devices.resigningNote', { count: n }) : '')
+  const [adding, setAdding] = useState(false)
+  const [addUdid, setAddUdid] = useState('')
+  const [addName, setAddName] = useState('')
+  const [addVariant, setAddVariant] = useState('')
+  const [addError, setAddError] = useState('')
 
   async function registerOne(d: IOSDevice) {
     setBusy(true)
     try {
       const r = await registerDeviceToApple(d.id)
       setDevices((cur) => cur.map((x) => (x.id === d.id ? { ...x, apple_registered: true } : x)))
-      setSelected((cur) => { const n = new Set(cur); n.delete(d.id); return n })
       onChanged?.()
       const base = t('devices.registeredOne', { name: d.device_name || d.udid })
       notify(r.resigning ? `${base}. ${resigningNote(r.resigning)}` : base, 'success')
@@ -137,27 +131,18 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
     }
   }
 
-  async function registerSelected() {
-    const ids = [...selected]; if (!ids.length) return
-    setBusy(true); setNotice('')
+  async function addDevice(e: FormEvent) {
+    e.preventDefault(); if (busy) return
+    const udid = addUdid.trim(); const deviceName = addName.trim()
+    if (!/^(?:[A-Fa-f0-9]{8,16}-[A-Fa-f0-9]{8,32}|[A-Fa-f0-9]{40})$/.test(udid)) { setAddError(t('devices.errUdid')); return }
+    if (!deviceName || [...deviceName].length > 128 || /\p{Cc}/u.test(deviceName)) { setAddError(t('devices.errDeviceNameLen')); return }
+    setBusy(true); setAddError('')
     try {
-      const r = await registerDevicesBatch(ids)
-      const failed = r.results.filter((x) => !x.success).map((x) => x.device_id)
-      setSelected(new Set(failed))
-      setNotice(t('devices.batchSummary', {
-        ok: r.success_count,
-        fail: r.fail_count,
-        retry: failed.length ? t('devices.batchRetryHint') : '',
-        resign: resigningNote(r.resigning),
-      }))
-      notify(failed.length ? t('devices.batchPartialFail', { count: r.fail_count }) : t('devices.batchDone'), failed.length ? 'danger' : 'success')
-      await load()
-      onChanged?.()
-    } catch (e) {
-      notify(e instanceof Error ? e.message : t('devices.batchFailed'), 'danger')
-    } finally {
-      setBusy(false)
-    }
+      const r = await addIOSDevice({ udid, device_name: deviceName, variant_id: addVariant || undefined })
+      notify(r.resigning ? t('devices.added') + '. ' + resigningNote(r.resigning) : t('devices.added'), 'success')
+      setAdding(false); setAddUdid(''); setAddName(''); setAddVariant(''); await load(); onChanged?.()
+    } catch (e) { setAddError(e instanceof Error ? e.message : t('devices.addFailed')) }
+    finally { setBusy(false) }
   }
 
   async function saveName(e: FormEvent) {
@@ -201,9 +186,9 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
             <Icon name="download" size={14} />
             <span>{t('devices.exportCsv')}</span>
           </button>
-          <button type="button" className="btn btn--primary btn--sm cta-sheen" disabled={!selected.size || busy} onClick={() => void registerSelected()}>
-            <Icon name="apple" size={14} />
-            <span>{selected.size ? t('devices.batchRegisterCount', { count: selected.size }) : t('devices.batchRegister')}</span>
+          <button type="button" className="btn btn--primary btn--sm cta-sheen" disabled={busy} onClick={() => { setAddError(''); setAdding(true) }}>
+            <Icon name="plus" size={14} />
+            <span>{t('devices.addDevice')}</span>
           </button>
         </div>
       </header>
@@ -234,20 +219,7 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
         />
       </div>
 
-      {notice ? <div className="callout callout--ready" role="status"><Icon name="check" size={15} /><span>{notice}</span></div> : null}
       {error ? <p className="form-error">{error}</p> : null}
-
-      <div className="list-bar">
-        <label className="check-line check-line--compact">
-          <input
-            type="checkbox"
-            checked={allSelected}
-            onChange={() => setSelected(allSelected ? new Set() : new Set(selectable.map((d) => d.id)))}
-            disabled={!selectable.length}
-          />
-          <span>{t('devices.selectAllPending', { pending: selectable.length, total })}</span>
-        </label>
-      </div>
 
       {loading ? (
         <div className="skeleton-list" />
@@ -258,11 +230,11 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
           {visible.map((d, idx) => (
             <div className="data-row stagger-item" style={{ '--i': Math.min(idx, 7) } as React.CSSProperties} key={d.id}>
               <div className="device-left">
-                <input type="checkbox" checked={selected.has(d.id)} disabled={d.apple_registered} onChange={() => toggle(d.id)} aria-label={d.device_name || d.udid} />
                 <div className="data-row-main">
                   <div className="data-row-title-line">
                     <span className="data-row-title">{d.device_name || d.model_name || t('common.unnamedDevice')}</span>
-                    {d.os_version || d.model ? <span className="mini-tag">{d.os_version || d.model}</span> : null}
+                    {d.model ? <span className="mini-tag">{d.model_name || d.model}</span> : null}
+                    {d.os_version ? <span className="mini-tag">iOS {d.os_version}</span> : null}
                   </div>
                   <div className="udid-line">
                     <code className="udid-code">{d.udid}</code>
@@ -295,6 +267,19 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
               <button type="button" className="btn btn--soft" disabled={busy} onClick={() => setRenaming(null)}>{t('common.cancel')}</button>
               <button type="submit" className="btn btn--primary cta-sheen" disabled={busy || !name.trim()}>{busy ? t('common.saving') : t('common.save')}</button>
             </div>
+          </form>
+        </Modal>
+      ) : null}
+      {adding ? (
+        <Modal title={t('devices.addTitle')} subtitle={t('devices.addSub')} onClose={() => { if (!busy) setAdding(false) }}>
+          <form className="form-stack" onSubmit={addDevice}>
+            <Field label={t('devices.udidLabel')}><input className="input input--mono" value={addUdid} onChange={(e) => setAddUdid(e.target.value)} placeholder="00008140-0011223344556677" required disabled={busy} /></Field>
+            <Field label={t('devices.deviceNameLabel')}><input className="input" value={addName} onChange={(e) => setAddName(e.target.value)} placeholder={t('devices.deviceNamePlaceholder')} required disabled={busy} /></Field>
+            <Field label={t('devices.variantLabel')}>
+              <SelectField value={addVariant} onChange={setAddVariant} options={[{ value: '', label: t('devices.variantOptional') }, ...variantOptions.slice(1)]} ariaLabel={t('devices.variantFilterAria')} />
+            </Field>
+            {addError ? <p className="form-error" role="alert">{addError}</p> : null}
+            <div className="modal-actions"><button type="button" className="btn btn--soft" disabled={busy} onClick={() => setAdding(false)}>{t('common.cancel')}</button><button type="submit" className="btn btn--primary" disabled={busy || !addUdid.trim() || !addName.trim()}>{busy ? t('common.saving') : t('devices.addAndRegister')}</button></div>
           </form>
         </Modal>
       ) : null}
@@ -564,156 +549,284 @@ function SettingsPanel() {
   }
 
   return (
-    <form className="page-stack" onSubmit={save}>
-      <header className="page-header">
-        <div>
-          <h1 className="page-title">{t('settings.title')}</h1>
-          <p className="page-desc">{t('settings.desc')}</p>
+    <div className="page-stack">
+      <form className="page-stack" onSubmit={save}>
+        <header className="page-header">
+          <div>
+            <h1 className="page-title">{t('settings.title')}</h1>
+            <p className="page-desc">{t('settings.desc')}</p>
+          </div>
+          <div className="row-actions">
+            {saveMessage ? <StatusPill tone="ready" label={saveMessage} /> : null}
+            <button type="submit" className="btn btn--primary cta-sheen" disabled={saving}>
+              {saving ? t('common.saving') : t('settings.saveAll')}
+            </button>
+          </div>
+        </header>
+
+        {error ? <div className="callout callout--danger" role="alert"><Icon name="alert" size={15} /><span>{error}</span></div> : null}
+
+        <div className="bento-2">
+          <section className="panel-card">
+            <div className="panel-head">
+              <div>
+                <h2 className="panel-title">{t('settings.orgCardTitle')}</h2>
+                <p className="panel-desc">{t('settings.orgCardDesc')}</p>
+              </div>
+            </div>
+            <div className="form-stack">
+              {([
+                [t('settings.orgNameLabel'), 'organization', t('settings.orgNamePh')],
+                [t('settings.primaryDomainLabel'), 'primaryDomain', 'https://ota.example.com'],
+                [t('settings.downloadDomainLabel'), 'downloadDomain', t('settings.downloadDomainPh')],
+                [t('settings.uploadDomainLabel'), 'uploadDomain', t('settings.uploadDomainPh')],
+              ] as const).map(([l, k, ph]) => (
+                <Field key={k} label={l}>
+                  <input className="input" value={f[k]} onChange={(e) => set(k, e.target.value)} placeholder={ph} />
+                </Field>
+              ))}
+            </div>
+          </section>
+
+          <section className="panel-card">
+            <div className="panel-head">
+              <div>
+                <h2 className="panel-title">{t('settings.storageCardTitle')}</h2>
+                <p className="panel-desc">{t('settings.storageCardDesc')}</p>
+              </div>
+              <StatusPill tone={f.storageType === 's3' ? (flags.s3Configured ? 'ready' : 'warn') : 'muted'} label={f.storageType === 's3' ? t('settings.s3R2') : t('settings.localDisk')} />
+            </div>
+            <div className="form-stack">
+              <SegmentedControl<'local' | 's3'>
+                ariaLabel={t('settings.storageTypeAria')}
+                value={f.storageType}
+                onChange={(st) => set('storageType', st)}
+                options={[
+                  { value: 'local', label: t('settings.localDisk'), icon: <Icon name="hard-drive" size={14} /> },
+                  { value: 's3', label: t('settings.s3R2'), icon: <Icon name="cloud" size={14} /> },
+                ]}
+              />
+              <Field label={t('settings.s3EndpointLabel')}><input className="input input--mono" value={f.s3Endpoint} onChange={(e) => set('s3Endpoint', e.target.value)} placeholder="https://r2.cloudflarestorage.com" /></Field>
+              <Field label={t('settings.s3BucketLabel')}><input className="input input--mono" value={f.s3Bucket} onChange={(e) => set('s3Bucket', e.target.value)} placeholder="aota-releases" /></Field>
+              <div className="field-row">
+                <Field label={t('settings.s3AccessKeyLabel')}>
+                  <input className="input input--mono" value={f.s3AccessKey} onChange={(e) => set('s3AccessKey', e.target.value)} placeholder={flags.s3AccessKeySet ? t('signing.configuredKeep') : 'Access Key ID'} />
+                </Field>
+                <Field label={t('settings.s3SecretKeyLabel')}>
+                  <input className="input" type="password" value={f.s3SecretKey} onChange={(e) => set('s3SecretKey', e.target.value)} placeholder={flags.s3Configured ? t('signing.configuredKeep') : 'Secret Access Key'} autoComplete="new-password" />
+                </Field>
+              </div>
+              <Field label={t('settings.s3PublicUrlLabel')}><input className="input" value={f.s3PublicURL} onChange={(e) => set('s3PublicURL', e.target.value)} placeholder="https://cdn.example.com" /></Field>
+              <p className="hint-line">{f.storageType === 's3' ? t('settings.s3ActiveHint') : t('settings.localActiveHint')}</p>
+            </div>
+          </section>
+
+          <section className="panel-card panel-card--wide">
+            <div className="panel-head">
+              <div>
+                <h2 className="panel-title">{t('settings.appleCardTitle')}</h2>
+                <p className="panel-desc">{t('settings.appleCardDesc')}</p>
+              </div>
+              <StatusPill
+                tone={appleStatus ? (appleStatus.connected ? 'ready' : 'danger') : flags.applePrivateKeySet ? 'signal' : 'muted'}
+                label={appleStatus ? appleStatus.message : flags.applePrivateKeySet ? t('settings.appleConfigured') : t('settings.appleUnconfigured')}
+                beacon={Boolean(appleStatus?.connected)}
+              />
+            </div>
+            <div className="form-stack">
+              <div className="field-row-3">
+                {([
+                  [t('settings.appleKeyIdLabel'), 'appleKeyID', 'ABC123DEF4'],
+                  [t('settings.appleIssuerIdLabel'), 'appleIssuerID', '00000000-0000-0000-0000-000000000000'],
+                  [t('settings.appleTeamIdLabel'), 'appleTeamID', '9X4V7K8M2P'],
+                ] as const).map(([l, k, ph]) => (
+                  <Field key={k} label={l}><input className="input input--mono" value={f[k]} onChange={(e) => set(k, e.target.value)} placeholder={ph} /></Field>
+                ))}
+              </div>
+              <Field label={t('settings.applePrivateKeyLabel')}>
+                <textarea
+                  className="input textarea input--mono"
+                  value={f.applePrivateKey}
+                  onChange={(e) => set('applePrivateKey', e.target.value)}
+                  rows={4}
+                  placeholder={flags.applePrivateKeySet ? t('signing.configuredKeep') : '-----BEGIN PRIVATE KEY-----'}
+                />
+              </Field>
+              <div className="row-actions">
+                <button type="button" className="btn btn--soft btn--sm" onClick={() => void testApple()} disabled={testingApple}>
+                  <Icon name="apple" size={14} />
+                  <span>{testingApple ? t('settings.testingApple') : t('settings.testAppleBtn')}</span>
+                </button>
+              </div>
+            </div>
+          </section>
+
+          <section className="panel-card panel-card--wide">
+            <div className="panel-head">
+              <div>
+                <h2 className="panel-title">{t('settings.backupCardTitle')}</h2>
+                <p className="panel-desc">{t('settings.backupCardDesc')}</p>
+              </div>
+              <button type="button" className="btn btn--soft btn--sm" onClick={() => void backupNow()} disabled={backingUp || !flags.s3Configured}>
+                <Icon name="cloud" size={14} />
+                <span>{backingUp ? t('settings.backingUp') : t('settings.backupNow')}</span>
+              </button>
+            </div>
+            <div className="form-stack">
+              <Switch
+                checked={f.backupEnabled}
+                onChange={(v) => set('backupEnabled', v)}
+                label={t('settings.backupSwitchLabel')}
+                description={t('settings.backupSwitchDesc')}
+              />
+              <div className="field-row">
+                <Field label={t('settings.backupHoursLabel')}><input className="input" type="number" min={1} max={168} value={f.backupHours} onChange={(e) => set('backupHours', e.target.value)} /></Field>
+                <Field label={t('settings.backupKeepLabel')}><input className="input" type="number" min={1} max={365} value={f.backupKeep} onChange={(e) => set('backupKeep', e.target.value)} /></Field>
+              </div>
+              <p className={joinClasses('hint-line tabular', backup.last_backup_error && 'text-danger')}>
+                {backup.last_backup_error
+                  ? t('settings.lastBackupError', { error: backup.last_backup_error })
+                  : backup.last_backup_at
+                    ? t('settings.lastBackupOk', { time: formatDateTime(backup.last_backup_at), key: backup.last_backup_key })
+                    : t('settings.noBackupYet')}
+              </p>
+            </div>
+          </section>
         </div>
-        <div className="row-actions">
-          {saveMessage ? <StatusPill tone="ready" label={saveMessage} /> : null}
+
+        <div className="settings-footer-bar">
+          <span className="muted-text">{saveMessage || t('settings.footerHint')}</span>
           <button type="submit" className="btn btn--primary cta-sheen" disabled={saving}>
             {saving ? t('common.saving') : t('settings.saveAll')}
           </button>
         </div>
-      </header>
+      </form>
 
-      {error ? <div className="callout callout--danger" role="alert"><Icon name="alert" size={15} /><span>{error}</span></div> : null}
+      <AdminWebhookCard />
+    </div>
+  )
+}
 
-      <div className="bento-2">
-        <section className="panel-card">
-          <div className="panel-head">
-            <div>
-              <h2 className="panel-title">{t('settings.orgCardTitle')}</h2>
-              <p className="panel-desc">{t('settings.orgCardDesc')}</p>
-            </div>
-          </div>
-          <div className="form-stack">
-            {([
-              [t('settings.orgNameLabel'), 'organization', t('settings.orgNamePh')],
-              [t('settings.primaryDomainLabel'), 'primaryDomain', 'https://ota.example.com'],
-              [t('settings.downloadDomainLabel'), 'downloadDomain', t('settings.downloadDomainPh')],
-              [t('settings.uploadDomainLabel'), 'uploadDomain', t('settings.uploadDomainPh')],
-            ] as const).map(([l, k, ph]) => (
-              <Field key={k} label={l}>
-                <input className="input" value={f[k]} onChange={(e) => set(k, e.target.value)} placeholder={ph} />
-              </Field>
-            ))}
-          </div>
-        </section>
+function AdminWebhookCard() {
+  const { t } = useTranslation()
+  const { notify, confirm } = useFeedback()
+  const [webhook, setWebhook] = useState<ProductWebhook | null>(null)
+  const [form, setForm] = useState({ kind: 'dingtalk' as WebhookKind, url: '', secret: '' })
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
 
-        <section className="panel-card">
-          <div className="panel-head">
-            <div>
-              <h2 className="panel-title">{t('settings.storageCardTitle')}</h2>
-              <p className="panel-desc">{t('settings.storageCardDesc')}</p>
-            </div>
-            <StatusPill tone={f.storageType === 's3' ? (flags.s3Configured ? 'ready' : 'warn') : 'muted'} label={f.storageType === 's3' ? t('settings.s3R2') : t('settings.localDisk')} />
-          </div>
-          <div className="form-stack">
-            <SegmentedControl<'local' | 's3'>
-              ariaLabel={t('settings.storageTypeAria')}
-              value={f.storageType}
-              onChange={(st) => set('storageType', st)}
-              options={[
-                { value: 'local', label: t('settings.localDisk'), icon: <Icon name="hard-drive" size={14} /> },
-                { value: 's3', label: t('settings.s3R2'), icon: <Icon name="cloud" size={14} /> },
-              ]}
+  useEffect(() => {
+    getAdminWebhook()
+      .then((w) => { setWebhook(w); if (w.kind) setForm((c) => ({ ...c, kind: w.kind as WebhookKind })) })
+      .catch(() => setWebhook(null))
+  }, [])
+
+  const configured = Boolean(webhook?.configured)
+
+  async function save(e: FormEvent) {
+    e.preventDefault(); setError('')
+    if (!configured && !form.url.trim()) { setError(t('workbench.errWebhookUrl')); return }
+    setBusy(true)
+    try {
+      setWebhook(await saveAdminWebhook({ kind: form.kind, url: form.url.trim() || undefined, secret: form.secret.trim() || undefined }))
+      setForm((c) => ({ ...c, url: '', secret: '' }))
+      notify(t('settings.adminWebhookSavedToast'), 'success')
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t('common.saveFailed'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function remove() {
+    if (!await confirm({
+      title: t('settings.adminWebhookDeleteTitle'),
+      message: t('settings.adminWebhookDeleteMsg'),
+      confirmText: t('common.delete'),
+      danger: true,
+    })) return
+    setBusy(true); setError('')
+    try {
+      setWebhook(await deleteAdminWebhook())
+      setForm({ kind: 'dingtalk', url: '', secret: '' })
+      notify(t('settings.adminWebhookDeleteDone'), 'success')
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t('common.deleteFailed'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function test() {
+    setBusy(true); setError('')
+    try {
+      await testAdminWebhook()
+      notify(t('settings.adminWebhookTestSent'), 'success')
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t('workbench.testWebhookFailed'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <section className="panel-card">
+      <div className="panel-head">
+        <div>
+          <h2 className="panel-title">{t('settings.adminWebhookTitle')}</h2>
+          <p className="panel-desc">{t('settings.adminWebhookDesc')}</p>
+        </div>
+        <StatusPill tone={configured ? 'ready' : 'muted'} label={configured ? t('workbench.webhookConfigured', { host: webhook?.host }) : t('workbench.webhookNotConfigured')} />
+      </div>
+
+      <form className="form-stack" onSubmit={save}>
+        <SegmentedControl<WebhookKind>
+          ariaLabel={t('workbench.webhookKindAria')}
+          value={form.kind}
+          onChange={(k) => setForm((c) => ({ ...c, kind: k }))}
+          options={[
+            { value: 'dingtalk', label: t('workbench.webhookKindDingtalk') },
+            { value: 'json', label: t('workbench.webhookKindJson') },
+          ]}
+        />
+        <p className="hint-line">
+          {form.kind === 'dingtalk' ? t('settings.adminWebhookHintDingtalk') : t('settings.adminWebhookHintJson')}
+        </p>
+        <div className="field-row">
+          <Field label={t('workbench.webhookUrlLabel')}>
+            <input
+              className="input input--mono"
+              value={form.url}
+              onChange={(e) => setForm((c) => ({ ...c, url: e.target.value }))}
+              placeholder={configured ? t('workbench.webhookUrlKeep', { host: webhook?.host }) : 'https://oapi.dingtalk.com/robot/send?access_token=…'}
+              autoComplete="off"
             />
-            <Field label={t('settings.s3EndpointLabel')}><input className="input input--mono" value={f.s3Endpoint} onChange={(e) => set('s3Endpoint', e.target.value)} placeholder="https://r2.cloudflarestorage.com" /></Field>
-            <Field label={t('settings.s3BucketLabel')}><input className="input input--mono" value={f.s3Bucket} onChange={(e) => set('s3Bucket', e.target.value)} placeholder="aota-releases" /></Field>
-            <div className="field-row">
-              <Field label={t('settings.s3AccessKeyLabel')}>
-                <input className="input input--mono" value={f.s3AccessKey} onChange={(e) => set('s3AccessKey', e.target.value)} placeholder={flags.s3AccessKeySet ? t('signing.configuredKeep') : 'Access Key ID'} />
-              </Field>
-              <Field label={t('settings.s3SecretKeyLabel')}>
-                <input className="input" type="password" value={f.s3SecretKey} onChange={(e) => set('s3SecretKey', e.target.value)} placeholder={flags.s3Configured ? t('signing.configuredKeep') : 'Secret Access Key'} autoComplete="new-password" />
-              </Field>
-            </div>
-            <Field label={t('settings.s3PublicUrlLabel')}><input className="input" value={f.s3PublicURL} onChange={(e) => set('s3PublicURL', e.target.value)} placeholder="https://cdn.example.com" /></Field>
-            <p className="hint-line">{f.storageType === 's3' ? t('settings.s3ActiveHint') : t('settings.localActiveHint')}</p>
-          </div>
-        </section>
-
-        <section className="panel-card panel-card--wide">
-          <div className="panel-head">
-            <div>
-              <h2 className="panel-title">{t('settings.appleCardTitle')}</h2>
-              <p className="panel-desc">{t('settings.appleCardDesc')}</p>
-            </div>
-            <StatusPill
-              tone={appleStatus ? (appleStatus.connected ? 'ready' : 'danger') : flags.applePrivateKeySet ? 'signal' : 'muted'}
-              label={appleStatus ? appleStatus.message : flags.applePrivateKeySet ? t('settings.appleConfigured') : t('settings.appleUnconfigured')}
-              beacon={Boolean(appleStatus?.connected)}
+          </Field>
+          <Field label={form.kind === 'dingtalk' ? t('workbench.webhookSecretDingtalk') : t('workbench.webhookSecretJson')}>
+            <input
+              className="input input--mono"
+              type="password"
+              value={form.secret}
+              onChange={(e) => setForm((c) => ({ ...c, secret: e.target.value }))}
+              placeholder={webhook?.secret_set ? t('workbench.webhookSecretKeep') : form.kind === 'dingtalk' ? 'SEC…' : t('workbench.webhookSecretNone')}
+              autoComplete="new-password"
             />
-          </div>
-          <div className="form-stack">
-            <div className="field-row-3">
-              {([
-                [t('settings.appleKeyIdLabel'), 'appleKeyID', 'ABC123DEF4'],
-                [t('settings.appleIssuerIdLabel'), 'appleIssuerID', '00000000-0000-0000-0000-000000000000'],
-                [t('settings.appleTeamIdLabel'), 'appleTeamID', '9X4V7K8M2P'],
-              ] as const).map(([l, k, ph]) => (
-                <Field key={k} label={l}><input className="input input--mono" value={f[k]} onChange={(e) => set(k, e.target.value)} placeholder={ph} /></Field>
-              ))}
-            </div>
-            <Field label={t('settings.applePrivateKeyLabel')}>
-              <textarea
-                className="input textarea input--mono"
-                value={f.applePrivateKey}
-                onChange={(e) => set('applePrivateKey', e.target.value)}
-                rows={4}
-                placeholder={flags.applePrivateKeySet ? t('signing.configuredKeep') : '-----BEGIN PRIVATE KEY-----'}
-              />
-            </Field>
-            <div className="row-actions">
-              <button type="button" className="btn btn--soft btn--sm" onClick={() => void testApple()} disabled={testingApple}>
-                <Icon name="apple" size={14} />
-                <span>{testingApple ? t('settings.testingApple') : t('settings.testAppleBtn')}</span>
+          </Field>
+        </div>
+        {error ? <p className="form-error">{error}</p> : null}
+        <div className="row-actions">
+          <button type="submit" className="btn btn--primary btn--sm cta-sheen" disabled={busy}>{busy ? t('common.saving') : t('workbench.saveWebhookBtn')}</button>
+          {configured ? (
+            <>
+              <button type="button" className="btn btn--soft btn--sm" disabled={busy} onClick={() => void test()}>
+                <Icon name="external" size={14} />
+                <span>{t('workbench.testWebhookBtn')}</span>
               </button>
-            </div>
-          </div>
-        </section>
-
-        <section className="panel-card panel-card--wide">
-          <div className="panel-head">
-            <div>
-              <h2 className="panel-title">{t('settings.backupCardTitle')}</h2>
-              <p className="panel-desc">{t('settings.backupCardDesc')}</p>
-            </div>
-            <button type="button" className="btn btn--soft btn--sm" onClick={() => void backupNow()} disabled={backingUp || !flags.s3Configured}>
-              <Icon name="cloud" size={14} />
-              <span>{backingUp ? t('settings.backingUp') : t('settings.backupNow')}</span>
-            </button>
-          </div>
-          <div className="form-stack">
-            <Switch
-              checked={f.backupEnabled}
-              onChange={(v) => set('backupEnabled', v)}
-              label={t('settings.backupSwitchLabel')}
-              description={t('settings.backupSwitchDesc')}
-            />
-            <div className="field-row">
-              <Field label={t('settings.backupHoursLabel')}><input className="input" type="number" min={1} max={168} value={f.backupHours} onChange={(e) => set('backupHours', e.target.value)} /></Field>
-              <Field label={t('settings.backupKeepLabel')}><input className="input" type="number" min={1} max={365} value={f.backupKeep} onChange={(e) => set('backupKeep', e.target.value)} /></Field>
-            </div>
-            <p className={joinClasses('hint-line tabular', backup.last_backup_error && 'text-danger')}>
-              {backup.last_backup_error
-                ? t('settings.lastBackupError', { error: backup.last_backup_error })
-                : backup.last_backup_at
-                  ? t('settings.lastBackupOk', { time: formatDateTime(backup.last_backup_at), key: backup.last_backup_key })
-                  : t('settings.noBackupYet')}
-            </p>
-          </div>
-        </section>
-      </div>
-
-      <div className="settings-footer-bar">
-        <span className="muted-text">{saveMessage || t('settings.footerHint')}</span>
-        <button type="submit" className="btn btn--primary cta-sheen" disabled={saving}>
-          {saving ? t('common.saving') : t('settings.saveAll')}
-        </button>
-      </div>
-    </form>
+              <button type="button" className="btn btn--ghost btn--sm btn--danger-text" disabled={busy} onClick={() => void remove()}>{t('workbench.deleteWebhookBtn')}</button>
+            </>
+          ) : null}
+        </div>
+      </form>
+    </section>
   )
 }

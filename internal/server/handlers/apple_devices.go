@@ -1,8 +1,11 @@
 package handlers
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -12,6 +15,12 @@ import (
 	"github.com/Ahua9527/AOTA/internal/config"
 	"github.com/Ahua9527/AOTA/internal/store"
 )
+
+var manualUDIDPattern = regexp.MustCompile(`(?i)^(?:[a-f0-9]{8,16}-[a-f0-9]{8,32}|[a-f0-9]{40})$`)
+
+func validManualUDID(udid string) bool {
+	return manualUDIDPattern.MatchString(udid)
+}
 
 func getAppleClient(db *gorm.DB) (*apple.Client, error) {
 	s, ok := getCachedSettings(db)
@@ -113,7 +122,7 @@ func RegisterDeviceToApple(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			errJSON(c, http.StatusInternalServerError, "APPLE_REGISTER_FAILED", err.Error())
 			return
 		}
-		okJSON(c, http.StatusOK, gin.H{"message": msg, "apple_device_id": appleID, "resigning": resignForNewDevices(db, cfg, []string{dev.UDID})})
+		okJSON(c, http.StatusOK, gin.H{"message": msg, "apple_device_id": appleID, "resigning": resignForNewDevices(db, cfg, []store.IOSDevice{dev})})
 	}
 }
 
@@ -139,7 +148,7 @@ func BatchRegisterDevicesToApple(db *gorm.DB, cfg *config.Config) gin.HandlerFun
 		}
 		results := make([]map[string]any, 0, len(req.DeviceIDs))
 		okCount, failCount := 0, 0
-		var udids []string
+		var registered []store.IOSDevice
 		for _, id := range req.DeviceIDs {
 			res := map[string]any{"device_id": id}
 			if dev, exists := byID[id]; !exists {
@@ -151,10 +160,95 @@ func BatchRegisterDevicesToApple(db *gorm.DB, cfg *config.Config) gin.HandlerFun
 			} else {
 				res["success"], res["message"], res["apple_device_id"] = true, msg, appleID
 				okCount++
-				udids = append(udids, dev.UDID)
+				registered = append(registered, dev)
 			}
 			results = append(results, res)
 		}
-		okJSON(c, http.StatusOK, gin.H{"success_count": okCount, "fail_count": failCount, "results": results, "resigning": resignForNewDevices(db, cfg, udids)})
+		okJSON(c, http.StatusOK, gin.H{"success_count": okCount, "fail_count": failCount, "results": results, "resigning": resignForNewDevices(db, cfg, registered)})
+	}
+}
+
+// AddIOSDevice creates a device from an administrator-supplied UDID and
+// registers it with Apple immediately. An optional variant creates the same
+// product binding used by profile enrollment, so automatic re-signing and the
+// product notification can target the right install page.
+func AddIOSDevice(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		var req struct {
+			UDID       string `json:"udid"`
+			DeviceName string `json:"device_name"`
+			VariantID  string `json:"variant_id"`
+		}
+		if err := c.ShouldBindJSON(&req); err != nil {
+			errJSON(c, http.StatusBadRequest, "INVALID_REQUEST", "invalid JSON payload")
+			return
+		}
+		req.UDID, req.DeviceName = strings.TrimSpace(req.UDID), strings.TrimSpace(req.DeviceName)
+		if !validManualUDID(req.UDID) {
+			errJSON(c, http.StatusBadRequest, "INVALID_UDID", "UDID must be 40 hex characters or 8-16 hex, hyphen, 8-32 hex")
+			return
+		}
+		if !validDeviceName(req.DeviceName) {
+			errJSON(c, http.StatusBadRequest, "INVALID_DEVICE_NAME", "device name is required and must be 1 to 128 characters")
+			return
+		}
+		var dev store.IOSDevice
+		if err := db.Where("LOWER(ud_id) = LOWER(?)", req.UDID).First(&dev).Error; err == nil {
+			errJSON(c, http.StatusConflict, "DEVICE_EXISTS", "this UDID is already registered in AOTA")
+			return
+		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+			errJSON(c, http.StatusInternalServerError, "DB", "device lookup failed")
+			return
+		}
+		if req.VariantID != "" {
+			var v store.Variant
+			if err := db.Where("id = ? AND platform = ?", req.VariantID, "ios").First(&v).Error; err != nil {
+				errJSON(c, http.StatusBadRequest, "INVALID_VARIANT", "iOS variant not found")
+				return
+			}
+		}
+		client, err := getAppleClient(db)
+		if err != nil {
+			errJSON(c, http.StatusBadRequest, "APPLE_NOT_CONFIGURED", "Apple API not configured: "+err.Error())
+			return
+		}
+		now := time.Now()
+		dev = store.IOSDevice{ID: "dev_" + randHexN(8), UDID: req.UDID, DeviceName: req.DeviceName, VerifiedAt: &now, LastIP: c.ClientIP()}
+		existing, err := client.FindDeviceByUDID(dev.UDID)
+		if err != nil {
+			errJSON(c, http.StatusBadGateway, "APPLE_REGISTER_FAILED", fmt.Sprintf("failed to check device: %v", err))
+			return
+		}
+		var appleID string
+		if existing != nil {
+			appleID = existing.ID
+		} else if created, err := client.RegisterDevice(dev.UDID, safeDeviceName(dev)); err != nil {
+			errJSON(c, http.StatusBadGateway, "APPLE_REGISTER_FAILED", fmt.Sprintf("failed to register device: %v", err))
+			return
+		} else {
+			appleID = created.ID
+		}
+		regAt := time.Now()
+		dev.AppleRegistered = true
+		dev.AppleRegisteredAt = &regAt
+		dev.AppleDeviceID = appleID
+		err = db.Transaction(func(tx *gorm.DB) error {
+			if err := tx.Create(&dev).Error; err != nil {
+				return err
+			}
+			if req.VariantID != "" {
+				b := store.DeviceAppBinding{ID: "bind_" + randHexN(8), UDID: dev.UDID, DeviceID: dev.ID, VariantID: req.VariantID}
+				if err := tx.Create(&b).Error; err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			errJSON(c, http.StatusInternalServerError, "DB", "could not save device")
+			return
+		}
+		resigning := resignForNewDevices(db, cfg, []store.IOSDevice{dev})
+		okJSON(c, http.StatusOK, gin.H{"id": dev.ID, "message": "Device registered successfully", "apple_device_id": appleID, "resigning": resigning})
 	}
 }
