@@ -324,7 +324,7 @@ func doUpload(c *gin.Context, db *gorm.DB, cfg *config.Config, file *multipart.F
 		}
 	}
 	var fail *uploadFailure
-	keepLocal, fail = finishUpload(c.Request.Context(), db, cfg, p, &release, destPath, preHash, preSize, false, c.ClientIP(), c.Request.UserAgent(), nil)
+	keepLocal, _, fail = finishUpload(c.Request.Context(), db, cfg, p, &release, destPath, preHash, preSize, nil, c.ClientIP(), c.Request.UserAgent(), nil)
 	if fail != nil && fail.Code == receiptTaken && answerReplay(c, db, cfg, p) {
 		return
 	}
@@ -335,26 +335,39 @@ func doUpload(c *gin.Context, db *gorm.DB, cfg *config.Config, file *multipart.F
 	okJSON(c, http.StatusCreated, uploadResponse(c, db, cfg, p, release))
 }
 
+// sameS3Target reports whether two endpoint/bucket pairs route to the same S3
+// bucket according to s3client.Target.
+func sameS3Target(epA, bktA, epB, bktB string) bool {
+	if epA == "" || bktA == "" || epB == "" || bktB == "" {
+		return false
+	}
+	targetA, errA := s3client.Target(epA, bktA)
+	targetB, errB := s3client.Target(epB, bktB)
+	return errA == nil && errB == nil && targetA == targetB
+}
+
 // finishUpload signs, hashes and stores a package staged at destPath, then
-// records the release. inS3 means the staged bytes, with hash preHash, are
-// already at the release's S3 key, so they are uploaded again only when
-// signing changed them. onCommit runs inside the release transaction. It
-// returns whether the release keeps its local file.
-func finishUpload(ctx context.Context, db *gorm.DB, cfg *config.Config, p uploadParams, release *store.Release, destPath, preHash string, preSize int64, inS3 bool, ip, ua string, onCommit func(tx *gorm.DB) error) (bool, *uploadFailure) {
+// records the release. When sourceS3 is non-nil, the staged bytes with hash
+// preHash already live at the release's key in sourceS3, so they are uploaded
+// to the current S3 store only when signing changed them or storage switched
+// to a different S3 target. onCommit runs inside the release transaction. It
+// returns whether the release keeps its local file and whether the caller
+// should delete the original object from sourceS3.
+func finishUpload(ctx context.Context, db *gorm.DB, cfg *config.Config, p uploadParams, release *store.Release, destPath, preHash string, preSize int64, sourceS3 *s3client.Client, ip, ua string, onCommit func(tx *gorm.DB) error) (bool, bool, *uploadFailure) {
 	release.StoragePath = filepath.ToSlash(destPath)
 	settings, _ := getCachedSettings(db)
 	signed, notarized, err := prepareSignedRelease(ctx, db, cfg, p.VariantID, p.Platform, destPath, settings)
 	if errors.Is(err, errNotNotarized) {
-		return false, &uploadFailure{http.StatusUnprocessableEntity, "NOT_NOTARIZED", err.Error()}
+		return false, false, &uploadFailure{http.StatusUnprocessableEntity, "NOT_NOTARIZED", err.Error()}
 	}
 	if err != nil {
-		return false, &uploadFailure{http.StatusUnprocessableEntity, "SIGNING_FAILED", err.Error()}
+		return false, false, &uploadFailure{http.StatusUnprocessableEntity, "SIGNING_FAILED", err.Error()}
 	}
 	release.Notarized = notarized
 	if !signed && preHash != "" {
 		release.SHA256, release.SizeBytes = preHash, preSize
 	} else if release.SHA256, release.SizeBytes, err = hashReleaseFile(destPath); err != nil {
-		return false, &uploadFailure{http.StatusInternalServerError, "IO", err.Error()}
+		return false, false, &uploadFailure{http.StatusInternalServerError, "IO", err.Error()}
 	}
 
 	var profile *store.ProvisioningProfile
@@ -366,23 +379,26 @@ func finishUpload(ctx context.Context, db *gorm.DB, cfg *config.Config, p upload
 
 	var uploadedS3, wroteS3 *s3client.Client
 	var uploadedS3Key string
+	sameStore := false
+	settings, _ = getCachedSettings(db)
 	if cfg.Server.PrivateS3 && settings.StorageType == "s3" {
 		if _, err := privateS3Client(settings); err != nil {
-			return false, &uploadFailure{http.StatusServiceUnavailable, "S3", err.Error()}
+			return false, false, &uploadFailure{http.StatusServiceUnavailable, "S3", err.Error()}
 		}
 	}
 	if settings.StorageType == "s3" && settings.S3Endpoint != "" && settings.S3Bucket != "" && settings.S3AccessKey != "" && settings.S3SecretKey != "" {
 		s3c := s3client.NewClient(settings.S3Endpoint, settings.S3Bucket, settings.S3AccessKey, settings.S3SecretKey)
 		s3Key := releaseS3Key(p.ProductID, p.VariantID, release.ID, release.FileName)
-		if !inS3 || release.SHA256 != preHash {
+		sameStore = sourceS3 != nil && sameS3Target(sourceS3.Endpoint(), sourceS3.Bucket(), s3c.Endpoint(), s3c.Bucket())
+		if sourceS3 == nil || !sameStore || release.SHA256 != preHash {
 			f, err := os.Open(destPath)
 			if err != nil {
-				return false, &uploadFailure{http.StatusInternalServerError, "IO", "failed to read file for S3 upload"}
+				return false, false, &uploadFailure{http.StatusInternalServerError, "IO", "failed to read file for S3 upload"}
 			}
 			err = s3c.Upload(ctx, s3Key, f, release.MimeType)
 			f.Close()
 			if err != nil {
-				return false, &uploadFailure{http.StatusInternalServerError, "S3", err.Error()}
+				return false, false, &uploadFailure{http.StatusInternalServerError, "S3", err.Error()}
 			}
 			wroteS3 = s3c
 		}
@@ -397,11 +413,12 @@ func finishUpload(ctx context.Context, db *gorm.DB, cfg *config.Config, p upload
 			deleteAttemptObject(ctx, db, wroteS3, uploadedS3Key)
 		}
 		if errors.Is(err, errReceiptTaken) {
-			return false, &uploadFailure{http.StatusConflict, receiptTaken, err.Error()}
+			return false, false, &uploadFailure{http.StatusConflict, receiptTaken, err.Error()}
 		}
-		return false, &uploadFailure{http.StatusInternalServerError, "DB", err.Error()}
+		return false, false, &uploadFailure{http.StatusInternalServerError, "DB", err.Error()}
 	}
 	keepLocal := uploadedS3 == nil
+	cleanSourceS3 := sourceS3 != nil && (keepLocal || !sameStore)
 
 	if keepLocal {
 		meta := map[string]any{
@@ -416,7 +433,7 @@ func finishUpload(ctx context.Context, db *gorm.DB, cfg *config.Config, p upload
 			log.Printf("[upload] WARN: failed to write meta.json: %v", err)
 		}
 	}
-	return keepLocal, nil
+	return keepLocal, cleanSourceS3, nil
 }
 
 // recordRelease saves a stored release with its profile and receipt, then sets
