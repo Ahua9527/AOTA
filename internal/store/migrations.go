@@ -66,6 +66,9 @@ func AutoMigrate(db *gorm.DB) error {
 	if err := migrateLegacyApps(db); err != nil {
 		return err
 	}
+	if err := importObjectCleanups(db); err != nil {
+		return err
+	}
 	if db.Migrator().HasColumn(&SystemSettings{}, "bundle_id_prefix") {
 		_ = db.Migrator().DropColumn(&SystemSettings{}, "bundle_id_prefix")
 	}
@@ -75,6 +78,45 @@ func AutoMigrate(db *gorm.DB) error {
 			ID: "default", PrimaryDomain: "http://localhost:8000",
 			SecondaryDomains: "[]", Organization: "AOTA Distribution", UpdatedAt: time.Now(),
 		}).Error
+	}
+	return nil
+}
+
+// importObjectCleanups moves the tasks earlier versions queued in
+// object_cleanups without a target into object_cleanup_tasks, where they keep
+// the old behavior. It runs at every start, so tasks queued during a rollback
+// are picked up too. Tasks with a target stay: #43 stored the endpoint without
+// its trailing slashes, and "/gateway//" and "/gateway/" can be different
+// stores, so their route is unknown and deleting them could hit another store.
+func importObjectCleanups(db *gorm.DB) error {
+	if !db.Migrator().HasTable("object_cleanups") {
+		return nil
+	}
+	// Migrator.HasColumn reports an error as "no column", which here would
+	// move #43's targeted tasks, so read the columns directly.
+	var targetColumns int64
+	if err := db.Raw("SELECT COUNT(*) FROM pragma_table_info('object_cleanups') WHERE name IN ('s3_endpoint', 's3_bucket')").Scan(&targetColumns).Error; err != nil {
+		return err
+	}
+	untargeted := "1 = 1"
+	if targetColumns > 0 {
+		untargeted = "COALESCE(s3_endpoint, '') = '' AND COALESCE(s3_bucket, '') = ''"
+	}
+	err := db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec("INSERT OR IGNORE INTO object_cleanup_tasks (object_key, s3_endpoint, s3_bucket, created_at) SELECT object_key, '', '', created_at FROM object_cleanups WHERE " + untargeted).Error; err != nil {
+			return err
+		}
+		return tx.Exec("DELETE FROM object_cleanups WHERE " + untargeted).Error
+	})
+	if err != nil {
+		return err
+	}
+	var kept int64
+	if err := db.Table("object_cleanups").Count(&kept).Error; err != nil {
+		return err
+	}
+	if kept > 0 {
+		log.Printf("[store] %d S3 objects queued for deletion by an earlier version stay in object_cleanups: their original route is unknown, delete them by hand", kept)
 	}
 	return nil
 }

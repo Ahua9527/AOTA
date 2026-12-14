@@ -364,7 +364,7 @@ func finishUpload(ctx context.Context, db *gorm.DB, cfg *config.Config, p upload
 	}
 	iconData := extractUploadIcon(ctx, p, destPath, release.FileExt)
 
-	var uploadedS3 *s3client.Client
+	var uploadedS3, wroteS3 *s3client.Client
 	var uploadedS3Key string
 	if cfg.Server.PrivateS3 && settings.StorageType == "s3" {
 		if _, err := privateS3Client(settings); err != nil {
@@ -384,14 +384,17 @@ func finishUpload(ctx context.Context, db *gorm.DB, cfg *config.Config, p upload
 			if err != nil {
 				return false, &uploadFailure{http.StatusInternalServerError, "S3", err.Error()}
 			}
+			wroteS3 = s3c
 		}
 		uploadedS3, uploadedS3Key, release.StoragePath = s3c, s3Key, "s3://"+s3Key
 	}
 
 	if err := recordRelease(db, p, release, profile, iconData, ip, ua, onCommit); err != nil {
-		// The key belongs to this attempt's release ID alone.
-		if uploadedS3 != nil {
-			deleteAttemptObject(ctx, db, uploadedS3, uploadedS3Key)
+		// The key belongs to this attempt's release ID alone. Bytes that were
+		// already in S3 are deleted by the caller from the store holding them,
+		// which may not be the current one.
+		if wroteS3 != nil {
+			deleteAttemptObject(ctx, db, wroteS3, uploadedS3Key)
 		}
 		if errors.Is(err, errReceiptTaken) {
 			return false, &uploadFailure{http.StatusConflict, receiptTaken, err.Error()}

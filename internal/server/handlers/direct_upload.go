@@ -330,10 +330,6 @@ func processDirectUpload(db *gorm.DB, cfg *config.Config, id string) {
 	deleteAttemptObject(cleanup, db, cloud, s.ObjectKey)
 }
 
-func normalizeS3Endpoint(raw string) string {
-	return strings.TrimRight(strings.TrimSpace(raw), "/")
-}
-
 func cleanupS3Client(cfg *config.Config, s store.SystemSettings) (*s3client.Client, error) {
 	if s.S3Endpoint == "" || s.S3Bucket == "" || s.S3AccessKey == "" || s.S3SecretKey == "" {
 		return nil, errors.New("S3 storage is not configured")
@@ -345,9 +341,9 @@ func cleanupS3Client(cfg *config.Config, s store.SystemSettings) (*s3client.Clie
 }
 
 // deleteAttemptObject deletes an S3 object that only an upload attempt
-// without a recorded release uses. When that fails, the key and its original
-// S3 endpoint and bucket are kept so retryObjectCleanups deletes it only from
-// the store it was uploaded to.
+// without a recorded release uses from cloud, the store that holds it. When
+// that fails, the key and cloud's endpoint and bucket are kept so
+// retryObjectCleanups deletes it only from that store.
 func deleteAttemptObject(ctx context.Context, db *gorm.DB, cloud *s3client.Client, key string) {
 	err := cloud.Delete(ctx, key)
 	if err == nil {
@@ -356,8 +352,8 @@ func deleteAttemptObject(ctx context.Context, db *gorm.DB, cloud *s3client.Clien
 	log.Printf("[upload] delete %s: %v; will retry", key, err)
 	item := store.ObjectCleanup{
 		ObjectKey:  key,
-		S3Endpoint: normalizeS3Endpoint(cloud.Endpoint()),
-		S3Bucket:   strings.TrimSpace(cloud.Bucket()),
+		S3Endpoint: cloud.Endpoint(),
+		S3Bucket:   cloud.Bucket(),
 		CreatedAt:  time.Now(),
 	}
 	if err := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&item).Error; err != nil {
@@ -365,10 +361,10 @@ func deleteAttemptObject(ctx context.Context, db *gorm.DB, cloud *s3client.Clien
 	}
 }
 
-// retryObjectCleanups deletes the objects deleteAttemptObject could not,
-// matching each task against its recorded S3 endpoint and bucket so a storage
-// switch never deletes from a different store. Tasks whose original target is
-// unreachable stay queued.
+// retryObjectCleanups deletes the objects deleteAttemptObject could not. A task
+// runs only when its recorded endpoint and bucket reach the same S3 target as
+// the current settings (see s3client.Target), so a storage switch never
+// deletes from a different store. The other tasks stay queued.
 func retryObjectCleanups(db *gorm.DB, cfg *config.Config) {
 	var items []store.ObjectCleanup
 	if err := db.Find(&items).Error; err != nil || len(items) == 0 {
@@ -380,26 +376,27 @@ func retryObjectCleanups(db *gorm.DB, cfg *config.Config) {
 		log.Printf("[upload] %d objects wait for deletion: %v", len(items), err)
 		return
 	}
-	curEndpoint := normalizeS3Endpoint(settings.S3Endpoint)
-	curBucket := strings.TrimSpace(settings.S3Bucket)
+	current, err := s3client.Target(cloud.Endpoint(), cloud.Bucket())
+	if err != nil {
+		log.Printf("[upload] %d objects wait for deletion: %v", len(items), err)
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	for _, item := range items {
-		targetEndpoint := normalizeS3Endpoint(item.S3Endpoint)
-		targetBucket := strings.TrimSpace(item.S3Bucket)
-		if targetEndpoint == "" && targetBucket == "" {
+		if item.S3Endpoint == "" && item.S3Bucket == "" {
 			if settings.StorageType != "s3" {
 				continue
 			}
-		} else if targetEndpoint != curEndpoint || targetBucket != curBucket {
-			log.Printf("[upload] skip cleanup %s: target %s/%s differs from current %s/%s; keeping task", item.ObjectKey, targetEndpoint, targetBucket, curEndpoint, curBucket)
+		} else if target, err := s3client.Target(item.S3Endpoint, item.S3Bucket); err != nil || target != current {
+			log.Printf("[upload] skip cleanup %s: target %s/%s is not the current store %s; keeping task", item.ObjectKey, item.S3Endpoint, item.S3Bucket, current)
 			continue
 		}
 		if err := cloud.Delete(ctx, item.ObjectKey); err != nil {
 			log.Printf("[upload] delete %s: %v; will retry", item.ObjectKey, err)
 			continue
 		}
-		if err := db.Delete(&store.ObjectCleanup{}, "object_key = ?", item.ObjectKey).Error; err != nil {
+		if err := db.Delete(&store.ObjectCleanup{}, "object_key = ? AND s3_endpoint = ? AND s3_bucket = ?", item.ObjectKey, item.S3Endpoint, item.S3Bucket).Error; err != nil {
 			log.Printf("[upload] forget deleted %s: %v", item.ObjectKey, err)
 		}
 	}
