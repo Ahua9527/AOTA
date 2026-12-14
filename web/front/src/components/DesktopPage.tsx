@@ -56,7 +56,7 @@ function SpecularPlatCard({ children, className, index }: { children: ReactNode;
 }
 
 function MobileCard({
-  platform, title, badge, sizeText, danger, req, action, qr, qrAlt, scanLabel, zoomHint, onZoomQr, index,
+  platform, title, badge, sizeText, danger, req, action, qr, qrAlt, scanLabel, zoomHint, onZoomQr, showQr = true, index,
 }: {
   platform: 'ios' | 'android'
   title: string
@@ -70,6 +70,7 @@ function MobileCard({
   scanLabel: string
   zoomHint: string
   onZoomQr?: () => void
+  showQr?: boolean
   index: number
 }) {
   return (
@@ -87,10 +88,12 @@ function MobileCard({
           <p className="mob-req">{req}</p>
           {action}
         </div>
-        <button type="button" className="mob-qr mob-qr--btn" onClick={onZoomQr} title={zoomHint} aria-label={zoomHint}>
-          {qr ? <img src={qr} width={104} height={104} alt={qrAlt} /> : null}
-          <span className="mob-qr-cap">{scanLabel}</span>
-        </button>
+        {showQr ? (
+          <button type="button" className="mob-qr mob-qr--btn" onClick={onZoomQr} title={zoomHint} aria-label={zoomHint}>
+            {qr ? <img src={qr} width={104} height={104} alt={qrAlt} /> : null}
+            <span className="mob-qr-cap">{scanLabel}</span>
+          </button>
+        ) : null}
       </div>
     </SpecularPlatCard>
   )
@@ -202,10 +205,163 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
   const recDesktopOfficeOnly = Boolean(recDesktopRel?.uploading && recDesktopKey && officeOnly === recDesktopKey)
 
   const iosCopyKey = iosRel ? `ios:${iosRel.id}` : ''
+  const iosExpired = isProfileExpired(iosRel?.provisioning_profile)
   const androidKey = androidVariant ? downloadKey(androidVariant, androidRel) : ''
   const androidDone = Boolean(androidKey) && downloaded === androidKey
   const androidOfficeOnly = Boolean(androidRel?.uploading && androidKey && officeOnly === androidKey)
   const desktopGroups = DESKTOP_PLATFORMS.map((p) => [p, variants.filter((v) => v.platform === p)] as const).filter(([, vs]) => vs.length > 0)
+  const isMobileClient = client.ios || client.android
+
+  const renderIosCard = (index: number) => (iosVariant ? (
+    <MobileCard
+      key="ios"
+      platform="ios"
+      index={index}
+      title={iosPlatformLabel(iosRel?.device_family)}
+      badge={client.ios ? t('desktop.yourOS') : undefined}
+      danger={iosExpired}
+      sizeText={iosExpired ? t('desktop.profileExpired') : releaseSize(iosRel)}
+      req={[
+        requirementsLabel('ios', iosVariant.min_os, iosRel?.min_os, iosRel?.provisioning_profile, undefined, iosRel?.device_family),
+        releaseLabel(iosRel),
+      ].filter(Boolean).join(' · ')}
+      qr={iosQr}
+      qrAlt={t('desktop.iosQrAlt')}
+      scanLabel={t('desktop.scanToInstall')}
+      zoomHint={t('desktop.zoomQrHint')}
+      showQr={!client.ios}
+      onZoomQr={() => iosQr && setZoomQr({ title: `${data.product.name} · ${iosPlatformLabel(iosRel?.device_family)}`, url: iosUrl, qr: iosQr })}
+      action={
+        client.ios ? (
+          iosRel && !iosExpired ? (
+            <a className="mob-pill mob-pill--rec cta-sheen" href={iosUrl} onClick={() => track(iosVariant, iosRel, iosUrl)}>
+              <Icon name="download" size={14} />
+              <span>{t('desktop.installNow')}</span>
+            </a>
+          ) : (
+            <button type="button" className="mob-pill" disabled>
+              <Icon name="alert" size={14} />
+              <span>{t('desktop.profileExpired')}</span>
+            </button>
+          )
+        ) : (
+          <button
+            type="button"
+            className={joinClasses('mob-pill', Boolean(iosCopyKey) && copiedKey === iosCopyKey && 'mob-pill--done')}
+            disabled={!iosRel || iosExpired}
+            onClick={async () => {
+              if (iosUrl && iosCopyKey && (await copyText(iosUrl))) {
+                setCopiedKey(iosCopyKey)
+                track(iosVariant, iosRel, iosUrl)
+              }
+            }}
+          >
+            {Boolean(iosCopyKey) && copiedKey === iosCopyKey ? <CheckDrawIcon size={14} /> : <Icon name="copy" size={14} />}
+            <span>{Boolean(iosCopyKey) && copiedKey === iosCopyKey ? t('desktop.copiedLink') : t('desktop.copyInstallLink')}</span>
+          </button>
+        )
+      }
+    />
+  ) : null)
+
+  const renderAndroidCard = (index: number) => (androidVariant ? (
+    <MobileCard
+      key="android"
+      platform="android"
+      index={index}
+      title="Android"
+      badge={client.android ? t('desktop.yourOS') : undefined}
+      sizeText={releaseSize(androidRel)}
+      req={[
+        requirementsLabel('android', androidVariant.min_os, androidRel?.min_os, undefined, androidVariant.arch),
+        releaseLabel(androidRel),
+      ].filter(Boolean).join(' · ')}
+      qr={androidQr}
+      qrAlt={t('desktop.androidQrAlt')}
+      scanLabel={t('desktop.scanToInstall')}
+      zoomHint={t('desktop.zoomQrHint')}
+      showQr={!client.android}
+      onZoomQr={() => androidQr && setZoomQr({ title: `${data.product.name} · Android`, url: androidUrl, qr: androidQr })}
+      action={
+        <button
+          type="button"
+          disabled={probingKey === androidKey}
+          className={joinClasses('mob-pill', androidDone ? 'mob-pill--done' : client.android && 'mob-pill--rec cta-sheen')}
+          onClick={() => void download(androidVariant, androidRel, androidKey)}
+        >
+          {androidDone ? <CheckDrawIcon size={14} /> : <Icon name="download" size={14} />}
+          <span>
+            {probingKey === androidKey
+              ? t('desktop.probingRoute')
+              : androidDone
+                ? (lanAttempt === androidRel?.id ? t('desktop.switchPublicDownload') : t('desktop.startedDownload'))
+                : androidOfficeOnly
+                  ? t('desktop.uploadingOfficeOnly')
+                  : t('desktop.downloadApk')}
+          </span>
+        </button>
+      }
+    />
+  ) : null)
+
+  const mobileSection = iosVariant || androidVariant ? (
+    <div className="grid-2">
+      {client.android
+        ? [renderAndroidCard(isMobileClient ? 0 : desktopGroups.length), renderIosCard(isMobileClient ? 1 : desktopGroups.length + 1)]
+        : [renderIosCard(isMobileClient ? 0 : desktopGroups.length), renderAndroidCard(isMobileClient ? 1 : desktopGroups.length + 1)]}
+    </div>
+  ) : null
+
+  const desktopSection = desktopGroups.length > 0 ? (
+    <div className="grid-3">
+      {desktopGroups.map(([platform, pvs], idx) => {
+        const rec = client.platform === platform ? pvs.find((v) => variantMatchesArch(v, client.arch)) || pvs[0] : null
+        const firstRel = selectedRelease(pvs[0], active)
+        return (
+          <SpecularPlatCard key={platform} index={isMobileClient ? idx + 2 : idx}>
+            <div className="plat-head">
+              <div className="plat-title-group">
+                <span className="plat-os-icon"><PlatformIcon platform={platform} size={18} /></span>
+                <h2 className="plat-title">{platformLabel(platform)}</h2>
+              </div>
+              {client.platform === platform ? <span className="your-os">{t('desktop.yourOS')}</span> : null}
+            </div>
+            <p className="plat-req">{requirementsLabel(platform, pvs[0].min_os, firstRel?.min_os, undefined, pvs[0].arch)}</p>
+            <div className="dl-list">
+              {pvs.map((v) => {
+                const rel = selectedRelease(v, active)
+                const key = downloadKey(v, rel)
+                const done = Boolean(key) && downloaded === key
+                const showOfficeOnly = Boolean(rel?.uploading && key && officeOnly === key)
+                const probing = probingKey === key
+                return (
+                  <button
+                    key={v.id}
+                    type="button"
+                    disabled={probing}
+                    onClick={() => void download(v, rel, key)}
+                    className={joinClasses('dl-btn', done && 'dl-btn--done', !done && rec?.id === v.id && 'dl-btn--rec cta-sheen')}
+                  >
+                    <span className="dl-left">
+                      {done ? <CheckDrawIcon size={15} /> : <Icon name="download" size={15} />}
+                      <span className="dl-label-wrap">
+                        <span>{downloadNameLabel(platform, v)}</span>
+                        <span className="dl-ext">{[extLabel(v, rel), releaseLabel(rel)].filter(Boolean).join(' · ')}</span>
+                        {rel?.notarized ? <span className="dl-ext">{t('desktop.notarized')}</span> : null}
+                      </span>
+                    </span>
+                    <span className="dl-size">
+                      {probing ? t('desktop.probingShort') : done ? (lanAttempt === rel?.id ? t('desktop.switchPublicShort') : t('desktop.startedShort')) : showOfficeOnly ? t('desktop.officeOnlyShort') : releaseSize(rel)}
+                    </span>
+                  </button>
+                )
+              })}
+            </div>
+          </SpecularPlatCard>
+        )
+      })}
+    </div>
+  ) : null
 
   return (
     <div className="d-page">
@@ -268,144 +424,60 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
                 ) : null}
               </button>
             </div>
+          ) : client.ios && iosVariant && iosRel && !iosExpired ? (
+            <div className="d-hero-cta">
+              <a
+                className="hero-dl-btn cta-sheen"
+                href={iosUrl}
+                onClick={() => track(iosVariant, iosRel, iosUrl)}
+              >
+                <PlatformIcon platform="ios" size={17} />
+                <span>{t('desktop.installFor', { platform: iosPlatformLabel(iosRel.device_family) })}</span>
+                <span className="hero-dl-meta">
+                  {[extLabel(iosVariant, iosRel), releaseSize(iosRel)].filter(Boolean).join(' · ')}
+                </span>
+              </a>
+            </div>
+          ) : client.android && androidVariant && androidRel ? (
+            <div className="d-hero-cta">
+              <button
+                type="button"
+                className={joinClasses('hero-dl-btn cta-sheen', androidDone && 'hero-dl-btn--done')}
+                disabled={probingKey === androidKey}
+                onClick={() => void download(androidVariant, androidRel, androidKey)}
+              >
+                {androidDone ? <CheckDrawIcon size={17} /> : <PlatformIcon platform="android" size={17} />}
+                <span>
+                  {probingKey === androidKey
+                    ? t('desktop.probingFastest')
+                    : androidDone
+                      ? (lanAttempt === androidRel.id ? t('desktop.startedSwitchPublic') : t('desktop.startedDownload'))
+                      : androidOfficeOnly
+                        ? t('desktop.officeOnlyHero')
+                        : t('desktop.downloadPlatform', { platform: 'Android' })}
+                </span>
+                {!androidDone && !androidOfficeOnly && probingKey !== androidKey ? (
+                  <span className="hero-dl-meta">
+                    {[extLabel(androidVariant, androidRel), releaseSize(androidRel)].filter(Boolean).join(' · ')}
+                  </span>
+                ) : null}
+              </button>
+            </div>
           ) : null}
         </section>
 
         <section className="platforms" aria-label={t('desktop.allPlatformsAria')}>
-          {desktopGroups.length > 0 ? (
-            <div className="grid-3">
-              {desktopGroups.map(([platform, pvs], idx) => {
-                const rec = client.platform === platform ? pvs.find((v) => variantMatchesArch(v, client.arch)) || pvs[0] : null
-                const firstRel = selectedRelease(pvs[0], active)
-                return (
-                  <SpecularPlatCard key={platform} index={idx}>
-                    <div className="plat-head">
-                      <div className="plat-title-group">
-                        <span className="plat-os-icon"><PlatformIcon platform={platform} size={18} /></span>
-                        <h2 className="plat-title">{platformLabel(platform)}</h2>
-                      </div>
-                      {client.platform === platform ? <span className="your-os">{t('desktop.yourOS')}</span> : null}
-                    </div>
-                    <p className="plat-req">{requirementsLabel(platform, pvs[0].min_os, firstRel?.min_os, undefined, pvs[0].arch)}</p>
-                    <div className="dl-list">
-                      {pvs.map((v) => {
-                        const rel = selectedRelease(v, active)
-                        const key = downloadKey(v, rel)
-                        const done = Boolean(key) && downloaded === key
-                        const showOfficeOnly = Boolean(rel?.uploading && key && officeOnly === key)
-                        const probing = probingKey === key
-                        return (
-                          <button
-                            key={v.id}
-                            type="button"
-                            disabled={probing}
-                            onClick={() => void download(v, rel, key)}
-                            className={joinClasses('dl-btn', done && 'dl-btn--done', !done && rec?.id === v.id && 'dl-btn--rec cta-sheen')}
-                          >
-                            <span className="dl-left">
-                              {done ? <CheckDrawIcon size={15} /> : <Icon name="download" size={15} />}
-                              <span className="dl-label-wrap">
-                                <span>{downloadNameLabel(platform, v)}</span>
-                                <span className="dl-ext">{[extLabel(v, rel), releaseLabel(rel)].filter(Boolean).join(' · ')}</span>
-                                {rel?.notarized ? <span className="dl-ext">{t('desktop.notarized')}</span> : null}
-                              </span>
-                            </span>
-                            <span className="dl-size">
-                              {probing ? t('desktop.probingShort') : done ? (lanAttempt === rel?.id ? t('desktop.switchPublicShort') : t('desktop.startedShort')) : showOfficeOnly ? t('desktop.officeOnlyShort') : releaseSize(rel)}
-                            </span>
-                          </button>
-                        )
-                      })}
-                    </div>
-                  </SpecularPlatCard>
-                )
-              })}
-            </div>
-          ) : null}
-
-          {iosVariant || androidVariant ? (
-            <div className="grid-2">
-              {iosVariant ? (
-                <MobileCard
-                  platform="ios"
-                  index={desktopGroups.length}
-                  title={iosPlatformLabel(iosRel?.device_family)}
-                  badge={client.ipad && iosRel ? t('desktop.recommended') : undefined}
-                  danger={isProfileExpired(iosRel?.provisioning_profile)}
-                  sizeText={isProfileExpired(iosRel?.provisioning_profile) ? t('desktop.profileExpired') : releaseSize(iosRel)}
-                  req={[
-                    requirementsLabel('ios', iosVariant.min_os, iosRel?.min_os, iosRel?.provisioning_profile, undefined, iosRel?.device_family),
-                    releaseLabel(iosRel),
-                  ].filter(Boolean).join(' · ')}
-                  qr={iosQr}
-                  qrAlt={t('desktop.iosQrAlt')}
-                  scanLabel={t('desktop.scanToInstall')}
-                  zoomHint={t('desktop.zoomQrHint')}
-                  onZoomQr={() => iosQr && setZoomQr({ title: `${data.product.name} · ${iosPlatformLabel(iosRel?.device_family)}`, url: iosUrl, qr: iosQr })}
-                  action={
-                    client.ipad && iosRel ? (
-                      <a className="mob-pill mob-pill--rec cta-sheen" href={iosUrl} onClick={() => track(iosVariant, iosRel, iosUrl)}>
-                        <Icon name="download" size={14} />
-                        <span>{t('desktop.installNow')}</span>
-                      </a>
-                    ) : (
-                      <button
-                        type="button"
-                        className={joinClasses('mob-pill', Boolean(iosCopyKey) && copiedKey === iosCopyKey && 'mob-pill--done')}
-                        disabled={!iosRel || isProfileExpired(iosRel.provisioning_profile)}
-                        onClick={async () => {
-                          if (iosUrl && iosCopyKey && (await copyText(iosUrl))) {
-                            setCopiedKey(iosCopyKey)
-                            track(iosVariant, iosRel, iosUrl)
-                          }
-                        }}
-                      >
-                        {Boolean(iosCopyKey) && copiedKey === iosCopyKey ? <CheckDrawIcon size={14} /> : <Icon name="copy" size={14} />}
-                        <span>{Boolean(iosCopyKey) && copiedKey === iosCopyKey ? t('desktop.copiedLink') : t('desktop.copyInstallLink')}</span>
-                      </button>
-                    )
-                  }
-                />
-              ) : null}
-
-              {androidVariant ? (
-                <MobileCard
-                  platform="android"
-                  index={desktopGroups.length + 1}
-                  title="Android"
-                  sizeText={releaseSize(androidRel)}
-                  req={[
-                    requirementsLabel('android', androidVariant.min_os, androidRel?.min_os, undefined, androidVariant.arch),
-                    releaseLabel(androidRel),
-                  ].filter(Boolean).join(' · ')}
-                  qr={androidQr}
-                  qrAlt={t('desktop.androidQrAlt')}
-                  scanLabel={t('desktop.scanToInstall')}
-                  zoomHint={t('desktop.zoomQrHint')}
-                  onZoomQr={() => androidQr && setZoomQr({ title: `${data.product.name} · Android`, url: androidUrl, qr: androidQr })}
-                  action={
-                    <button
-                      type="button"
-                      disabled={probingKey === androidKey}
-                      className={joinClasses('mob-pill', androidDone && 'mob-pill--done')}
-                      onClick={() => void download(androidVariant, androidRel, androidKey)}
-                    >
-                      {androidDone ? <CheckDrawIcon size={14} /> : <Icon name="download" size={14} />}
-                      <span>
-                        {probingKey === androidKey
-                          ? t('desktop.probingRoute')
-                          : androidDone
-                            ? (lanAttempt === androidRel?.id ? t('desktop.switchPublicDownload') : t('desktop.startedDownload'))
-                            : androidOfficeOnly
-                              ? t('desktop.uploadingOfficeOnly')
-                              : t('desktop.downloadApk')}
-                      </span>
-                    </button>
-                  }
-                />
-              ) : null}
-            </div>
-          ) : null}
+          {isMobileClient ? (
+            <>
+              {mobileSection}
+              {desktopSection}
+            </>
+          ) : (
+            <>
+              {desktopSection}
+              {mobileSection}
+            </>
+          )}
         </section>
 
         <section className="bottom-grid" aria-label={t('desktop.notesHistoryAria')}>

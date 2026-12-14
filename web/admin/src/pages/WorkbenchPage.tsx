@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type
 import { useTranslation } from 'react-i18next'
 import { Field, Modal, useFeedback } from '../components/Feedback'
 import { Icon, PlatformIcon } from '../components/Icon'
-import { ClickToCopyUrl, CopyButton, EmptyState, QrCodeImage, SegmentedControl, SelectField, SpecularCard, StatusPill, Switch, Tooltip, type SelectOption } from '../components/Primitives'
+import { ClickToCopyUrl, CopyButton, EmptyState, ProductIcon, QrCodeImage, SegmentedControl, SelectField, SpecularCard, StatusPill, Switch, Tooltip, type SelectOption } from '../components/Primitives'
 import {
   copyText, createShareLink, createVariant, deleteProduct, deleteProductWebhook, deleteRelease, deleteShareLink,
   deleteVariant, getProduct, getProductWebhook, getVariantSigning, listShareLinks, parseApp, resignRelease,
@@ -211,9 +211,7 @@ export function WorkbenchPage({ productID, isAdmin, onChanged }: { productID: st
       <SpecularCard className="wb-hero">
         <div className="wb-hero-main">
           <div className="wb-identity">
-            <span className="prod-icon prod-icon--xl">
-              {product.icon_url ? <img src={product.icon_url} alt={product.name} /> : <span>{product.name.slice(0, 1).toUpperCase()}</span>}
-            </span>
+            <ProductIcon src={product.icon_url} name={product.name} className="prod-icon prod-icon--xl" />
             <div className="wb-identity-copy">
               <div className="wb-title-row">
                 <h1 className="page-title">{product.name}</h1>
@@ -1486,9 +1484,7 @@ function PublishPanel({
         <div className="pub-preview-label">{t('workbench.livePreviewLabel')}</div>
         <div className="pub-preview-phone">
           <div className="preview-notch" aria-hidden="true" />
-          <span className="preview-icon">
-            {product.icon_url ? <img src={product.icon_url} alt={product.name} /> : <span>{product.name.slice(0, 1).toUpperCase()}</span>}
-          </span>
+          <ProductIcon src={product.icon_url} name={product.name} className="preview-icon" />
           <strong className="preview-name">{product.name}</strong>
           <span className="preview-meta">{previewMeta}</span>
           <span className="preview-cta">{platform === 'ios' ? t('workbench.previewCtaIOS') : t('workbench.previewCtaOther')}</span>

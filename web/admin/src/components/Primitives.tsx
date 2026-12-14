@@ -13,6 +13,7 @@ import { CheckDrawIcon, Icon, type IconName } from './Icon'
 import { getLocale, setLocale, type Locale } from '../i18n'
 import { copyText } from '../lib/api'
 import { joinClasses } from '../lib/format'
+import { useIconTone } from '../lib/iconTone'
 import { useTheme, type ThemeMode } from '../lib/theme'
 
 /**
@@ -418,6 +419,42 @@ export function ClickToCopyUrl({
         </span>
       </button>
     </Tooltip>
+  )
+}
+
+/** Product icon tile with automatic light/dark contrast backdrop for transparent artwork. */
+export function ProductIcon({
+  src, name, className = 'prod-icon', style, alt,
+}: {
+  src?: string
+  name: string
+  className?: string
+  style?: CSSProperties
+  alt?: string
+}) {
+  const imgRef = useRef<HTMLImageElement>(null)
+  const { tone, failed, onLoad, onError } = useIconTone(src)
+  const showImg = Boolean(src) && !failed
+
+  useEffect(() => {
+    const el = imgRef.current
+    if (showImg && el?.complete && el.naturalWidth > 0) onLoad(el)
+  }, [showImg, src, onLoad])
+
+  return (
+    <span className={joinClasses(className, showImg && `icon-surface--${tone}`)} style={style}>
+      {showImg ? (
+        <img
+          ref={imgRef}
+          src={src}
+          alt={alt ?? name}
+          onLoad={(e) => onLoad(e.currentTarget)}
+          onError={onError}
+        />
+      ) : (
+        <span>{name.slice(0, 1).toUpperCase()}</span>
+      )}
+    </span>
   )
 }
 

@@ -59,6 +59,8 @@ const en = {
     startedDownload: 'Download Started',
     officeOnlyHero: 'Syncing — available on intranet only',
     downloadFor: 'Download for {{platform}} · {{arch}}',
+    downloadPlatform: 'Download for {{platform}}',
+    installFor: 'Install for {{platform}}',
     allPlatformsAria: 'All platform installers',
     yourOS: 'Current OS',
     notarized: '· Notarized',

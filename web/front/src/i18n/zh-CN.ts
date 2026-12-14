@@ -59,6 +59,8 @@ const zhCN = {
     startedDownload: '已开始下载',
     officeOnlyHero: '节点同步中，当前仅限内网下载',
     downloadFor: '下载 {{platform}} · {{arch}}',
+    downloadPlatform: '下载 {{platform}} 版',
+    installFor: '安装 {{platform}} 版',
     allPlatformsAria: '全平台下载列表',
     yourOS: '当前系统',
     notarized: '· 已公证',

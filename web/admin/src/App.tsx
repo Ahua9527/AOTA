@@ -4,7 +4,7 @@ import { CommandPalette } from './components/CommandPalette'
 import { CreateProductModal } from './components/CreateProductModal'
 import { FeedbackProvider } from './components/Feedback'
 import { BrandMark, Icon, type IconName } from './components/Icon'
-import { AccountMenu, RailPreferences, Tooltip } from './components/Primitives'
+import { AccountMenu, ProductIcon, RailPreferences, Tooltip } from './components/Primitives'
 import { AUTH_ERROR_EVENT, clearToken, getToken, listIOSDevices, listProducts, whoAmI } from './lib/api'
 import { glyphColor, joinClasses } from './lib/format'
 import { navigate, parseRoute, useHashRoute } from './lib/router'
@@ -191,9 +191,13 @@ export function App() {
                         title={p.name}
                       >
                         <span className="rail-prod-dot" style={{ background: p.published ? '#13804b' : '#b8bac2' }} aria-hidden="true" />
-                        <span className="rail-prod-avatar" style={{ color: glyphColor(p.name) }}>
-                          {p.icon_url ? <img src={p.icon_url} alt="" /> : p.name.slice(0, 1).toUpperCase()}
-                        </span>
+                        <ProductIcon
+                          src={p.icon_url}
+                          name={p.name}
+                          alt=""
+                          className="rail-prod-avatar"
+                          style={{ color: glyphColor(p.name) }}
+                        />
                         <span className="rail-item-text">{p.name}</span>
                       </a>
                     )

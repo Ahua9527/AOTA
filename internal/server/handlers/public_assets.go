@@ -91,6 +91,7 @@ func serveCachedIcon(c *gin.Context, db *gorm.DB, key string, resolve func() (st
 		ci = cachedIcon{data: b, contentType: safeIconContentType(b), etag: sha256ETag(b)}
 		cachePut(db, key, gen, ci)
 	}
+	c.Header("Access-Control-Allow-Origin", "*")
 	c.Header("X-Content-Type-Options", "nosniff")
 	c.Header("Cache-Control", "public, max-age=300")
 	c.Header("ETag", ci.etag)
