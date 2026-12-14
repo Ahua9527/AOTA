@@ -4,7 +4,7 @@ import { CommandPalette } from './components/CommandPalette'
 import { CreateProductModal } from './components/CreateProductModal'
 import { FeedbackProvider } from './components/Feedback'
 import { BrandMark, Icon, type IconName } from './components/Icon'
-import { AccountMenu, Tooltip } from './components/Primitives'
+import { AccountMenu, RailPreferences, Tooltip } from './components/Primitives'
 import { AUTH_ERROR_EVENT, clearToken, getToken, listIOSDevices, listProducts, whoAmI } from './lib/api'
 import { glyphColor, joinClasses } from './lib/format'
 import { navigate, parseRoute, useHashRoute } from './lib/router'
@@ -229,6 +229,7 @@ export function App() {
           </div>
 
           <div className="rail-foot">
+            <RailPreferences />
             <AccountMenu
               displayName={whoDisplay || t('nav.signedIn')}
               roleLabel={isAdmin ? t('nav.roleAdmin') : t('nav.roleMember')}
