@@ -1,8 +1,10 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"log"
 	"net/http"
 	"os"
@@ -69,7 +71,9 @@ func main() {
 		log.Fatalf("mkdir data dir: %v", err)
 	}
 	if cfg.Server.DBPath == "" {
-		cfg.Server.DBPath = filepath.Join(cfg.Server.DataDir, "aota.db")
+		if cfg.Server.DBPath, err = defaultDBPath(cfg.Server.DataDir); err != nil {
+			log.Fatal(err)
+		}
 	}
 	db, err := store.OpenDB(cfg.Server.DBPath)
 	if err != nil {
@@ -98,4 +102,22 @@ func main() {
 	}
 	log.Printf("aota-server %s (%s) listening on :%s", version, commit, cfg.Server.Port)
 	log.Fatal(g.Run(":" + cfg.Server.Port))
+}
+
+// defaultDBPath returns <dataDir>/aota.db. It refuses to start when the data
+// directory still holds only the pre-rename fenfa.db: creating an empty aota.db
+// there would leave a healthy-looking server with all existing data hidden.
+func defaultDBPath(dataDir string) (string, error) {
+	path := filepath.Join(dataDir, "aota.db")
+	if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
+		return path, nil
+	}
+	legacy := filepath.Join(dataDir, "fenfa.db")
+	if _, err := os.Stat(legacy); err != nil {
+		return path, nil
+	}
+	return "", fmt.Errorf("found legacy database %s but no %s; refusing to start with an empty database.\n"+
+		"To upgrade from Fenfa, stop the server and rename fenfa.db to aota.db "+
+		"(and fenfa.db-wal, fenfa.db-shm, if present, to aota.db-wal, aota.db-shm), "+
+		"or set AOTA_DB_PATH (or -db-path) to the old database file", legacy, path)
 }
