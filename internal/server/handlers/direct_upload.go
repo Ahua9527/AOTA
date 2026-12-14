@@ -18,10 +18,10 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 
-	"github.com/openprx/fenfa/internal/config"
-	s3client "github.com/openprx/fenfa/internal/s3"
-	"github.com/openprx/fenfa/internal/server/middleware"
-	"github.com/openprx/fenfa/internal/store"
+	"github.com/Ahua9527/AOTA/internal/config"
+	s3client "github.com/Ahua9527/AOTA/internal/s3"
+	"github.com/Ahua9527/AOTA/internal/server/middleware"
+	"github.com/Ahua9527/AOTA/internal/store"
 )
 
 // Direct uploads let a client send a package straight to S3. The server then

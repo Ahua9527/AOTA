@@ -3,6 +3,7 @@ name: Build and release
 on:
   pull_request:
   push:
+    branches: ['main']
     tags: ['v*']
 
 permissions:
@@ -12,25 +13,25 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
 
       # Build first so a client dependency on generated web assets fails here.
-      - name: Package standalone clients
+      - name: Package standalone clients and Skill
         env:
           CGO_ENABLED: '0'
         run: |
           mkdir -p dist/clients
           for os in darwin linux windows; do
             for arch in amd64 arm64; do
-              name=fenfa
-              if [[ "$os" == windows ]]; then name=fenfa.exe; fi
+              name=aota
+              if [[ "$os" == windows ]]; then name=aota.exe; fi
               GOOS="$os" GOARCH="$arch" go build -trimpath \
                 -ldflags="-s -w -X main.version=$GITHUB_REF_NAME -X main.commit=$GITHUB_SHA" \
-                -o "$RUNNER_TEMP/$name" ./cmd/fenfa
-              archive="dist/clients/fenfa-$os-$arch"
+                -o "$RUNNER_TEMP/$name" ./cmd/aota
+              archive="dist/clients/aota-$os-$arch"
               if [[ "$os" == windows ]]; then
                 zip -jq "$archive.zip" "$RUNNER_TEMP/$name"
               else
@@ -38,69 +39,83 @@ jobs:
               fi
             done
           done
+          mkdir -p "$RUNNER_TEMP/skill-pkg/aota"
+          cp -R skills/aota/. "$RUNNER_TEMP/skill-pkg/aota/"
+          (cd "$RUNNER_TEMP/skill-pkg" && zip -rq "$GITHUB_WORKSPACE/dist/clients/aota-skill.zip" aota)
+          cp scripts/install.sh scripts/install.ps1 dist/clients/
           cd dist/clients
           sha256sum *.tar.gz *.zip > SHA256SUMS
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: '20'
+          node-version: '26'
       - name: Build frontends and test Go packages
         run: |
           make front admin
           make lint
           make test
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: github.ref_type == 'tag'
         with:
           name: clients
           path: dist/clients/
           if-no-files-found: error
 
-  publish:
+  publish-release:
     needs: build
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      packages: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: clients
           path: dist/clients
+      - name: Publish CLI, installer, and Skill archives
+        uses: softprops/action-gh-release@v3
+        with:
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: dist/clients/*
 
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+  publish-image:
+    needs: build
+    if: github.event_name == 'push' && (github.ref_type == 'tag' || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/metadata-action@v5
+      - uses: docker/metadata-action@v6
         id: image
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
             type=ref,event=tag
-            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+            type=raw,value=latest,enable=${{ github.ref_type == 'tag' && !contains(github.ref_name, '-') }}
+            type=raw,value=main,enable=${{ github.ref == 'refs/heads/main' }}
+            type=sha,prefix=main-,enable=${{ github.ref == 'refs/heads/main' }}
           flavor: latest=false
       - name: Publish server image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.image.outputs.tags }}
           labels: ${{ steps.image.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
           build-args: |
-            VERSION=${{ github.ref_name }}
+            VERSION=${{ github.ref_type == 'tag' && github.ref_name || 'main' }}
             COMMIT=${{ github.sha }}
-
-      - name: Publish CLI archives
-        uses: softprops/action-gh-release@v2
-        with:
-          generate_release_notes: true
-          fail_on_unmatched_files: true
-          files: dist/clients/*

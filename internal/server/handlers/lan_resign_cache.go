@@ -12,9 +12,9 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"github.com/openprx/fenfa/internal/client"
-	"github.com/openprx/fenfa/internal/lancache"
-	"github.com/openprx/fenfa/internal/store"
+	"github.com/Ahua9527/AOTA/internal/client"
+	"github.com/Ahua9527/AOTA/internal/lancache"
+	"github.com/Ahua9527/AOTA/internal/store"
 )
 
 // RunLANResigns runs on the office cache. Every 30 seconds it takes the
@@ -83,7 +83,7 @@ func resignOnCache(ctx context.Context, hc *http.Client, dir, origin string, key
 		return fail(err)
 	}
 	if sha == job.SHA256 {
-		return fail(errors.New("the build is not an Ad Hoc build Fenfa can re-sign; upload a new build"))
+		return fail(errors.New("the build is not an Ad Hoc build AOTA can re-sign; upload a new build"))
 	}
 	profile := readEmbeddedProfile(file)
 	dst, now := filepath.Join(dir, sha), time.Now()

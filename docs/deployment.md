@@ -1,0 +1,169 @@
+# Deploying AOTA
+
+AOTA ships as a multi-architecture container image (`ghcr.io/ahua9527/aota`, supporting `linux/amd64` and `linux/arm64`) with embedded web apps, SQLite, and signing tools (`zsign`, `rcodesign`, `apksigner`, JRE 21). The exact same image runs both the **primary server** and the optional **office LAN cache node**.
+
+---
+
+## Deployment Modes at a Glance
+
+| Mode | Best For | Components | Storage |
+| :--- | :--- | :--- | :--- |
+| **1. Single Container** | Small teams, quick self-hosting | 1 container (`aota`) + HTTPS reverse proxy | Local Docker volume |
+| **2. Cloud Object Storage** | Production teams, low VPS bandwidth | 1 lightweight VPS (`aota`) + S3 / Cloudflare R2 | Private S3 / R2 + scheduled SQLite backups |
+| **3. Office LAN Acceleration** | Multi-device QA & large mobile/desktop builds | Public VPS (`aota`) + S3 / R2 + Office Cache (`aota-cache`) | S3 / R2 + local office cache |
+
+---
+
+## 1. Quick Start (Single Container)
+
+Download [`docker-compose.yml`](../docker-compose.yml) and [`.env.example`](../.env.example):
+
+```sh
+mkdir -p aota && cd aota
+curl -fsSLO https://raw.githubusercontent.com/Ahua9527/AOTA/main/docker-compose.yml
+curl -fsSL https://raw.githubusercontent.com/Ahua9527/AOTA/main/.env.example -o .env
+```
+
+Generate secrets and fill `.env`:
+
+```sh
+# 1) Admin token (used to sign into /admin and CLI)
+openssl rand -hex 32
+
+# 2) Encryption key for automated signing certificates (32-byte base64)
+openssl rand -base64 32
+```
+
+Set at minimum `AOTA_PRIMARY_DOMAIN`, `AOTA_ADMIN_TOKEN`, and `AOTA_SECRET_KEY` in `.env`, then start:
+
+```sh
+docker compose up -d
+```
+
+Verify health:
+
+```sh
+curl -fsS http://127.0.0.1:8000/healthz
+```
+
+### Reverse Proxy (HTTPS Required for iOS OTA)
+
+iOS `itms-services://` OTA installation requires a valid HTTPS certificate. Example Caddyfile:
+
+```caddyfile
+ota.example.com {
+    request_body {
+        max_size 2GB
+    }
+    reverse_proxy 127.0.0.1:8000
+}
+```
+
+Open `https://ota.example.com/admin` and sign in with `AOTA_ADMIN_TOKEN`.
+
+---
+
+## 2. Production Setup with Private S3 / Cloudflare R2
+
+For production traffic, store build packages in S3-compatible object storage so downloads bypass your VPS:
+
+1. Enable private S3 mode in `.env`:
+   ```env
+   AOTA_PRIVATE_S3=true
+   # Set AOTA_S3_REGION=us-east-1 for AWS S3, or leave unset / `auto` for Cloudflare R2.
+   AOTA_S3_REGION=auto
+   ```
+2. Restart the container (`docker compose up -d`).
+3. Open **Admin Console → Settings → Storage Service**, switch to **Object Storage (S3 / R2)**, enter your Endpoint, Bucket, Access Key ID, and Secret Access Key, and click **Save Settings**.
+4. In **Settings → Data Backups**, enable **Scheduled Backups** to automatically back up SQLite metadata to the same bucket.
+
+> [!TIP]
+> You do not need to mount a `config.json` file. All server settings—including `private_s3` and `lan_cache`—can be configured purely via environment variables, making AOTA compatible with Docker Compose, Sealos, Coolify, and other container PaaS platforms.
+
+---
+
+## 3. Office LAN Cache Acceleration (Optional)
+
+When publishing large builds or testing across many office devices, run a cache node on an always-on office machine (Mac, Linux mini-PC, or NAS) using the same Docker image:
+
+1. Generate a shared cache key with `openssl rand -base64 32`.
+2. On the **primary VPS**, add these variables to `.env` and restart:
+   ```env
+   AOTA_PRIVATE_S3=true
+   AOTA_LAN_CACHE_ORIGIN=https://lan-ota.example.com
+   AOTA_LAN_CACHE_KEY=<shared-base64-key>
+   AOTA_OFFICE_NETWORKS=203.0.113.10/32
+   AOTA_TRUSTED_PROXIES=127.0.0.1,172.16.0.0/12
+   ```
+3. On the **office cache host**, set `AOTA_PRIMARY_DOMAIN`, `AOTA_LAN_CACHE_KEY`, and `AOTA_IMAGE_TAG` in `.env`, and start the cache profile:
+   ```sh
+   docker compose --profile cache up -d aota-cache
+   ```
+4. Terminate HTTPS for `https://lan-ota.example.com` (e.g., via Caddy with DNS-01 ACME challenge) forwarding to `127.0.0.1:8081`.
+
+For detailed routing, iOS re-signing offload, and verification steps, see [`docs/shared-lan-cache.zh-CN.md`](shared-lan-cache.zh-CN.md).
+
+---
+
+## Image Tags & Upgrading
+
+GitHub Actions automatically publishes multi-arch (`linux/amd64`, `linux/arm64`) images to `ghcr.io/ahua9527/aota`:
+
+| Tag | Meaning | Recommended For |
+| :--- | :--- | :--- |
+| `vX.Y.Z` (e.g. `v0.4.0`) | Pinned release version | Production primary server & LAN cache (keeps both versions locked together) |
+| `latest` | Latest stable release | Simple single-node self-hosting |
+| `main` / `main-<sha>` | Latest build from `main` branch | Staging / early testing |
+
+### Upgrade Procedure
+
+```sh
+# Pull the target tag configured in .env (AOTA_IMAGE_TAG) and recreate cleanly:
+docker compose pull
+docker compose up -d
+```
+
+If you run an office LAN cache node, **upgrade both the primary server and `aota-cache` to the same image tag** so upload receipts and re-signing contracts stay in sync.
+
+### CLI & Skill Updates
+
+Release publishers using the `aota` CLI can self-update at any time:
+
+```sh
+aota update
+```
+
+---
+
+## Environment Variables Reference
+
+All environment variables override corresponding keys in `config.json` (see [`docs/config.example.json`](config.example.json)).
+
+| Variable | Required | Default | Description |
+| :--- | :---: | :--- | :--- |
+| `AOTA_ADMIN_TOKEN` | Yes* | — | Primary administrator token (or set `auth.admin_tokens` in `config.json`) |
+| `AOTA_PRIMARY_DOMAIN` | Yes | `http://localhost:8000` | Public HTTPS origin of the server (e.g., `https://ota.example.com`) |
+| `AOTA_SECRET_KEY` | Recommended | — | 32-byte base64 key encrypting iOS/macOS/Android signing credentials in SQLite |
+| `AOTA_PORT` | No | `8000` | HTTP listen port |
+| `AOTA_ORGANIZATION` | No | `AOTA Distribution` | Default organization display name |
+| `AOTA_MCP_ENABLED` | No | `false` | Enable Remote Streamable HTTP MCP endpoint at `/mcp` |
+| `AOTA_PRIVATE_S3` | No | `false` | Issue presigned S3/R2 download URLs instead of public bucket URLs |
+| `AOTA_S3_REGION` | No | `auto` | S3 bucket region (`auto` for Cloudflare R2) |
+| `AOTA_LAN_CACHE_ORIGIN` | No | — | Public HTTPS origin of the office LAN cache node |
+| `AOTA_LAN_CACHE_KEY` | If cache enabled | — | 32-byte base64 shared key between primary server and cache node |
+| `AOTA_OFFICE_NETWORKS` | If cache enabled | — | Comma-separated CIDR list of office egress IPs |
+| `AOTA_TRUSTED_PROXIES` | No | *(empty)* | Comma-separated reverse proxy IPs/CIDRs trusted for `X-Forwarded-For` |
+| `AOTA_DATA_DIR` | No | `data` | Directory holding `aota.db` (`/data` in Docker) |
+| `AOTA_DB_PATH` | No | `<data_dir>/aota.db` | Explicit SQLite database file path |
+| `AOTA_SECONDARY_DOMAINS` | No | — | Comma-separated alternate download origins |
+| `AOTA_BUNDLE_ID_PREFIX` | No | `com.aota.profile` | Prefix used for generated UDID enrollment profiles |
+| `AOTA_SIGNING_DIR` | No | — | Optional host directory for file-based signing policies |
+
+---
+
+## Security & Backup Checklist
+
+- **Protect secrets**: Never commit `.env` or `config.json`. Back up `AOTA_SECRET_KEY` safely—losing it makes stored signing certificates unreadable.
+- **Avoid Watchtower auto-restarts during heavy signing**: In-memory re-signing queues are cleared on container restart; prefer deliberate `docker compose pull && docker compose up -d` upgrades.
+- **Sanitize reverse proxy access logs**: Strip `a`, `lan`, and `ticket` query parameters in Caddy/Nginx access logs if you log full query strings.
+- **Configure `AOTA_TRUSTED_PROXIES` accurately**: When behind Caddy, Nginx, or Cloudflare, list only your actual proxy IPs/CIDRs so office-IP detection cannot be spoofed.

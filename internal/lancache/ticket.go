@@ -35,14 +35,14 @@ func ValidDigest(value string) bool {
 
 func FeedToken(key []byte) string {
 	mac := hmac.New(sha256.New, key)
-	mac.Write([]byte("fenfa-lan-cache-feed"))
+	mac.Write([]byte("aota-lan-cache-feed"))
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
 func Ticket(key []byte, digest, filename string, expires time.Time) string {
 	stamp := strconv.FormatInt(expires.Unix(), 10)
 	mac := hmac.New(sha256.New, key)
-	fmt.Fprintf(mac, "fenfa-lan-cache-file\n%s\n%s\n%s", stamp, digest, filename)
+	fmt.Fprintf(mac, "aota-lan-cache-file\n%s\n%s\n%s", stamp, digest, filename)
 	return stamp + "." + hex.EncodeToString(mac.Sum(nil))
 }
 

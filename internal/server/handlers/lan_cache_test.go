@@ -15,9 +15,9 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"github.com/openprx/fenfa/internal/config"
-	"github.com/openprx/fenfa/internal/lancache"
-	"github.com/openprx/fenfa/internal/store"
+	"github.com/Ahua9527/AOTA/internal/config"
+	"github.com/Ahua9527/AOTA/internal/lancache"
+	"github.com/Ahua9527/AOTA/internal/store"
 )
 
 func TestSharedLANCacheDownloadKeepsAuthorizationAndFallsBackToS3(t *testing.T) {
@@ -42,7 +42,7 @@ func TestSharedLANCacheDownloadKeepsAuthorizationAndFallsBackToS3(t *testing.T) 
 	}
 	grant := signGrant(grantSecret, accessGrant{ProductID: p.ID, Source: "p", Version: 1, Expires: time.Now().Add(time.Hour)})
 	cfg := config.Default()
-	cfg.Server.PrimaryDomain = "https://fenfa.example"
+	cfg.Server.PrimaryDomain = "https://aota.example"
 	cfg.Server.PrivateS3 = true
 	cfg.Server.LANCache = config.LANCache{
 		Origin: "https://cache.example", OfficeNetworks: []string{"192.0.2.10/32", "198.51.100.20/32"},
@@ -106,7 +106,7 @@ func TestSharedLANCacheDownloadKeepsAuthorizationAndFallsBackToS3(t *testing.T) 
 	if err := os.WriteFile(filepath.Join(dir, digest), data, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if resp := probe(); resp.Code != http.StatusOK || resp.Header().Get("X-Fenfa-SHA256") != digest || resp.Header().Get("Access-Control-Allow-Origin") != cfg.GetPrimaryDomain() || resp.Body.Len() != 0 {
+	if resp := probe(); resp.Code != http.StatusOK || resp.Header().Get("X-AOTA-SHA256") != digest || resp.Header().Get("Access-Control-Allow-Origin") != cfg.GetPrimaryDomain() || resp.Body.Len() != 0 {
 		t.Fatalf("unexpected cache probe: HTTP %d", resp.Code)
 	}
 	manifest := request(withGrantParam("/ios/rel_cache/manifest.plist?lan="+candidate.Data.Ticket, grant), "127.0.0.1", "198.51.100.20", "")

@@ -9,9 +9,9 @@ import (
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 
-	"github.com/openprx/fenfa/internal/config"
-	"github.com/openprx/fenfa/internal/server/middleware"
-	"github.com/openprx/fenfa/internal/store"
+	"github.com/Ahua9527/AOTA/internal/config"
+	"github.com/Ahua9527/AOTA/internal/server/middleware"
+	"github.com/Ahua9527/AOTA/internal/store"
 )
 
 // RequireProductAccess resolves the product behind the :productID, :variantID,
@@ -174,7 +174,7 @@ func AdminListAccessTokens(db *gorm.DB) gin.HandlerFunc {
 }
 
 // AdminCreateAccessToken returns the plaintext token; AdminGetAccessTokenSecret
-// returns it again later when FENFA_SECRET_KEY is set.
+// returns it again later when AOTA_SECRET_KEY is set.
 func AdminCreateAccessToken(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var input accessTokenInput
@@ -306,7 +306,7 @@ func AdminRotateAccessToken(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 }
 
 // AdminGetAccessTokenSecret returns a token's plaintext for an admin to copy.
-// Tokens created or rotated without FENFA_SECRET_KEY were never stored.
+// Tokens created or rotated without AOTA_SECRET_KEY were never stored.
 func AdminGetAccessTokenSecret(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var t store.AccessToken
@@ -328,7 +328,7 @@ func AdminGetAccessTokenSecret(db *gorm.DB, cfg *config.Config) gin.HandlerFunc 
 			return
 		}
 		if err != nil {
-			errJSON(c, http.StatusInternalServerError, "INTERNAL", "token could not be decrypted; check FENFA_SECRET_KEY")
+			errJSON(c, http.StatusInternalServerError, "INTERNAL", "token could not be decrypted; check AOTA_SECRET_KEY")
 			return
 		}
 		okJSON(c, http.StatusOK, gin.H{"token": string(secret)})

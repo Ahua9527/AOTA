@@ -17,8 +17,8 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 
-	"github.com/openprx/fenfa/internal/config"
-	"github.com/openprx/fenfa/internal/store"
+	"github.com/Ahua9527/AOTA/internal/config"
+	"github.com/Ahua9527/AOTA/internal/store"
 )
 
 const (
@@ -27,7 +27,7 @@ const (
 )
 
 var (
-	errNoSecretKey     = errors.New("FENFA_SECRET_KEY is not set; signing secrets cannot be stored or used")
+	errNoSecretKey     = errors.New("AOTA_SECRET_KEY is not set; signing secrets cannot be stored or used")
 	signingIdentifier  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$`)
 	teamSecretNames    = map[string]bool{"ios-distribution.p12": true, "ios-distribution.password": true, "developer-id.p12": true, "developer-id.password": true}
 	variantSecretNames = map[string]bool{"android.keystore": true, "store-password": true, "key-password": true}
@@ -83,7 +83,7 @@ func openSigningSecret(key []byte, s store.SigningSecret) ([]byte, error) {
 	n := gcm.NonceSize()
 	data, err := gcm.Open(nil, s.Ciphertext[:n], s.Ciphertext[n:], []byte(s.Scope+"\x00"+s.Name))
 	if err != nil {
-		return nil, errors.New("signing secret could not be decrypted; check FENFA_SECRET_KEY")
+		return nil, errors.New("signing secret could not be decrypted; check AOTA_SECRET_KEY")
 	}
 	return data, nil
 }
@@ -107,7 +107,7 @@ func signingCipher(key []byte) (cipher.AEAD, error) {
 }
 
 // writeSigningMaterials decrypts the team identity for platform and the
-// variant's own files into dir, using the FENFA_SIGNING_DIR file layout.
+// variant's own files into dir, using the AOTA_SIGNING_DIR file layout.
 func writeSigningMaterials(dir string, key []byte, platform string, secrets []store.SigningSecret) error {
 	files, err := signingMaterialFiles(key, platform, secrets)
 	if err != nil {
@@ -165,6 +165,47 @@ func findVariant(c *gin.Context, db *gorm.DB) (store.Variant, bool) {
 	return v, true
 }
 
+// hasTeamIOSSigningIdentity reports whether secrets include a usable team iOS
+// distribution identity (either generated PEM or uploaded p12 + password).
+func hasTeamIOSSigningIdentity(secrets []store.SigningSecret) bool {
+	var hasP12, hasPass bool
+	for _, s := range secrets {
+		if s.Scope != teamSigningScope {
+			continue
+		}
+		switch s.Name {
+		case generatedIOSIdentity:
+			return true
+		case "ios-distribution.p12":
+			hasP12 = true
+		case "ios-distribution.password":
+			hasPass = true
+		}
+	}
+	return hasP12 && hasPass
+}
+
+// hasTeamIOSSigningConfigured checks whether the database holds a team iOS
+// distribution identity, in which case iOS variants default to server-side signing.
+func hasTeamIOSSigningConfigured(db *gorm.DB) (bool, error) {
+	var names []string
+	if err := db.Model(&store.SigningSecret{}).Where("scope = ?", teamSigningScope).Pluck("name", &names).Error; err != nil {
+		return false, err
+	}
+	var hasP12, hasPass bool
+	for _, name := range names {
+		switch name {
+		case generatedIOSIdentity:
+			return true, nil
+		case "ios-distribution.p12":
+			hasP12 = true
+		case "ios-distribution.password":
+			hasPass = true
+		}
+	}
+	return hasP12 && hasPass, nil
+}
+
 func AdminGetVariantSigning(db *gorm.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		v, ok := findVariant(c, db)
@@ -176,11 +217,33 @@ func AdminGetVariantSigning(db *gorm.DB) gin.HandlerFunc {
 			errJSON(c, http.StatusInternalServerError, "DB", err.Error())
 			return
 		}
-		if p.VariantID == "" {
-			okJSON(c, http.StatusOK, gin.H{"enabled": false, "policy": nil})
+		if p.VariantID != "" {
+			if p.Disabled {
+				okJSON(c, http.StatusOK, gin.H{"enabled": false, "default": false, "policy": nil})
+				return
+			}
+			okJSON(c, http.StatusOK, gin.H{"enabled": true, "default": false, "policy": p})
 			return
 		}
-		okJSON(c, http.StatusOK, gin.H{"enabled": true, "policy": p})
+		if v.Platform == "ios" {
+			teamReady, err := hasTeamIOSSigningConfigured(db)
+			if err != nil {
+				errJSON(c, http.StatusInternalServerError, "DB", err.Error())
+				return
+			}
+			if teamReady {
+				okJSON(c, http.StatusOK, gin.H{
+					"enabled": true,
+					"default": true,
+					"policy": store.SigningPolicy{
+						VariantID:  v.ID,
+						Identifier: strings.TrimSpace(v.Identifier),
+					},
+				})
+				return
+			}
+		}
+		okJSON(c, http.StatusOK, gin.H{"enabled": false, "default": false, "policy": nil})
 	}
 }
 
@@ -210,21 +273,32 @@ func AdminPutVariantSigning(db *gorm.DB) gin.HandlerFunc {
 			errJSON(c, http.StatusBadRequest, "BAD_REQUEST", "Android signing requires key_alias")
 			return
 		}
-		p := store.SigningPolicy{VariantID: v.ID, Identifier: in.Identifier, KeyAlias: in.KeyAlias, UpdatedAt: time.Now()}
+		p := store.SigningPolicy{VariantID: v.ID, Identifier: in.Identifier, KeyAlias: in.KeyAlias, Disabled: false, UpdatedAt: time.Now()}
 		if err := db.Save(&p).Error; err != nil {
 			errJSON(c, http.StatusInternalServerError, "DB", err.Error())
 			return
 		}
-		okJSON(c, http.StatusOK, gin.H{"enabled": true, "policy": p})
+		okJSON(c, http.StatusOK, gin.H{"enabled": true, "default": false, "policy": p})
 	}
 }
 
 // AdminDeleteVariantSigning turns signing off but keeps the variant's secrets:
-// losing an Android keystore would make in-place upgrades impossible.
+// losing an Android keystore would make in-place upgrades impossible. For iOS
+// variants, which default to server-side signing once a team iOS identity is
+// configured, a Disabled policy row preserves the explicit opt-out.
 func AdminDeleteVariantSigning(db *gorm.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		v, ok := findVariant(c, db)
 		if !ok {
+			return
+		}
+		if v.Platform == "ios" {
+			p := store.SigningPolicy{VariantID: v.ID, Disabled: true, UpdatedAt: time.Now()}
+			if err := db.Save(&p).Error; err != nil {
+				errJSON(c, http.StatusInternalServerError, "DB", err.Error())
+				return
+			}
+			okJSON(c, http.StatusOK, gin.H{"enabled": false})
 			return
 		}
 		if err := db.Where("variant_id = ?", v.ID).Delete(&store.SigningPolicy{}).Error; err != nil {

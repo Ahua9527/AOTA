@@ -1,5 +1,5 @@
 # Multi-stage server image. The client CLI is released separately.
-FROM node:20-alpine AS node-builder
+FROM node:26-alpine AS node-builder
 WORKDIR /src
 COPY web/front/package.json web/front/package-lock.json web/front/
 COPY web/admin/package.json web/admin/package-lock.json web/admin/
@@ -18,7 +18,7 @@ COPY . .
 COPY --from=node-builder /src/internal/web/dist /src/internal/web/dist
 ARG VERSION=dev
 ARG COMMIT=none
-RUN go build -trimpath -ldflags="-s -w -X main.version=${VERSION} -X main.commit=${COMMIT}" -o /out/fenfa-server ./cmd/server
+RUN go build -trimpath -ldflags="-s -w -X main.version=${VERSION} -X main.commit=${COMMIT}" -o /out/aota-server ./cmd/server
 
 FROM alpine:3.24 AS signing-tools
 RUN apk add --no-cache ca-certificates build-base openssl-dev pkgconf
@@ -46,13 +46,13 @@ FROM alpine:3.24
 RUN apk add --no-cache ca-certificates sqlite-libs tzdata su-exec 7zip icoutils openssl openjdk21-jre-headless \
     && adduser -D -H -u 10001 appuser
 WORKDIR /app
-COPY --from=go-builder /out/fenfa-server /app/fenfa-server
+COPY --from=go-builder /out/aota-server /app/aota-server
 COPY --from=signing-tools /tools/rcodesign /tools/zsign /usr/local/bin/
-COPY --from=signing-tools /tools/apksigner.jar /opt/fenfa-signing/apksigner.jar
+COPY --from=signing-tools /tools/apksigner.jar /opt/aota-signing/apksigner.jar
 COPY scripts/entrypoint.sh /app/entrypoint.sh
 RUN chmod +x /app/entrypoint.sh
 VOLUME ["/data", "/app/uploads"]
-ENV FENFA_DATA_DIR=/data
+ENV AOTA_DATA_DIR=/data
 EXPOSE 8000
 ENTRYPOINT ["/app/entrypoint.sh"]
 # cmd/server starts the HTTP service with no subcommand.

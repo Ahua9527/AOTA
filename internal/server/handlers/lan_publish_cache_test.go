@@ -16,9 +16,9 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"github.com/openprx/fenfa/internal/config"
-	"github.com/openprx/fenfa/internal/lancache"
-	"github.com/openprx/fenfa/internal/store"
+	"github.com/Ahua9527/AOTA/internal/config"
+	"github.com/Ahua9527/AOTA/internal/lancache"
+	"github.com/Ahua9527/AOTA/internal/store"
 )
 
 // fakeLANOrigin is the server as the cache's publish handler sees it.
@@ -194,7 +194,7 @@ func TestLANPublishCachePassesOnRequest(t *testing.T) {
 	// The uploader's probe learns that this cache passes request keys on.
 	probe := httptest.NewRecorder()
 	h.ServeHTTP(probe, httptest.NewRequest(http.MethodHead, "/", nil))
-	if probe.Header().Get("X-Fenfa-Upload-Receipts") != "1" {
+	if probe.Header().Get("X-AOTA-Upload-Receipts") != "1" {
 		t.Fatalf("probe headers: %v", probe.Header())
 	}
 }

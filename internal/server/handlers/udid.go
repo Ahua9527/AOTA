@@ -18,13 +18,13 @@ import (
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 
-	"github.com/openprx/fenfa/internal/config"
-	"github.com/openprx/fenfa/internal/store"
+	"github.com/Ahua9527/AOTA/internal/config"
+	"github.com/Ahua9527/AOTA/internal/store"
 )
 
 const (
-	pendingDeviceCookie    = "fenfa_udid_pending"
-	registeredDeviceCookie = "fenfa_udid_device"
+	pendingDeviceCookie    = "aota_udid_pending"
+	registeredDeviceCookie = "aota_udid_device"
 	deviceRegistrationTTL  = 365 * 24 * time.Hour
 )
 
@@ -197,7 +197,7 @@ func UDIDProfile(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			}
 		}
 		deviceName := strings.TrimSpace(c.Query("name"))
-		if deviceName != "" && !validDeviceName(deviceName) {
+		if !validDeviceName(deviceName) {
 			c.String(http.StatusBadRequest, "设备名称须为 1 至 128 个字符，且不能包含控制字符")
 			return
 		}
@@ -215,7 +215,7 @@ func UDIDProfile(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 		c.Header("Content-Type", "application/x-apple-aspen-config")
 		c.Header("Content-Disposition", `attachment; filename="profile.mobileconfig"`)
 		c.String(http.StatusOK, mobileconfig(primaryDomain+"/udid/callback?nonce="+nonce, org, cfg.GetBundleIDPrefix()+".profile-service",
-			org+" - Device Registration", "Register this device for app installation on this Fenfa site.",
+			org+" - Device Registration", "Register this device for app installation on this AOTA site.",
 			[]string{"UDID", "PRODUCT", "VERSION", "DEVICE_NAME"}, nonce))
 	}
 }
@@ -301,6 +301,15 @@ func UDIDCallback(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 					if err := tx.Model(&dev).Updates(up).Error; err != nil {
 						return err
 					}
+					if dev.DeviceName == "" && info.DeviceName != "" {
+						dev.DeviceName = info.DeviceName
+					}
+					if info.Product != "" {
+						dev.Model = info.Product
+					}
+					if info.Version != "" {
+						dev.OSVersion = info.Version
+					}
 				}
 				if reg.VariantID != "" || reg.AppID != "" {
 					q := tx.Where("ud_id = ?", info.UDID)
@@ -316,6 +325,10 @@ func UDIDCallback(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 					}
 					if res.RowsAffected > 0 && reg.VariantID != "" && !dev.AppleRegistered {
 						pending = &dev
+						payload, _ := json.Marshal(map[string]any{"device_id": dev.ID, "udid": dev.UDID, "device_name": dev.DeviceName, "model": dev.Model, "os_version": dev.OSVersion})
+						if err := tx.Create(&store.Event{Type: "device.pending", AppID: reg.AppID, VariantID: reg.VariantID, IP: c.ClientIP(), UA: c.Request.UserAgent(), Extra: string(payload)}).Error; err != nil {
+							return err
+						}
 					}
 				}
 				return tx.Model(&reg).Update("device_id", dev.ID).Error

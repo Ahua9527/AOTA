@@ -4,7 +4,20 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="theme-color" content="#ffffff" />
-    <title>Fenfa</title>
+    <title>AOTA</title>
+    <script>
+      (function () {
+        try {
+          var q = new URLSearchParams(location.search).get('theme');
+          var m = (q === 'light' || q === 'dark' || q === 'system') ? q : (localStorage.getItem('aota_theme') || 'system');
+          var r = m === 'system' ? (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light') : m;
+          document.documentElement.dataset.theme = r;
+          document.documentElement.style.colorScheme = r;
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.content = r === 'dark' ? '#0b0b0d' : '#ffffff';
+        } catch (e) {}
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

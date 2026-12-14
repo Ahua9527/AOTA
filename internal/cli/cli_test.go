@@ -19,10 +19,10 @@ import (
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 
-	"github.com/openprx/fenfa/internal/client"
-	"github.com/openprx/fenfa/internal/config"
-	"github.com/openprx/fenfa/internal/server"
-	"github.com/openprx/fenfa/internal/store"
+	"github.com/Ahua9527/AOTA/internal/client"
+	"github.com/Ahua9527/AOTA/internal/config"
+	"github.com/Ahua9527/AOTA/internal/server"
+	"github.com/Ahua9527/AOTA/internal/store"
 )
 
 func TestDetectArtifact(t *testing.T) {
@@ -63,14 +63,14 @@ func TestParseArtifactFlag(t *testing.T) {
 	}
 }
 
-func startTestFenfaServer(t *testing.T) (*httptest.Server, string) {
+func startTestAOTAServer(t *testing.T) (*httptest.Server, string) {
 	t.Helper()
-	ts, workDir, _ := startTestFenfaServerDB(t)
+	ts, workDir, _ := startTestAOTAServerDB(t)
 	return ts, workDir
 }
 
-// startTestFenfaServerDB is startTestFenfaServer that also returns its database.
-func startTestFenfaServerDB(t *testing.T) (*httptest.Server, string, *gorm.DB) {
+// startTestAOTAServerDB is startTestAOTAServer that also returns its database.
+func startTestAOTAServerDB(t *testing.T) (*httptest.Server, string, *gorm.DB) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 
@@ -164,7 +164,7 @@ func writeFakeZip(t *testing.T, path string, content string) {
 }
 
 func TestReleasePublishReportsFailedVisibilityUpdate(t *testing.T) {
-	backend, workDir := startTestFenfaServer(t)
+	backend, workDir := startTestAOTAServer(t)
 	var rejected atomic.Bool
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/admin/api/products/") && !rejected.Swap(true) {
@@ -174,10 +174,10 @@ func TestReleasePublishReportsFailedVisibilityUpdate(t *testing.T) {
 		backend.Config.Handler.ServeHTTP(w, r)
 	}))
 	t.Cleanup(proxy.Close)
-	t.Setenv("FENFA_SERVER", proxy.URL)
-	t.Setenv("FENFA_UPLOAD_URL", proxy.URL)
-	t.Setenv("FENFA_TOKEN", "test-admin-token")
-	t.Setenv("FENFA_CONFIG", filepath.Join(workDir, "cli-config.json"))
+	t.Setenv("AOTA_SERVER", proxy.URL)
+	t.Setenv("AOTA_UPLOAD_URL", proxy.URL)
+	t.Setenv("AOTA_TOKEN", "test-admin-token")
+	t.Setenv("AOTA_CONFIG", filepath.Join(workDir, "cli-config.json"))
 	artifact := filepath.Join(workDir, "Orbit-1.0.0-arm64.dmg")
 	if err := os.WriteFile(artifact, []byte("installer"), 0o600); err != nil {
 		t.Fatal(err)
@@ -218,7 +218,7 @@ func TestReleasePublishReportsFailedVisibilityUpdate(t *testing.T) {
 // A stopped cache behind a live reverse proxy answers 502: doctor must call it
 // unavailable and uploads must go direct without posting to it.
 func TestUploadSkipsLANCacheAnsweringBadGateway(t *testing.T) {
-	backend, workDir := startTestFenfaServer(t)
+	backend, workDir := startTestAOTAServer(t)
 	var cachePosts atomic.Int32
 	cache := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
@@ -235,10 +235,10 @@ func TestUploadSkipsLANCacheAnsweringBadGateway(t *testing.T) {
 		backend.Config.Handler.ServeHTTP(w, r)
 	}))
 	t.Cleanup(proxy.Close)
-	t.Setenv("FENFA_SERVER", proxy.URL)
-	t.Setenv("FENFA_UPLOAD_URL", "")
-	t.Setenv("FENFA_TOKEN", "test-admin-token")
-	t.Setenv("FENFA_CONFIG", filepath.Join(workDir, "cli-config.json"))
+	t.Setenv("AOTA_SERVER", proxy.URL)
+	t.Setenv("AOTA_UPLOAD_URL", "")
+	t.Setenv("AOTA_TOKEN", "test-admin-token")
+	t.Setenv("AOTA_CONFIG", filepath.Join(workDir, "cli-config.json"))
 
 	code, env, _, stderr := runCLI(t, "", "doctor", "--json")
 	if code != client.ExitOK || env["data"].(map[string]any)["ok"] != true {
@@ -268,12 +268,12 @@ func TestUploadSkipsLANCacheAnsweringBadGateway(t *testing.T) {
 }
 
 func TestCLIEndToEndAgentWorkflow(t *testing.T) {
-	t.Setenv("FENFA_SERVER", "")
-	t.Setenv("FENFA_URL", "")
-	t.Setenv("FENFA_TOKEN", "")
-	t.Setenv("FENFA_PROFILE", "")
+	t.Setenv("AOTA_SERVER", "")
+	t.Setenv("AOTA_URL", "")
+	t.Setenv("AOTA_TOKEN", "")
+	t.Setenv("AOTA_PROFILE", "")
 
-	ts, workDir := startTestFenfaServer(t)
+	ts, workDir := startTestAOTAServer(t)
 	cfgPath := filepath.Join(workDir, "cli-config.json")
 
 	// 1. Auth login via --token-stdin + verify
@@ -441,7 +441,7 @@ func TestCLIEndToEndAgentWorkflow(t *testing.T) {
 
 	// 10. Skill print & install + schema
 	code, _, stdout, stderr := runCLI(t, "", "skill", "print")
-	if code != client.ExitOK || !strings.Contains(stdout, "name: fenfa") {
+	if code != client.ExitOK || !strings.Contains(stdout, "name: aota") {
 		t.Fatalf("skill print failed: code=%d stderr=%s", code, stderr)
 	}
 
@@ -473,11 +473,11 @@ func TestCLIEndToEndAgentWorkflow(t *testing.T) {
 }
 
 func TestReleaseUpdateCLI(t *testing.T) {
-	backend, workDir := startTestFenfaServer(t)
-	t.Setenv("FENFA_SERVER", backend.URL)
-	t.Setenv("FENFA_UPLOAD_URL", backend.URL)
-	t.Setenv("FENFA_TOKEN", "test-admin-token")
-	t.Setenv("FENFA_CONFIG", filepath.Join(workDir, "cli-config.json"))
+	backend, workDir := startTestAOTAServer(t)
+	t.Setenv("AOTA_SERVER", backend.URL)
+	t.Setenv("AOTA_UPLOAD_URL", backend.URL)
+	t.Setenv("AOTA_TOKEN", "test-admin-token")
+	t.Setenv("AOTA_CONFIG", filepath.Join(workDir, "cli-config.json"))
 	artifact := filepath.Join(workDir, "Orbit-1.0.0-arm64.dmg")
 	if err := os.WriteFile(artifact, []byte("installer"), 0o600); err != nil {
 		t.Fatal(err)
@@ -525,7 +525,7 @@ func TestReleaseUpdateCLI(t *testing.T) {
 	if code, _, _, _ := runCLI(t, "", "release", "update", "rel_missing", "--channel", "x"); code != client.ExitNotFound {
 		t.Errorf("missing release: exit %d, want %d", code, client.ExitNotFound)
 	}
-	t.Setenv("FENFA_TOKEN", "test-unknown-token")
+	t.Setenv("AOTA_TOKEN", "test-unknown-token")
 	if code, _, _, _ := runCLI(t, "", "release", "update", releaseID, "--channel", "x"); code != client.ExitAuth {
 		t.Errorf("unknown token: exit %d, want %d", code, client.ExitAuth)
 	}
@@ -547,5 +547,119 @@ func TestReleaseUpdateCLI(t *testing.T) {
 	}
 	if !found {
 		t.Error("schema missing release update")
+	}
+}
+
+func TestSkillInstallAutoDetectsExistingAgentHomes(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, ".codex"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	code, env, _, stderr := runCLI(t, "", "skill", "install", "--target", "auto", "--json")
+	if code != client.ExitOK {
+		t.Fatalf("skill install --target auto failed: code=%d stderr=%s", code, stderr)
+	}
+	for _, sub := range []string{".agents", ".claude", ".codex"} {
+		if _, err := os.Stat(filepath.Join(home, sub, "skills", "aota", "SKILL.md")); err != nil {
+			t.Fatalf("expected SKILL.md installed under %s: %v", sub, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(home, ".cursor", "skills", "aota", "SKILL.md")); err == nil {
+		t.Fatalf("did not expect .cursor skill dir to be created when ~/.cursor does not exist")
+	}
+	dirs := env["data"].(map[string]any)["installed_dirs"].([]any)
+	if len(dirs) != 3 {
+		t.Fatalf("installed_dirs = %v, want 3 entries", dirs)
+	}
+
+	// Re-running without --force fails with ExitUsage, with --force succeeds.
+	if code, _, _, _ := runCLI(t, "", "skill", "install", "--target", "auto", "--json"); code != client.ExitUsage {
+		t.Fatalf("duplicate auto install without --force: exit %d, want %d", code, client.ExitUsage)
+	}
+	if code, _, _, stderr := runCLI(t, "", "skill", "install", "--target", "auto", "--force", "--json"); code != client.ExitOK {
+		t.Fatalf("auto install with --force failed: code=%d stderr=%s", code, stderr)
+	}
+}
+
+func TestAuthLoginTokenFileAndDoctorDiagnostics(t *testing.T) {
+	t.Setenv("AOTA_SERVER", "")
+	t.Setenv("AOTA_URL", "")
+	t.Setenv("AOTA_TOKEN", "")
+	t.Setenv("AOTA_ADMIN_TOKEN", "")
+	t.Setenv("AOTA_PROFILE", "")
+
+	ts, workDir := startTestAOTAServer(t)
+	cfgPath := filepath.Join(workDir, "cli-config.json")
+
+	// 1. Login with --token-file trims trailing whitespace and authenticates cleanly.
+	tokFile := filepath.Join(workDir, "secret-token")
+	if err := os.WriteFile(tokFile, []byte("test-admin-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, env, _, stderr := runCLI(t, "", "auth", "login", "--config", cfgPath, "--server", ts.URL, "--token-file", tokFile, "--json")
+	if code != client.ExitOK {
+		t.Fatalf("auth login --token-file failed: code=%d stderr=%s", code, stderr)
+	}
+	if env["data"].(map[string]any)["scope"] != "admin" {
+		t.Fatalf("expected scope=admin, got %v", env["data"])
+	}
+
+	// 2. Empty --token-file and empty --token-stdin report clear MISSING_TOKEN errors.
+	emptyFile := filepath.Join(workDir, "empty-token")
+	if err := os.WriteFile(emptyFile, []byte("  \n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, _, stderr = runCLI(t, "", "auth", "login", "--config", cfgPath, "--server", ts.URL, "--token-file", emptyFile, "--json")
+	if code != client.ExitUsage || !strings.Contains(stderr, "is empty") {
+		t.Fatalf("expected empty token file error, got code=%d stderr=%s", code, stderr)
+	}
+	code, _, _, stderr = runCLI(t, " \n", "auth", "login", "--config", cfgPath, "--server", ts.URL, "--token-stdin", "--json")
+	if code != client.ExitUsage || !strings.Contains(stderr, "stdin token is empty") {
+		t.Fatalf("expected empty stdin token error, got code=%d stderr=%s", code, stderr)
+	}
+	code, _, _, stderr = runCLI(t, "test-admin-token", "auth", "login", "--config", cfgPath, "--server", ts.URL, "--token-stdin", "--token-file", tokFile, "--json")
+	if code != client.ExitUsage || !strings.Contains(stderr, "use only one of --token-stdin or --token-file") {
+		t.Fatalf("expected mutually exclusive flag error, got code=%d stderr=%s", code, stderr)
+	}
+
+	// 3. Doctor detects hand-edited top-level config.json fields and AOTA_ADMIN_TOKEN without leaking secret values.
+	flatCfg := filepath.Join(workDir, "flat-config.json")
+	const leakedToken = "super-secret-do-not-print"
+	const envAdminSecret = "env-admin-secret-do-not-print"
+	if err := os.WriteFile(flatCfg, []byte(`{"server":"https://ota.example.com","token":"`+leakedToken+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AOTA_ADMIN_TOKEN", envAdminSecret)
+	code, env, stdout, stderr := runCLI(t, "", "doctor", "--config", flatCfg, "--json")
+	if code == client.ExitOK {
+		t.Fatalf("expected doctor failure for flat config, got stdout=%s", stdout)
+	}
+	if strings.Contains(stdout, leakedToken) || strings.Contains(stderr, leakedToken) ||
+		strings.Contains(stdout, envAdminSecret) || strings.Contains(stderr, envAdminSecret) {
+		t.Fatalf("doctor output leaked secret value: stdout=%s stderr=%s", stdout, stderr)
+	}
+	checks := env["data"].(map[string]any)["checks"].([]any)
+	var srvMsg, tokMsg string
+	for _, item := range checks {
+		m := item.(map[string]any)
+		switch m["name"] {
+		case "config.server":
+			srvMsg = m["message"].(string)
+		case "config.token":
+			tokMsg = m["message"].(string)
+		}
+	}
+	if !strings.Contains(srvMsg, "found top-level server/url") || !strings.Contains(srvMsg, "aota auth login") {
+		t.Fatalf("expected top-level server hint, got %q", srvMsg)
+	}
+	for _, want := range []string{"AOTA_TOKEN", "any non-empty admin or personal token", `found top-level "token"`, "AOTA_ADMIN_TOKEN is set in env"} {
+		if !strings.Contains(tokMsg, want) {
+			t.Fatalf("expected token doctor message to contain %q, got %q", want, tokMsg)
+		}
 	}
 }

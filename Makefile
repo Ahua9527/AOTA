@@ -9,11 +9,11 @@ LDFLAGS  = -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT)
 build: client server
 
 client:
-	CGO_ENABLED=0 go build -trimpath -ldflags="$(LDFLAGS)" -o fenfa ./cmd/fenfa
+	CGO_ENABLED=0 go build -trimpath -ldflags="$(LDFLAGS)" -o aota ./cmd/aota
 
 server: front admin
 	@mkdir -p bin
-	CGO_ENABLED=1 go build -trimpath -ldflags="$(LDFLAGS)" -o bin/fenfa-server ./cmd/server
+	CGO_ENABLED=1 go build -trimpath -ldflags="$(LDFLAGS)" -o bin/aota-server ./cmd/server
 
 # Build frontend only
 front:
@@ -23,7 +23,7 @@ admin:
 	cd web/admin && npm ci && npm run build
 
 run: server
-	./bin/fenfa-server
+	./bin/aota-server
 
 dev:
 	go run ./cmd/server
@@ -37,5 +37,5 @@ test:
 	go test ./...
 
 clean:
-	rm -f fenfa bin/fenfa-server
+	rm -f aota bin/aota-server
 	rm -rf internal/web/dist

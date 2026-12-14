@@ -10,12 +10,12 @@ import (
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 
-	"github.com/openprx/fenfa/internal/config"
-	"github.com/openprx/fenfa/internal/lancache"
-	"github.com/openprx/fenfa/internal/server/handlers"
-	"github.com/openprx/fenfa/internal/server/middleware"
-	"github.com/openprx/fenfa/internal/store"
-	web "github.com/openprx/fenfa/internal/web"
+	"github.com/Ahua9527/AOTA/internal/config"
+	"github.com/Ahua9527/AOTA/internal/lancache"
+	"github.com/Ahua9527/AOTA/internal/server/handlers"
+	"github.com/Ahua9527/AOTA/internal/server/middleware"
+	"github.com/Ahua9527/AOTA/internal/store"
+	web "github.com/Ahua9527/AOTA/internal/web"
 )
 
 func isAllowedUploadOrigin(origin string, db *gorm.DB, cfg *config.Config, reqHost string) bool {
@@ -148,6 +148,7 @@ func RegisterRoutes(g *gin.Engine, db *gorm.DB, cfg *config.Config) {
 	member.PUT("/variants/:variantID", owned, handlers.AdminUpdateVariant(db))
 	member.DELETE("/variants/:variantID", owned, handlers.AdminDeleteVariant(db))
 	member.PUT("/releases/:releaseID", owned, handlers.AdminUpdateRelease(db))
+	member.POST("/releases/:releaseID/resign", owned, handlers.AdminResignRelease(db, cfg))
 	member.DELETE("/releases/:releaseID", owned, handlers.AdminDeleteRelease(db))
 	member.GET("/upload-config", handlers.GetUploadConfig(db, cfg))
 	if cfg.Server.LANCache.Origin != "" {
@@ -181,10 +182,15 @@ func RegisterRoutes(g *gin.Engine, db *gorm.DB, cfg *config.Config) {
 	admin.GET("/api/settings", handlers.GetSystemSettings(db))
 	admin.POST("/api/backup/run", handlers.AdminRunBackup(db))
 	admin.PUT("/api/settings", handlers.UpdateSystemSettings(db))
+	admin.GET("/api/admin-webhook", handlers.AdminGetAdminWebhook(db))
+	admin.PUT("/api/admin-webhook", handlers.AdminPutAdminWebhook(db))
+	admin.DELETE("/api/admin-webhook", handlers.AdminDeleteAdminWebhook(db))
+	admin.POST("/api/admin-webhook/test", handlers.AdminTestAdminWebhook(db, cfg))
 	admin.GET("/api/apple/status", handlers.AppleStatus(db))
 	admin.GET("/api/apple/devices", handlers.AppleListDevices(db))
 	admin.POST("/api/devices/:id/register-apple", handlers.RegisterDeviceToApple(db, cfg))
 	admin.POST("/api/devices/register-apple", handlers.BatchRegisterDevicesToApple(db, cfg))
+	admin.POST("/api/ios_devices", handlers.AddIOSDevice(db, cfg))
 	admin.GET("/api/variants/:variantID/signing", handlers.AdminGetVariantSigning(db))
 	admin.PUT("/api/variants/:variantID/signing", handlers.AdminPutVariantSigning(db))
 	admin.DELETE("/api/variants/:variantID/signing", handlers.AdminDeleteVariantSigning(db))

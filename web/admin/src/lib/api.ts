@@ -1,7 +1,12 @@
-import type { AccessMode, AccessToken, AdminRelease, AdminVariant, BackupResult, BatchRegisterResult, EventItem, IOSDevice, IOSVariantOption, ProductDetail, ProductSummary, ProductWebhook, ReleaseUpdateInput, ShareLink, SigningSecret, SystemSettings, VariantOption, VariantSigning, WebhookKind, WhoAmI } from '../types'
+import i18n from '../i18n'
+import type {
+  AccessMode, AccessToken, AdminRelease, AdminVariant, BackupResult, BatchRegisterResult, EventItem,
+  IOSDevice, IOSVariantOption, ManualResignResult, ProductDetail, ProductSummary, ProductWebhook,
+  ReleaseUpdateInput, ShareLink, SigningSecret, SystemSettings, VariantOption, VariantSigning, WebhookKind, WhoAmI,
+} from '../types'
 
-const TOKEN_KEY = 'fenfa_admin_token'
-export const AUTH_ERROR_EVENT = 'fenfa:auth-error'
+const TOKEN_KEY = 'aota_admin_token'
+export const AUTH_ERROR_EVENT = 'aota:auth-error'
 const enc = encodeURIComponent
 
 export const getToken = (): string => { try { return localStorage.getItem(TOKEN_KEY) || '' } catch { return '' } }
@@ -15,39 +20,58 @@ export class ApiError extends Error {
 interface Envelope<T> { ok: boolean; data?: T; error?: { code?: string; message?: string } }
 
 const ERR_MAP: Array<[RegExp, string]> = [
-  [/file extension mismatch/i, '文件类型与平台不匹配'], [/invalid archive/i, '安装包文件无效'],
-  [/missing app_file/i, '请选择安装包文件'], [/missing variant_id/i, '缺少目标平台'],
-  [/variant not found/i, '平台不存在'], [/product not published/i, '产品尚未公开'],
-  [/product not found/i, '产品不存在'], [/slug already exists/i, '路径别名已被使用'],
-  [/invalid product payload/i, '产品信息不完整'], [/invalid variant payload/i, '平台信息不完整'],
-  [/primary domain is required/i, '主域名不能为空'], [/organization is required/i, '组织名称不能为空'],
-  [/settings not found/i, '系统设置不存在'], [/Apple API credentials not configured/i, 'Apple API 凭据尚未配置'],
-  [/Apple API not configured/i, 'Apple API 尚未配置'], [/Failed to create client/i, 'Apple 凭据无效'],
-  [/webhook url is required/i, '请填写 Webhook 地址'], [/webhook url must be/i, 'Webhook 地址须以 http:// 或 https:// 开头'],
-  [/webhook not configured/i, '尚未配置更新通知'],
-  [/identifier must be the bundle ID/i, 'Bundle ID 或包名格式不正确'], [/Android signing requires key_alias/i, '请填写密钥别名'],
-  [/unsupported signing secret/i, '不支持的签名文件'],
-  [/password access requires a password/i, '请设置访问密码'], [/password must be at most/i, '访问密码不能超过 128 个字符'],
-  [/days must be/i, '有效期须为 1 至 365 天，备注不超过 128 个字符'], [/share link not found/i, '分享链接不存在'],
-  [/backups need S3/i, '备份需要先填写完整的 S3 / R2 凭据'], [/backup is already running/i, '已有备份正在进行，请稍后再试'],
-  [/backup_interval_hours must be/i, '备份间隔须为 1 至 168 小时'], [/backup_keep must be/i, '保留份数须为 1 至 365'],
-  [/retain_releases must be/i, '保留版本数须为 0 至 1000'],
-  [/network/i, '网络连接失败，请稍后重试'],
+  [/file extension mismatch/i, 'errors.fileExtensionMismatch'],
+  [/invalid archive/i, 'errors.invalidArchive'],
+  [/missing app_file/i, 'errors.missingAppFile'],
+  [/missing variant_id/i, 'errors.missingVariantId'],
+  [/variant not found/i, 'errors.variantNotFound'],
+  [/product not published/i, 'errors.productNotPublished'],
+  [/product not found/i, 'errors.productNotFound'],
+  [/slug already exists/i, 'errors.slugExists'],
+  [/invalid product payload/i, 'errors.invalidProductPayload'],
+  [/invalid variant payload/i, 'errors.invalidVariantPayload'],
+  [/primary domain is required/i, 'errors.primaryDomainRequired'],
+  [/organization is required/i, 'errors.organizationRequired'],
+  [/settings not found/i, 'errors.settingsNotFound'],
+  [/Apple API credentials not configured/i, 'errors.appleCredsNotConfigured'],
+  [/Apple API not configured/i, 'errors.appleNotConfigured'],
+  [/Failed to create client/i, 'errors.appleInvalidCreds'],
+  [/webhook url is required/i, 'errors.webhookUrlRequired'],
+  [/webhook url must be/i, 'errors.webhookUrlScheme'],
+  [/webhook not configured/i, 'errors.webhookNotConfigured'],
+  [/identifier must be the bundle ID/i, 'errors.invalidIdentifier'],
+  [/Android signing requires key_alias/i, 'errors.androidKeyAliasRequired'],
+  [/unsupported signing secret/i, 'errors.unsupportedSigningSecret'],
+  [/password access requires a password/i, 'errors.passwordRequired'],
+  [/password must be at most/i, 'errors.passwordTooLong'],
+  [/days must be/i, 'errors.invalidShareDays'],
+  [/share link not found/i, 'errors.shareLinkNotFound'],
+  [/backups need S3/i, 'errors.backupsNeedS3'],
+  [/backup is already running/i, 'errors.backupRunning'],
+  [/backup_interval_hours must be/i, 'errors.invalidBackupInterval'],
+  [/backup_keep must be/i, 'errors.invalidBackupKeep'],
+  [/retain_releases must be/i, 'errors.invalidRetainReleases'],
+  [/network/i, 'errors.networkError'],
 ]
 
 export function translateApiMessage(message?: string, code?: string): string {
   const raw = message || ''
-  if (code === 'PARSE_ERROR' || /parse error/i.test(raw)) return '安装包解析失败，请确认文件完整'
-  if (code === 'SIGNING_FAILED') return `签名或公证失败，版本未发布。${raw}`
-  if (code === 'NOT_NOTARIZED') return '只接受已公证的 macOS 安装包，版本未发布。请用 Developer ID 给 dmg / pkg / App 本身签名，提交公证并装订（xcrun notarytool submit --wait，再 xcrun stapler staple）后重新上传，或在后台为这个平台开启自动签名公证。如果确认已公证，可能是暂时连不上 Apple，请重试。'
-  if (code === 'WEBHOOK_FAILED') return `测试消息发送失败：${raw}`
-  if (code === 'SECRET_KEY_MISSING') return '服务器没有设置 FENFA_SECRET_KEY，无法保存签名材料'
-  if (code === 'IDENTITY_EXISTS') return '已经有 iOS 分发证书，请先删除再添加'
-  if (code === 'APPLE_NOT_CONFIGURED') return '请先在「系统设置」里配置 Apple Developer API'
-  if (code === 'APPLE') return `Apple 拒绝了请求：${raw}`
-  if (code === 'TOO_LARGE') return '文件过大，签名文件不能超过 2 MB'
-  if (code === 'BACKUP_FAILED') return `备份失败：${raw}`
-  return ERR_MAP.find(([p]) => p.test(raw))?.[1] || raw || '请求失败'
+  const t = i18n.t.bind(i18n)
+  if (code === 'PARSE_ERROR' || /parse error/i.test(raw)) return t('errors.parseError')
+  if (code === 'SIGNING_FAILED') return t('errors.signingFailed', { raw })
+  if (code === 'SIGNING_NOT_CONFIGURED') return t('errors.signingNotConfigured')
+  if (code === 'LAN_ONLY') return t('errors.lanOnly')
+  if (code === 'INVALID_PLATFORM') return t('errors.invalidPlatformResign')
+  if (code === 'NOT_NOTARIZED') return t('errors.notNotarized')
+  if (code === 'WEBHOOK_FAILED') return t('errors.webhookFailed', { raw })
+  if (code === 'SECRET_KEY_MISSING') return t('errors.secretKeyMissing')
+  if (code === 'IDENTITY_EXISTS') return t('errors.identityExists')
+  if (code === 'APPLE_NOT_CONFIGURED') return t('errors.appleSettingsRequired')
+  if (code === 'APPLE') return t('errors.appleRejected', { raw })
+  if (code === 'TOO_LARGE') return t('errors.tooLarge')
+  if (code === 'BACKUP_FAILED') return t('errors.backupFailedWithMsg', { raw })
+  const mappedKey = ERR_MAP.find(([p]) => p.test(raw))?.[1]
+  return mappedKey ? t(mappedKey) : raw || t('errors.requestFailed')
 }
 
 const authFailed = (status: number) => { if (status === 401 || status === 403) window.dispatchEvent(new Event(AUTH_ERROR_EVENT)) }
@@ -57,12 +81,12 @@ async function api<T>(path: string, init: RequestInit = {}, tokenOverride?: stri
   headers.set('X-Auth-Token', tokenOverride ?? getToken())
   if (init.body && !(init.body instanceof FormData)) headers.set('Content-Type', 'application/json')
   let res: Response
-  try { res = await fetch(path, { ...init, headers }) } catch { throw new ApiError('网络连接失败，请稍后重试', 0, 'NETWORK') }
+  try { res = await fetch(path, { ...init, headers }) } catch { throw new ApiError(i18n.t('errors.networkError'), 0, 'NETWORK') }
   let payload: Envelope<T>
-  try { payload = (await res.json()) as Envelope<T> } catch { payload = { ok: false, error: { code: 'INVALID_RESPONSE', message: '服务响应异常' } } }
+  try { payload = (await res.json()) as Envelope<T> } catch { payload = { ok: false, error: { code: 'INVALID_RESPONSE', message: i18n.t('errors.invalidResponse') } } }
   if (!res.ok || !payload.ok) {
     if (tokenOverride === undefined) authFailed(res.status)
-    const msg = tokenOverride !== undefined && res.status === 403 ? 'Token 无效' : translateApiMessage(payload.error?.message, payload.error?.code)
+    const msg = tokenOverride !== undefined && res.status === 403 ? i18n.t('errors.invalidToken') : translateApiMessage(payload.error?.message, payload.error?.code)
     throw new ApiError(msg, res.status, payload.error?.code)
   }
   return payload.data as T
@@ -81,6 +105,7 @@ export const createVariant = (pid: string, input: Partial<AdminVariant> & { plat
 export const updateVariant = (id: string, input: Partial<AdminVariant>) => jsonReq<{ variant: AdminVariant }>(`/admin/api/variants/${enc(id)}`, 'PUT', input)
 export const deleteVariant = (id: string) => jsonReq<void>(`/admin/api/variants/${enc(id)}`, 'DELETE')
 export const updateRelease = (id: string, input: ReleaseUpdateInput) => jsonReq<{ release: AdminRelease }>(`/admin/api/releases/${enc(id)}`, 'PUT', input)
+export const resignRelease = (id: string, input?: { no_lan_cache?: boolean }) => jsonReq<ManualResignResult>(`/admin/api/releases/${enc(id)}/resign`, 'POST', input)
 export const deleteRelease = (id: string) => jsonReq<void>(`/admin/api/releases/${enc(id)}`, 'DELETE')
 export const getProductWebhook = (pid: string) => api<ProductWebhook>(`/admin/api/products/${enc(pid)}/webhook`)
 export const saveProductWebhook = (pid: string, input: { kind: WebhookKind; url?: string; secret?: string }) => jsonReq<ProductWebhook>(`/admin/api/products/${enc(pid)}/webhook`, 'PUT', input)
@@ -90,8 +115,11 @@ export const createShareLink = (pid: string, input: { days: number; label?: stri
 export const deleteShareLink = (pid: string, id: string) => jsonReq<void>(`/admin/api/products/${enc(pid)}/share-links/${enc(id)}`, 'DELETE')
 export const testProductWebhook = (pid: string) => jsonReq<{ sent: boolean }>(`/admin/api/products/${enc(pid)}/webhook/test`, 'POST')
 
-export interface ParseResult { app_name?: string; bundle_id?: string; package_name?: string; version?: string; version_name?: string; build?: string | number; version_code?: number; min_os?: string; min_sdk?: string; platform?: string }
-// File uploads go to the upload domain from system settings when one is set.
+export interface ParseResult {
+  app_name?: string; bundle_id?: string; package_name?: string; version?: string; version_name?: string
+  build?: string | number; version_code?: number; min_os?: string; min_sdk?: string; platform?: string
+}
+
 async function uploadBase(): Promise<string> {
   const d = ((await api<{ upload_domain?: string }>('/admin/api/upload-config')).upload_domain || '').trim().replace(/\/+$/, '')
   return !d || /^https?:\/\//i.test(d) ? d : `https://${d}`
@@ -123,7 +151,7 @@ export async function uploadRelease(form: FormData, onProgress: (percent: number
       if (req.status >= 200 && req.status < 300 && payload.ok && payload.data) { onProgress(100); resolve(payload.data) }
       else reject(new ApiError(translateApiMessage(payload.error?.message, payload.error?.code), req.status, payload.error?.code))
     }
-    req.onerror = () => reject(new ApiError('上传中断，请重试', 0, 'NETWORK'))
+    req.onerror = () => reject(new ApiError(i18n.t('errors.uploadInterrupted'), 0, 'NETWORK'))
     req.send(form)
   })
 }
@@ -138,6 +166,8 @@ export const listIOSVariants = async (): Promise<IOSVariantOption[]> => (await a
 export const renameIOSDevice = (id: string, device_name: string) => jsonReq<{ device_name: string }>(`/admin/api/ios_devices/${enc(id)}`, 'PATCH', { device_name })
 export const listVariants = async (): Promise<VariantOption[]> => (await api<{ items: VariantOption[] }>('/admin/api/variants')).items || []
 export const registerDeviceToApple = (id: string) => jsonReq<{ message?: string; apple_device_id?: string; resigning?: number }>(`/admin/api/devices/${enc(id)}/register-apple`, 'POST')
+export const addIOSDevice = (input: { udid: string; device_name: string; variant_id?: string }) =>
+  jsonReq<{ id: string; apple_device_id?: string; resigning?: number }>('/admin/api/ios_devices', 'POST', input)
 export const registerDevicesBatch = (ids: string[]) => jsonReq<{ success_count: number; fail_count: number; results: BatchRegisterResult[]; resigning?: number }>('/admin/api/devices/register-apple', 'POST', { device_ids: ids })
 
 export interface EventFilters { type?: string; variantID?: string; limit?: number; offset?: number; from?: string; to?: string }
@@ -160,7 +190,6 @@ export const getTokenSecret = async (id: string): Promise<string> => (await api<
 export const deleteToken = (id: string) => jsonReq<void>(`/admin/api/tokens/${enc(id)}`, 'DELETE')
 
 export const listSigningSecrets = () => api<{ items: SigningSecret[]; secret_key_configured: boolean }>('/admin/api/signing/secrets')
-/** Stores a signing file, or a short text value such as a password, encrypted on the server. */
 export function putSigningSecret(scope: string, name: string, content: File | string) {
   const form = new FormData()
   form.append('scope', scope); form.append('name', name)
@@ -178,6 +207,10 @@ export const updateSettings = (input: Record<string, unknown>) => jsonReq<System
 export const runBackup = () => jsonReq<BackupResult>('/admin/api/backup/run', 'POST')
 export interface AppleStatus { configured: boolean; connected: boolean; message: string }
 export const getAppleStatus = () => api<AppleStatus>('/admin/api/apple/status')
+export const getAdminWebhook = () => api<ProductWebhook>('/admin/api/admin-webhook')
+export const saveAdminWebhook = (input: { kind: WebhookKind; url?: string; secret?: string }) => jsonReq<ProductWebhook>('/admin/api/admin-webhook', 'PUT', input)
+export const deleteAdminWebhook = () => jsonReq<ProductWebhook>('/admin/api/admin-webhook', 'DELETE')
+export const testAdminWebhook = () => jsonReq<{ sent: boolean }>('/admin/api/admin-webhook/test', 'POST')
 
 export async function copyText(value: string): Promise<boolean> {
   try { if (navigator.clipboard?.writeText) { await navigator.clipboard.writeText(value); return true } } catch {}
@@ -193,7 +226,7 @@ export async function copyText(value: string): Promise<boolean> {
 
 export async function downloadWithToken(path: string, filename: string): Promise<void> {
   const res = await fetch(path, { headers: { 'X-Auth-Token': getToken() } })
-  if (!res.ok) { authFailed(res.status); throw new ApiError('导出失败', res.status) }
+  if (!res.ok) { authFailed(res.status); throw new ApiError(i18n.t('common.exportFailed'), res.status) }
   const url = URL.createObjectURL(await res.blob())
   const a = Object.assign(document.createElement('a'), { href: url, download: filename })
   document.body.appendChild(a); a.click(); a.remove()

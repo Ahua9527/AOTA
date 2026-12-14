@@ -29,7 +29,7 @@ type Config struct {
 		PrivateS3        bool     `json:"private_s3"`
 		LANCache         LANCache `json:"lan_cache"`
 		// SecretKey encrypts signing material in the database. It is read
-		// only from FENFA_SECRET_KEY so it never lands in config files or /data.
+		// only from AOTA_SECRET_KEY so it never lands in config files or /data.
 		SecretKey []byte `json:"-"`
 	} `json:"server"`
 	Auth struct {
@@ -49,9 +49,11 @@ func Default() *Config {
 	c.Server.Port = "8000"
 	c.Server.PrimaryDomain = "http://localhost:8000"
 	c.Server.SecondaryDomains = []string{}
-	c.Server.Organization = "Fenfa Distribution"
-	c.Server.BundleIDPrefix = "com.fenfa.profile"
+	c.Server.Organization = "AOTA Distribution"
+	c.Server.BundleIDPrefix = "com.aota.profile"
 	c.Server.DataDir = "data"
+	c.Server.LANCache.OfficeNetworks = []string{}
+	c.Server.LANCache.TrustedProxies = []string{}
 	return c
 }
 
@@ -84,11 +86,11 @@ func Load(path string) (*Config, error) {
 		u, err := url.Parse(c.GetPrimaryDomain())
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" ||
 			u.User != nil || (u.Path != "" && u.EscapedPath() != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
-			return nil, errors.New("MCP requires server.primary_domain to be an HTTP or HTTPS origin, such as https://fenfa.example.com")
+			return nil, errors.New("MCP requires server.primary_domain to be an HTTP or HTTPS origin, such as https://ota.example.com")
 		}
 	}
 	if len(c.Auth.AdminTokens) == 0 {
-		return nil, errors.New("configure FENFA_ADMIN_TOKEN or auth.admin_tokens before starting the server")
+		return nil, errors.New("configure AOTA_ADMIN_TOKEN or auth.admin_tokens before starting the server")
 	}
 	for _, token := range c.Auth.AdminTokens {
 		switch strings.TrimSpace(token) {
@@ -100,38 +102,72 @@ func Load(path string) (*Config, error) {
 }
 
 func applyEnv(c *Config) error {
-	for env, dst := range map[string]*string{
-		"FENFA_PORT": &c.Server.Port, "FENFA_DB_PATH": &c.Server.DBPath,
-		"FENFA_SIGNING_DIR": &c.Server.SigningDir, "FENFA_PRIMARY_DOMAIN": &c.Server.PrimaryDomain,
+	for _, pair := range []struct {
+		key string
+		dst *string
+	}{
+		{"AOTA_PORT", &c.Server.Port},
+		{"AOTA_DB_PATH", &c.Server.DBPath},
+		{"AOTA_SIGNING_DIR", &c.Server.SigningDir},
+		{"AOTA_PRIMARY_DOMAIN", &c.Server.PrimaryDomain},
+		{"AOTA_ORGANIZATION", &c.Server.Organization},
+		{"AOTA_BUNDLE_ID_PREFIX", &c.Server.BundleIDPrefix},
+		{"AOTA_LAN_CACHE_ORIGIN", &c.Server.LANCache.Origin},
 	} {
-		if v := os.Getenv(env); v != "" {
-			*dst = v
+		if v := strings.TrimSpace(os.Getenv(pair.key)); v != "" {
+			*pair.dst = v
 		}
 	}
-	if v := os.Getenv("FENFA_DATA_DIR"); v != "" {
+	if v := strings.TrimSpace(os.Getenv("AOTA_SECONDARY_DOMAINS")); v != "" {
+		c.Server.SecondaryDomains = parseCSVEnv(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("AOTA_OFFICE_NETWORKS")); v != "" {
+		c.Server.LANCache.OfficeNetworks = parseCSVEnv(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("AOTA_TRUSTED_PROXIES")); v != "" {
+		c.Server.LANCache.TrustedProxies = parseCSVEnv(v)
+	}
+	if v := os.Getenv("AOTA_DATA_DIR"); v != "" {
 		c.Server.DataDir = v
-		if os.Getenv("FENFA_DB_PATH") == "" {
+		if os.Getenv("AOTA_DB_PATH") == "" {
 			c.Server.DBPath = ""
 		}
 	}
-	if v := os.Getenv("FENFA_ADMIN_TOKEN"); v != "" {
+	if v := os.Getenv("AOTA_ADMIN_TOKEN"); v != "" {
 		c.Auth.AdminTokens = []string{v}
 	}
-	if v := os.Getenv("FENFA_MCP_ENABLED"); v != "" {
+	if v := strings.TrimSpace(os.Getenv("AOTA_MCP_ENABLED")); v != "" {
 		enabled, err := strconv.ParseBool(v)
 		if err != nil {
-			return errors.New("FENFA_MCP_ENABLED must be true or false")
+			return errors.New("AOTA_MCP_ENABLED must be true or false")
 		}
 		c.Server.MCPEnabled = enabled
 	}
-	if v := os.Getenv("FENFA_SECRET_KEY"); v != "" {
+	if v := strings.TrimSpace(os.Getenv("AOTA_PRIVATE_S3")); v != "" {
+		enabled, err := strconv.ParseBool(v)
+		if err != nil {
+			return errors.New("AOTA_PRIVATE_S3 must be true or false")
+		}
+		c.Server.PrivateS3 = enabled
+	}
+	if v := os.Getenv("AOTA_SECRET_KEY"); v != "" {
 		key, err := base64.StdEncoding.DecodeString(strings.TrimSpace(v))
 		if err != nil || len(key) != 32 {
-			return errors.New("FENFA_SECRET_KEY must be 32 random bytes in base64 (openssl rand -base64 32)")
+			return errors.New("AOTA_SECRET_KEY must be 32 random bytes in base64 (openssl rand -base64 32)")
 		}
 		c.Server.SecretKey = key
 	}
 	return nil
+}
+
+func parseCSVEnv(raw string) []string {
+	out := []string{}
+	for _, part := range strings.Split(raw, ",") {
+		if item := strings.TrimSpace(part); item != "" {
+			out = append(out, item)
+		}
+	}
+	return out
 }
 
 func (c *Config) validateLANCache() error {
@@ -160,9 +196,9 @@ func IsHTTPSOrigin(raw string) bool {
 }
 
 func LANCacheKey() ([]byte, error) {
-	key, err := base64.StdEncoding.DecodeString(os.Getenv("FENFA_LAN_CACHE_KEY"))
+	key, err := base64.StdEncoding.DecodeString(os.Getenv("AOTA_LAN_CACHE_KEY"))
 	if err != nil || len(key) != 32 {
-		return nil, errors.New("FENFA_LAN_CACHE_KEY must be 32 random bytes in base64 (openssl rand -base64 32)")
+		return nil, errors.New("AOTA_LAN_CACHE_KEY must be 32 random bytes in base64 (openssl rand -base64 32)")
 	}
 	return key, nil
 }
@@ -183,12 +219,12 @@ func (c *Config) GetOrganization() string {
 	if c.Server.Organization != "" {
 		return c.Server.Organization
 	}
-	return "Fenfa Distribution"
+	return "AOTA Distribution"
 }
 
 func (c *Config) GetBundleIDPrefix() string {
 	if c.Server.BundleIDPrefix != "" {
 		return c.Server.BundleIDPrefix
 	}
-	return "com.fenfa.profile"
+	return "com.aota.profile"
 }

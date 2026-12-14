@@ -1,23 +1,31 @@
-import { useEffect, useId, type ReactNode } from 'react'
+import type { ReactNode } from 'react'
+import { Drawer } from 'vaul'
+import { useTranslation } from 'react-i18next'
+import { Icon } from './Icon'
 
+/**
+ * Native-feeling swipe-to-dismiss mobile bottom drawer powered by Vaul.
+ */
 export function Sheet({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
-  const titleID = useId()
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose() }
-    document.addEventListener('keydown', onKey)
-    return () => document.removeEventListener('keydown', onKey)
-  }, [onClose])
+  const { t } = useTranslation()
 
   return (
-    <div className="sheet-mask" onClick={onClose}>
-      <section className="sheet" role="dialog" aria-modal="true" aria-labelledby={titleID} onClick={(e) => e.stopPropagation()}>
-        <div className="sheet-grab" aria-hidden="true" />
-        <div className="sheet-head">
-          <h2 className="sheet-title" id={titleID}>{title}</h2>
-          <button type="button" className="sheet-done" onClick={onClose}>完成</button>
-        </div>
-        {children}
-      </section>
-    </div>
+    <Drawer.Root open onOpenChange={(open) => { if (!open) onClose() }}>
+      <Drawer.Portal>
+        <Drawer.Overlay className="sheet-mask" />
+        <Drawer.Content className="sheet sheet--vaul" aria-describedby={undefined}>
+          <div className="sheet-grab" aria-hidden="true" />
+          <div className="sheet-head">
+            <Drawer.Title className="sheet-title">{title}</Drawer.Title>
+            <Drawer.Close asChild>
+              <button type="button" className="sheet-close" aria-label={t('common.close')}>
+                <Icon name="x" size={16} />
+              </button>
+            </Drawer.Close>
+          </div>
+          {children}
+        </Drawer.Content>
+      </Drawer.Portal>
+    </Drawer.Root>
   )
 }

@@ -9,7 +9,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"github.com/openprx/fenfa/internal/store"
+	"github.com/Ahua9527/AOTA/internal/store"
 )
 
 func TestProductIconServesStoredFile(t *testing.T) {
@@ -44,6 +44,9 @@ func TestProductIconServesStoredFile(t *testing.T) {
 
 	if rr.Code != http.StatusOK {
 		t.Fatalf("expected status 200, got %d", rr.Code)
+	}
+	if got := rr.Header().Get("Access-Control-Allow-Origin"); got != "*" {
+		t.Fatalf("expected Access-Control-Allow-Origin *, got %q", got)
 	}
 	if body := rr.Body.Bytes(); string(body) != string(want) {
 		t.Fatalf("expected icon body %q, got %q", want, body)

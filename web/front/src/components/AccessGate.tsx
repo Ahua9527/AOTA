@@ -1,41 +1,106 @@
 import { useState, type FormEvent } from 'react'
+import { useTranslation } from 'react-i18next'
 import { AppIcon } from './AppIcon'
+import { BrandMark, Icon } from './Icon'
+import { LanguageToggle } from './LanguageToggle'
+import { ThemeToggle } from './ThemeToggle'
 import { unlockProduct } from '../lib/api'
+import { joinClasses } from '../lib/format'
 import type { AccessMode, ProductInfo } from '../types'
 
 /** Shown instead of the install page until the visitor has access. */
-export function AccessGate({ productKey, product, mode, shareInvalid, onUnlocked }: {
-  productKey: string; product: ProductInfo; mode: AccessMode; shareInvalid: boolean; onUnlocked: () => void
+export function AccessGate({
+  productKey, product, mode, shareInvalid, onUnlocked,
+}: {
+  productKey: string
+  product: ProductInfo
+  mode: AccessMode
+  shareInvalid: boolean
+  onUnlocked: () => void
 }) {
+  const { t } = useTranslation()
   const [password, setPassword] = useState('')
+  const [revealed, setRevealed] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [shake, setShake] = useState(false)
 
   async function submit(e: FormEvent) {
     e.preventDefault()
     if (!password || busy) return
     setBusy(true); setError('')
-    try { await unlockProduct(productKey, { password }); onUnlocked() }
-    catch (err) { setError(err instanceof Error ? err.message : '验证失败，请重试'); setBusy(false) }
+    try {
+      await unlockProduct(productKey, { password })
+      onUnlocked()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t('common.verifyFailedRetry'))
+      setBusy(false)
+      setShake(true)
+      window.setTimeout(() => setShake(false), 380)
+    }
   }
 
   const askPassword = mode === 'password'
-  const meta = shareInvalid ? '链接已失效或已过期' : askPassword ? '此安装页需要密码' : '此安装页仅限分享链接访问'
+  const meta = shareInvalid ? t('gate.shareInvalidMeta') : askPassword ? t('gate.passwordMeta') : t('gate.linkOnlyMeta')
+
   return (
-    <div className="m-page state-page gate-page">
-      <header className="m-top"><span className="wordmark">Fenfa</span><span /></header>
-      <main className="state-stage">
-        <AppIcon product={product} className="app-icon app-icon--state" faded={!askPassword} />
-        <h1 className="m-app-name">{product.name}</h1>
-        <p className="m-meta">{meta}</p>
-        {askPassword ? (
-          <form className="gate-form" onSubmit={submit}>
-            {shareInvalid ? <p className="gate-note">也可以输入访问密码继续。</p> : null}
-            <input className="gate-input" type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="输入访问密码" aria-label="访问密码" autoComplete="current-password" autoFocus />
-            {error ? <p className="gate-error" role="alert">{error}</p> : null}
-            <button type="submit" className="cta cta--primary cta--wide" disabled={busy || !password}>{busy ? '正在验证…' : '进入'}</button>
-          </form>
-        ) : <p className="gate-note">{shareInvalid ? '请向发布者索取新的分享链接。' : '请向发布者索取有效的分享链接。'}</p>}
+    <div className="gate-shell">
+      <div className="ambient-glow" aria-hidden="true" />
+      <header className="m-top gate-top">
+        <span className="brand-lockup">
+          <BrandMark size={20} />
+          <span className="wordmark">AOTA</span>
+        </span>
+        <div className="m-top-right">
+          <span className="top-pill">
+            <Icon name="lock" size={12} />
+            <span>{t('gate.protectedBadge')}</span>
+          </span>
+          <ThemeToggle variant="icon" />
+          <LanguageToggle variant="icon" />
+        </div>
+      </header>
+      <main className="gate-stage">
+        <section className={joinClasses('gate-card', shake && 'anim-shake')}>
+          <AppIcon product={product} className="app-icon app-icon--state" faded={!askPassword} />
+          <h1 className="m-app-name">{product.name}</h1>
+          <p className="m-meta">{meta}</p>
+          {askPassword ? (
+            <form className="gate-form" onSubmit={submit}>
+              {shareInvalid ? <p className="gate-note">{t('gate.shareInvalidFallback')}</p> : null}
+              <div className="gate-input-wrap">
+                <input
+                  className="gate-input"
+                  type={revealed ? 'text' : 'password'}
+                  value={password}
+                  onChange={(e) => { setPassword(e.target.value); if (error) setError('') }}
+                  placeholder={t('gate.passwordPlaceholder')}
+                  aria-label={t('gate.passwordAria')}
+                  autoComplete="current-password"
+                  autoFocus
+                />
+                {password ? (
+                  <button
+                    type="button"
+                    className="gate-eye"
+                    onClick={() => setRevealed((v) => !v)}
+                    aria-label={revealed ? t('gate.hidePassword') : t('gate.showPassword')}
+                  >
+                    <Icon name={revealed ? 'eye-off' : 'eye'} size={17} />
+                  </button>
+                ) : null}
+              </div>
+              {error ? <p className="gate-error" role="alert">{error}</p> : null}
+              <button type="submit" className="cta cta--primary cta--wide cta-sheen" disabled={busy || !password}>
+                <span>{busy ? t('gate.verifying') : t('gate.unlockEnter')}</span>
+              </button>
+            </form>
+          ) : (
+            <p className="gate-note">
+              {shareInvalid ? t('gate.linkExpiredNote') : t('gate.linkRequiredNote')}
+            </p>
+          )}
+        </section>
       </main>
     </div>
   )

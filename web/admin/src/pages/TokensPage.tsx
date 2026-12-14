@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
+import { useTranslation } from 'react-i18next'
 import { Field, Modal, useFeedback } from '../components/Feedback'
+import { Icon } from '../components/Icon'
+import { CopyButton, EmptyState } from '../components/Primitives'
 import { copyText, createToken, deleteToken, getTokenSecret, listTokens, rotateToken, updateToken } from '../lib/api'
 import { formatDateTime } from '../lib/format'
 import type { AccessToken, ProductSummary } from '../types'
@@ -7,6 +10,7 @@ import type { AccessToken, ProductSummary } from '../types'
 type Editing = { mode: 'create' } | { mode: 'edit'; token: AccessToken }
 
 export function TokensPage({ products }: { products: ProductSummary[] }) {
+  const { t } = useTranslation()
   const { notify, confirm } = useFeedback()
   const [tokens, setTokens] = useState<AccessToken[]>([])
   const [loading, setLoading] = useState(true)
@@ -16,122 +20,204 @@ export function TokensPage({ products }: { products: ProductSummary[] }) {
 
   const load = useCallback(async () => {
     setLoading(true); setError('')
-    try { setTokens(await listTokens()) } catch (e) { setError(e instanceof Error ? e.message : '加载失败') } finally { setLoading(false) }
-  }, [])
+    try { setTokens(await listTokens()) }
+    catch (e) { setError(e instanceof Error ? e.message : t('common.loadFailed')) }
+    finally { setLoading(false) }
+  }, [t])
   useEffect(() => { void load() }, [load])
 
-  async function revoke(t: AccessToken) {
-    const ok = await confirm({ title: `吊销「${t.name}」的 Token？`, message: '吊销后立即失效，使用它的 CLI 和 MCP 会马上被拒绝。产品和版本不受影响。', confirmText: '吊销', danger: true })
+  async function revoke(tok: AccessToken) {
+    const ok = await confirm({
+      title: t('tokens.revokeTitle', { name: tok.name }),
+      message: t('tokens.revokeMsg'),
+      confirmText: t('tokens.revokeConfirm'),
+      danger: true,
+    })
     if (!ok) return
-    try { await deleteToken(t.id); setTokens((cur) => cur.filter((x) => x.id !== t.id)); notify('已吊销', 'success') }
-    catch (e) { notify(e instanceof Error ? e.message : '吊销失败', 'danger') }
-  }
-
-  // Safari may refuse to copy after the request returns; the dialog then lets the admin copy by hand.
-  async function copyStored(t: AccessToken) {
     try {
-      const secret = await getTokenSecret(t.id)
-      if (await copyText(secret)) notify(`已复制${t.name}的 Token`, 'success')
-      else setShown({ token: { ...t, token: secret }, kind: 'stored' })
-    } catch (e) { notify(e instanceof Error ? e.message : '复制失败', 'danger') }
+      await deleteToken(tok.id)
+      setTokens((cur) => cur.filter((x) => x.id !== tok.id))
+      notify(t('tokens.revokedToast'), 'success')
+    } catch (e) {
+      notify(e instanceof Error ? e.message : t('tokens.revokeFailed'), 'danger')
+    }
   }
 
-  async function rotate(t: AccessToken) {
-    const ok = await confirm({ title: `轮转「${t.name}」的 Token？`, message: '会生成一个新 Token，旧 Token 立即失效：用它登录的 CLI、MCP、CI 和管理后台会马上被拒绝，需要换成新 Token。使用人和产品权限不变。', confirmText: '轮转', danger: true })
+  async function copyStored(tok: AccessToken) {
+    try {
+      const secret = await getTokenSecret(tok.id)
+      if (await copyText(secret)) notify(t('tokens.copiedUserToken', { name: tok.name }), 'success')
+      else setShown({ token: { ...tok, token: secret }, kind: 'stored' })
+    } catch (e) {
+      notify(e instanceof Error ? e.message : t('common.copyFailed'), 'danger')
+    }
+  }
+
+  async function rotate(tok: AccessToken) {
+    const ok = await confirm({
+      title: t('tokens.rotateTitle', { name: tok.name }),
+      message: t('tokens.rotateMsg'),
+      confirmText: t('tokens.rotateConfirm'),
+      danger: true,
+    })
     if (!ok) return
-    try { const res = await rotateToken(t.id); setTokens((cur) => cur.map((x) => (x.id === t.id ? res.token : x))); setShown({ token: res.token, kind: 'rotated' }) }
-    catch (e) { notify(e instanceof Error ? e.message : '轮转失败', 'danger') }
+    try {
+      const res = await rotateToken(tok.id)
+      setTokens((cur) => cur.map((x) => (x.id === tok.id ? res.token : x)))
+      setShown({ token: res.token, kind: 'rotated' })
+    } catch (e) {
+      notify(e instanceof Error ? e.message : t('tokens.rotateFailed'), 'danger')
+    }
   }
 
   return (
-    <>
-      <div className="page-head">
-        <h1 className="page-title">个人 Token</h1>
-        <button type="button" className="btn btn--primary" onClick={() => setEditing({ mode: 'create' })}>新建 Token</button>
-      </div>
+    <div className="page-stack">
+      <header className="page-header">
+        <div>
+          <h1 className="page-title">{t('tokens.title')}</h1>
+          <p className="page-desc">{t('tokens.desc')}</p>
+        </div>
+        <button type="button" className="btn btn--primary cta-sheen" onClick={() => setEditing({ mode: 'create' })}>
+          <Icon name="plus" size={15} />
+          <span>{t('tokens.newToken')}</span>
+        </button>
+      </header>
+
       {error ? <p className="form-error">{error}</p> : null}
-      {loading ? <p className="empty-line">正在加载…</p> : tokens.length === 0 ? <p className="empty-line">还没有个人 Token。</p> : (
-        <div className="device-list">
-          {tokens.map((t) => (
-            <div className="token-row" key={t.id}>
-              <div className="token-who">
-                <span className="device-name">{t.name}</span>
-                <span className="device-udid">{t.token_prefix}… · 创建于 {formatDateTime(t.created_at).slice(0, 10)}</span>
+
+      {loading ? (
+        <div className="skeleton-list" />
+      ) : tokens.length === 0 ? (
+        <EmptyState
+          icon="key"
+          title={t('tokens.emptyTitle')}
+          description={t('tokens.emptyDesc')}
+          action={
+            <button type="button" className="btn btn--primary cta-sheen" onClick={() => setEditing({ mode: 'create' })}>
+              <Icon name="plus" size={15} />
+              <span>{t('tokens.issueFirst')}</span>
+            </button>
+          }
+        />
+      ) : (
+        <div className="surface-list">
+          {tokens.map((tok, idx) => (
+            <div className="data-row stagger-item" style={{ '--i': Math.min(idx, 7) } as React.CSSProperties} key={tok.id}>
+              <div className="data-row-main">
+                <div className="data-row-title-line">
+                  <span className="data-row-title">{tok.name}</span>
+                  <code className="mini-tag mini-tag--mono">{tok.token_prefix}…</code>
+                </div>
+                <span className="data-row-sub tabular">{t('tokens.createdAt', { date: formatDateTime(tok.created_at).slice(0, 10) })}</span>
               </div>
+
               <div className="token-chips">
-                {t.products.length ? t.products.map((p) => <span className="chip" key={p.id} title={p.name}>{p.slug}</span>)
-                  : <span className="chip chip--none">暂无产品（可新建自己的产品）</span>}
+                {tok.products.length ? (
+                  tok.products.map((p) => <span className="mini-tag" key={p.id} title={p.name}>{p.slug}</span>)
+                ) : (
+                  <span className="muted-text">{t('tokens.unboundHint')}</span>
+                )}
               </div>
+
               <div className="row-actions">
-                {t.copyable ? <button type="button" className="text-btn" onClick={() => void copyStored(t)}>复制</button> : null}
-                <button type="button" className="text-btn" onClick={() => setEditing({ mode: 'edit', token: t })}>编辑</button>
-                <button type="button" className="text-btn" onClick={() => void rotate(t)}>轮转</button>
-                <button type="button" className="text-btn text-btn--danger" onClick={() => void revoke(t)}>吊销</button>
+                {tok.copyable ? (
+                  <button type="button" className="btn btn--soft btn--xs" onClick={() => void copyStored(tok)}>
+                    <Icon name="copy" size={13} />
+                    <span>{t('common.copy')}</span>
+                  </button>
+                ) : null}
+                <button type="button" className="btn btn--ghost btn--xs" onClick={() => setEditing({ mode: 'edit', token: tok })}>{t('common.edit')}</button>
+                <button type="button" className="btn btn--ghost btn--xs" onClick={() => void rotate(tok)}>{t('tokens.rotateBtn')}</button>
+                <button type="button" className="btn btn--ghost btn--xs btn--danger-text" onClick={() => void revoke(tok)}>{t('tokens.revokeBtn')}</button>
               </div>
             </div>
           ))}
         </div>
       )}
+
       {editing ? (
-        <TokenForm editing={editing} products={products} onClose={() => setEditing(null)} onSaved={(t, isNew) => {
-          setEditing(null)
-          setTokens((cur) => (isNew ? [...cur, t] : cur.map((x) => (x.id === t.id ? t : x))))
-          if (isNew) setShown({ token: t, kind: 'created' })
-          else notify('已保存', 'success')
-        }} />
+        <TokenForm
+          editing={editing}
+          products={products}
+          onClose={() => setEditing(null)}
+          onSaved={(tok, isNew) => {
+            setEditing(null)
+            setTokens((cur) => (isNew ? [...cur, tok] : cur.map((x) => (x.id === tok.id ? tok : x))))
+            if (isNew) setShown({ token: tok, kind: 'created' })
+            else notify(t('tokens.updatedToast'), 'success')
+          }}
+        />
       ) : null}
+
       {shown ? <SecretModal token={shown.token} kind={shown.kind} onClose={() => setShown(null)} /> : null}
-    </>
+    </div>
   )
 }
 
-function TokenForm({ editing, products, onClose, onSaved }: {
-  editing: Editing; products: ProductSummary[]; onClose: () => void; onSaved: (t: AccessToken, isNew: boolean) => void
+function TokenForm({
+  editing, products, onClose, onSaved,
+}: {
+  editing: Editing
+  products: ProductSummary[]
+  onClose: () => void
+  onSaved: (t: AccessToken, isNew: boolean) => void
 }) {
+  const { t } = useTranslation()
   const initial = editing.mode === 'edit' ? editing.token : null
   const [name, setName] = useState(initial?.name || '')
   const [picked, setPicked] = useState<Set<string>>(() => new Set(initial?.product_ids || []))
   const [query, setQuery] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+
   const shown = useMemo(() => {
     const q = query.trim().toLowerCase()
     return q ? products.filter((p) => p.name.toLowerCase().includes(q) || p.slug.toLowerCase().includes(q)) : products
   }, [products, query])
+
   const toggle = (id: string) => setPicked((cur) => { const n = new Set(cur); n.has(id) ? n.delete(id) : n.add(id); return n })
 
   async function submit(e: FormEvent) {
     e.preventDefault(); if (busy) return
     const next = name.trim()
-    if (!next || [...next].length > 128) { setError('使用人须为 1 至 128 个字符'); return }
+    if (!next || [...next].length > 128) { setError(t('tokens.errHolderLen')); return }
     setBusy(true); setError('')
     try {
       const input = { name: next, product_ids: [...picked] }
       const res = initial ? await updateToken(initial.id, input) : await createToken(input)
       onSaved(res.token, !initial)
-    } catch (err) { setError(err instanceof Error ? err.message : '保存失败') } finally { setBusy(false) }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t('common.saveFailed'))
+    } finally {
+      setBusy(false)
+    }
   }
 
   return (
-    <Modal title={initial ? '编辑 Token' : '新建 Token'} onClose={onClose}>
+    <Modal title={initial ? t('tokens.editModalTitle') : t('tokens.createModalTitle')} subtitle={t('tokens.formSubtitle')} onClose={onClose}>
       <form className="form-stack" onSubmit={submit}>
-        <Field label="使用人"><input className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder="例如：张三" autoFocus /></Field>
+        <Field label={t('tokens.holderLabel')}>
+          <input className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder={t('tokens.holderPlaceholder')} autoFocus />
+        </Field>
         <div className="field">
-          <span>可操作的产品</span>
-          <input className="input input--compact token-search" type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜索产品" aria-label="搜索产品" />
+          <span className="field-label-text">{t('tokens.authorizedProducts', { count: picked.size })}</span>
+          <input className="input input--compact" type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder={t('tokens.filterProductsPlaceholder')} aria-label={t('library.searchAria')} />
           <div className="product-pick">
-            {shown.length === 0 ? <p className="empty-line">没有匹配的产品。</p> : shown.map((p) => (
+            {shown.length === 0 ? (
+              <p className="hint-line">{t('tokens.noMatchingProducts')}</p>
+            ) : shown.map((p) => (
               <label className="check-line" key={p.id}>
                 <input type="checkbox" checked={picked.has(p.id)} onChange={() => toggle(p.id)} />
-                <span>{p.name}</span><span className="device-udid token-slug">{p.slug}</span>
+                <span className="check-line-title">{p.name}</span>
+                <code className="check-line-slug">{p.slug}</code>
               </label>
             ))}
           </div>
         </div>
         {error ? <p className="form-error">{error}</p> : null}
         <div className="modal-actions">
-          <button type="button" className="btn btn--soft" onClick={onClose}>取消</button>
-          <button type="submit" className="btn btn--primary" disabled={busy}>{initial ? '保存' : '创建'}</button>
+          <button type="button" className="btn btn--soft" onClick={onClose}>{t('common.cancel')}</button>
+          <button type="submit" className="btn btn--primary cta-sheen" disabled={busy}>{initial ? t('common.saveChanges') : t('tokens.generateBtn')}</button>
         </div>
       </form>
     </Modal>
@@ -139,25 +225,44 @@ function TokenForm({ editing, products, onClose, onSaved }: {
 }
 
 function SecretModal({ token, kind, onClose }: { token: AccessToken; kind: 'created' | 'rotated' | 'stored'; onClose: () => void }) {
-  const { notify } = useFeedback()
+  const { t } = useTranslation()
   const secret = token.token || ''
-  const title = kind === 'rotated' ? 'Token 已轮转' : kind === 'created' ? 'Token 已创建' : `${token.name}的 Token`
+  const title = kind === 'rotated' ? t('tokens.secretRotatedTitle') : kind === 'created' ? t('tokens.secretCreatedTitle') : t('tokens.secretStoredTitle', { name: token.name })
+  const cliCmd = `printf '%s' "$TOKEN" | aota auth login --server ${window.location.origin} --token-stdin`
+
   return (
-    <Modal title={title} onClose={onClose}>
-      <p className="warn-line">
-        {kind === 'stored' ? '复制后交给' + token.name + '。' : '请复制并交给' + token.name + '。'}
-        {kind === 'rotated' ? '旧 Token 已失效。' : ''}
-        {token.copyable ? '之后也可以在列表里随时再复制。' : '关闭后无法再次查看，丢失可以再次轮转。'}
-      </p>
-      <div className="secret-box">
-        <code>{secret}</code>
-        <button type="button" className="copy-btn" onClick={async () => { const ok = await copyText(secret); notify(ok ? '已复制' : '复制失败，请手动选择', ok ? 'success' : 'danger') }}>复制</button>
+    <Modal title={title} size="wide" onClose={onClose}>
+      <div className="form-stack">
+        <div className="callout callout--warn">
+          <Icon name="alert" size={15} />
+          <span>
+            {kind === 'stored' ? t('tokens.secretStoredLead', { name: token.name }) : t('tokens.secretNewLead', { name: token.name })}
+            {kind === 'rotated' ? t('tokens.secretOldInvalid') : ''}
+            {token.copyable ? t('tokens.secretCopyableLater') : t('tokens.secretOneTime')}
+          </span>
+        </div>
+
+        <div className="secret-box">
+          <code>{secret}</code>
+          <CopyButton value={secret} label={t('tokens.copyTokenBtn')} copiedLabel={t('common.copied')} variant="primary" size="xs" />
+        </div>
+
+        <div className="snippet-block">
+          <div className="snippet-head">
+            <span>{t('tokens.cliLoginHead')}</span>
+            <CopyButton value={cliCmd} label={t('tokens.copyCmdBtn')} copiedLabel={t('common.copied')} variant="ghost" size="xs" />
+          </div>
+          <pre className="cmd">{cliCmd}</pre>
+        </div>
+
+        <p className="hint-line">
+          {t('tokens.mcpHintPrefix')}<code>Authorization: Bearer &lt;Token&gt;</code>{t('tokens.mcpHintMid')}<code>{window.location.origin}/mcp</code>{t('tokens.mcpHintSuffix')}
+        </p>
+
+        <div className="modal-actions">
+          <button type="button" className="btn btn--primary cta-sheen" onClick={onClose}>{t('tokens.savedCloseBtn')}</button>
+        </div>
       </div>
-      <p className="hint-line">{token.name}在自己电脑上登录 CLI：</p>
-      <pre className="cmd">{`printf '%s' "$TOKEN" | fenfa auth login --server ${window.location.origin} --token-stdin`}</pre>
-      <p className="hint-line">接入 MCP：请求头 <code>Authorization: Bearer &lt;Token&gt;</code></p>
-      <p className="hint-line">也可以用它登录本管理后台（{window.location.origin}/admin），只会看到分配给自己的产品，并可以新建产品。</p>
-      <div className="modal-actions"><button type="button" className="btn btn--primary" onClick={onClose}>我已复制</button></div>
     </Modal>
   )
 }

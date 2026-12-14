@@ -21,9 +21,9 @@ import (
 	"gorm.io/gorm"
 	"howett.net/plist"
 
-	"github.com/openprx/fenfa/internal/apple"
-	"github.com/openprx/fenfa/internal/config"
-	"github.com/openprx/fenfa/internal/store"
+	"github.com/Ahua9527/AOTA/internal/apple"
+	"github.com/Ahua9527/AOTA/internal/config"
+	"github.com/Ahua9527/AOTA/internal/store"
 )
 
 // adHocProfileFetcher returns the function signIOSRelease uses to pick the Ad
@@ -31,7 +31,7 @@ import (
 // nil) while it lists every enabled Ad Hoc device of the Apple team; otherwise
 // it creates a profile with the team's App Store Connect key, registering the
 // bundle ID if needed, stores it for the variant, and deletes the Ad Hoc
-// profiles Fenfa created before for that bundle ID.
+// profiles AOTA created before for that bundle ID.
 func adHocProfileFetcher(db *gorm.DB, key []byte, settings store.SystemSettings, variantID string) func(string, *x509.Certificate, []byte) ([]byte, error) {
 	var client *apple.Client
 	var devices []apple.Device
@@ -84,7 +84,7 @@ func adHocProfileFetcher(db *gorm.DB, key []byte, settings store.SystemSettings,
 		if _, err := saveSigningSecret(db, key, variantID, "profiles/"+id+".mobileprovision", content); err != nil {
 			return nil, errors.New("could not store the new Ad Hoc profile")
 		}
-		deleteOldFenfaProfiles(client, bundle.ID, profile.ID)
+		deleteOldAOTAProfiles(client, bundle.ID, profile.ID)
 		return content, nil
 	}
 }
@@ -93,21 +93,21 @@ func adHocProfileFetcher(db *gorm.DB, key []byte, settings store.SystemSettings,
 // never one a concurrent signing deleted from the Apple account.
 var adHocProfileMu sync.Mutex
 
-// fenfaProfileName matches the names CreateAdHocProfile gives profiles.
-var fenfaProfileName = regexp.MustCompile(`^Fenfa \d{14} `)
+// aotaProfileName matches the names CreateAdHocProfile gives profiles.
+var aotaProfileName = regexp.MustCompile(`^AOTA \d{14} `)
 
-// deleteOldFenfaProfiles removes Ad Hoc profiles Fenfa created earlier for a
+// deleteOldAOTAProfiles removes Ad Hoc profiles AOTA created earlier for a
 // bundle ID, leaving keep and every profile made elsewhere. Builds signed
 // with a deleted profile still install: the profile is embedded in the IPA.
 // It only keeps the Apple account tidy, so failures are logged, not returned.
-func deleteOldFenfaProfiles(client *apple.Client, bundleResourceID, keep string) {
+func deleteOldAOTAProfiles(client *apple.Client, bundleResourceID, keep string) {
 	profiles, err := client.BundleIDProfiles(bundleResourceID)
 	if err != nil {
 		log.Printf("[signing] list old Ad Hoc profiles: %v", err)
 		return
 	}
 	for _, p := range profiles {
-		if p.ID == keep || p.Attributes.ProfileType != apple.ProfileTypeIOSAdHoc || !fenfaProfileName.MatchString(p.Attributes.Name) {
+		if p.ID == keep || p.Attributes.ProfileType != apple.ProfileTypeIOSAdHoc || !aotaProfileName.MatchString(p.Attributes.Name) {
 			continue
 		}
 		if err := client.DeleteProfile(p.ID); err != nil {
@@ -136,7 +136,7 @@ func profileListsDevices(data []byte, devices []apple.Device) bool {
 	return true
 }
 
-// generatedIOSIdentity is the team secret holding a certificate Fenfa
+// generatedIOSIdentity is the team secret holding a certificate AOTA
 // requested itself: a PEM private key plus certificate (Go cannot write .p12).
 const generatedIOSIdentity = "ios-distribution.pem"
 
@@ -183,7 +183,7 @@ func AdminCreateIOSCertificate(db *gorm.DB, cfg *config.Config) gin.HandlerFunc 
 			errJSON(c, http.StatusInternalServerError, "INTERNAL", "could not generate a private key")
 			return
 		}
-		csr, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{Subject: pkix.Name{CommonName: "Fenfa"}}, pk)
+		csr, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{Subject: pkix.Name{CommonName: "AOTA"}}, pk)
 		if err != nil {
 			errJSON(c, http.StatusInternalServerError, "INTERNAL", "could not create a certificate signing request")
 			return
@@ -223,7 +223,7 @@ func AdminCreateIOSCertificate(db *gorm.DB, cfg *config.Config) gin.HandlerFunc 
 // bundleIDName keeps letters, digits, and spaces, which Apple accepts in
 // bundle ID descriptions.
 func bundleIDName(id string) string {
-	return "Fenfa " + strings.Map(func(r rune) rune {
+	return "AOTA " + strings.Map(func(r rune) rune {
 		if r < unicode.MaxASCII && (unicode.IsLetter(r) || unicode.IsDigit(r)) {
 			return r
 		}

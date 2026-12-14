@@ -3,7 +3,7 @@ package main
 import (
 	"os"
 
-	"github.com/openprx/fenfa/internal/cli"
+	"github.com/Ahua9527/AOTA/internal/cli"
 )
 
 var (

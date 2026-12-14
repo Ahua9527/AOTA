@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -18,14 +19,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/openprx/fenfa/internal/config"
-	"github.com/openprx/fenfa/internal/store"
+	"github.com/gin-gonic/gin"
+
+	"github.com/Ahua9527/AOTA/internal/config"
+	"github.com/Ahua9527/AOTA/internal/store"
 )
 
 // TestWebhookNotifierBatchesAndSigns covers the quiet-period batching, the
 // restart-safe cursor, retry on failure, and both payload signatures.
 func TestWebhookNotifierBatchesAndSigns(t *testing.T) {
-	db, err := store.OpenDB(filepath.Join(t.TempDir(), "fenfa.db"))
+	db, err := store.OpenDB(filepath.Join(t.TempDir(), "aota.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,7 +56,7 @@ func TestWebhookNotifierBatchesAndSigns(t *testing.T) {
 		} else {
 			mac := hmac.New(sha256.New, []byte("jsonsecret"))
 			mac.Write(body)
-			if got := r.Header.Get("X-Fenfa-Signature"); got != "sha256="+hex.EncodeToString(mac.Sum(nil)) {
+			if got := r.Header.Get("X-AOTA-Signature"); got != "sha256="+hex.EncodeToString(mac.Sum(nil)) {
 				t.Errorf("bad JSON signature %q", got)
 			}
 			w.WriteHeader(status)
@@ -163,5 +166,244 @@ func TestWebhookNotifierBatchesAndSigns(t *testing.T) {
 	}
 	if _, failing := n.retry["prd_1"]; failing {
 		t.Fatal("retry state not cleared after success")
+	}
+}
+
+func TestNotifyPendingDeviceDualChannels(t *testing.T) {
+	db, err := store.OpenDB(filepath.Join(t.TempDir(), "aota.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AutoMigrate(db); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.Server.PrimaryDomain = "https://ota.example.com"
+
+	var mu sync.Mutex
+	received := map[string][]string{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		received[r.URL.Path] = append(received[r.URL.Path], string(body))
+		mu.Unlock()
+		_, _ = io.WriteString(w, `{"errcode":0,"errmsg":"ok"}`)
+	}))
+	defer srv.Close()
+
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(db.Create(&store.Product{ID: "prd_islate", Slug: "islate", Name: "iSlate", Published: true}).Error)
+	must(db.Create(&store.Variant{ID: "var_islate", ProductID: "prd_islate", Platform: "ios", Published: true}).Error)
+	must(db.Create(&store.Product{ID: "prd_cine", Slug: "cinenote", Name: "CineNote", Published: true}).Error)
+	must(db.Create(&store.Variant{ID: "var_cine", ProductID: "prd_cine", Platform: "ios", Published: true}).Error)
+
+	must(db.Create(&store.AdminWebhook{ID: adminDeviceWebhookID, Kind: "dingtalk", URL: srv.URL + "/admin-bot?access_token=a", Secret: "SECadmin"}).Error)
+	must(db.Create(&store.ProductWebhook{ProductID: "prd_islate", Kind: "dingtalk", URL: srv.URL + "/prod-bot?access_token=p", Secret: "SECprod", NotifiedAt: time.Now()}).Error)
+
+	dev := store.IOSDevice{ID: "dev_1", UDID: "00008140-0011223344556677", DeviceName: "张三的 iPhone", Model: "iPhone17,1", OSVersion: "18.2"}
+	notifyPendingDevice(db, cfg, "var_islate", dev)
+
+	mu.Lock()
+	adminMsgs := append([]string(nil), received["/admin-bot"]...)
+	prodMsgs := append([]string(nil), received["/prod-bot"]...)
+	mu.Unlock()
+
+	if len(adminMsgs) != 1 || len(prodMsgs) != 1 {
+		t.Fatalf("expected 1 admin + 1 product message, got admin=%d prod=%d", len(adminMsgs), len(prodMsgs))
+	}
+
+	var adminCard struct {
+		MsgType    string `json:"msgtype"`
+		ActionCard struct {
+			Title, Text string
+			Btns        []struct{ Title, ActionURL string }
+		} `json:"actionCard"`
+	}
+	must(json.Unmarshal([]byte(adminMsgs[0]), &adminCard))
+	if adminCard.MsgType != "actionCard" || !strings.Contains(adminCard.ActionCard.Title, "iSlate 有新设备待登记") ||
+		!strings.Contains(adminCard.ActionCard.Text, dev.UDID) ||
+		!strings.Contains(adminCard.ActionCard.Text, "iPhone 16 Pro") ||
+		len(adminCard.ActionCard.Btns) != 1 || adminCard.ActionCard.Btns[0].Title != "去登记" ||
+		!strings.Contains(adminCard.ActionCard.Btns[0].ActionURL, url.QueryEscape("https://ota.example.com/admin/#/devices")) {
+		t.Fatalf("unexpected admin device card: %+v", adminCard)
+	}
+
+	var prodMsg struct {
+		MsgType  string `json:"msgtype"`
+		Markdown struct {
+			Title, Text string
+		} `json:"markdown"`
+	}
+	must(json.Unmarshal([]byte(prodMsgs[0]), &prodMsg))
+	if prodMsg.MsgType != "markdown" || !strings.Contains(prodMsg.Markdown.Title, "iSlate 新设备等待登记") ||
+		strings.Contains(prodMsg.Markdown.Text, "/admin") ||
+		strings.Contains(prodMsg.Markdown.Text, dev.UDID) ||
+		strings.Contains(prodMsg.Markdown.Text, "去登记") ||
+		!strings.Contains(prodMsg.Markdown.Text, "管理员正在审核") {
+		t.Fatalf("unexpected product pending notice: %+v", prodMsg)
+	}
+
+	// Product without its own webhook still notifies the global admin webhook.
+	notifyPendingDevice(db, cfg, "var_cine", dev)
+	mu.Lock()
+	adminCount := len(received["/admin-bot"])
+	prodCount := len(received["/prod-bot"])
+	mu.Unlock()
+	if adminCount != 2 || prodCount != 1 {
+		t.Fatalf("expected admin=2 prod=1 for product without webhook, got admin=%d prod=%d", adminCount, prodCount)
+	}
+}
+
+func TestNotifyDevicesReadyAfterAutoResign(t *testing.T) {
+	db, err := store.OpenDB(filepath.Join(t.TempDir(), "aota.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AutoMigrate(db); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.Server.PrimaryDomain = "https://ota.example.com"
+
+	var mu sync.Mutex
+	received := map[string][]string{}
+	doneCh := make(chan string, 4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		received[r.URL.Path] = append(received[r.URL.Path], string(body))
+		mu.Unlock()
+		doneCh <- r.URL.Path
+		_, _ = io.WriteString(w, `{"errcode":0,"errmsg":"ok"}`)
+	}))
+	defer srv.Close()
+
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(db.Create(&store.Product{ID: "prd_islate", Slug: "islate", Name: "iSlate", Published: true}).Error)
+	must(db.Create(&store.Variant{ID: "var_islate", ProductID: "prd_islate", Platform: "ios", Published: true}).Error)
+	relSlate := store.Release{ID: "rel_islate", VariantID: "var_islate", Version: "2.4.0", Build: 2408}
+	must(db.Create(&relSlate).Error)
+	must(db.Create(&store.ProductWebhook{ProductID: "prd_islate", Kind: "dingtalk", URL: srv.URL + "/islate", NotifiedAt: time.Now()}).Error)
+
+	must(db.Create(&store.Product{ID: "prd_iscope", Slug: "iscope", Name: "iScope", Published: true}).Error)
+	must(db.Create(&store.Variant{ID: "var_iscope", ProductID: "prd_iscope", Platform: "ios", Published: true}).Error)
+	relScope := store.Release{ID: "rel_iscope", VariantID: "var_iscope", Version: "1.2.0", Build: 120}
+	must(db.Create(&relScope).Error)
+	must(db.Create(&store.ProductWebhook{ProductID: "prd_iscope", Kind: "dingtalk", URL: srv.URL + "/iscope", NotifiedAt: time.Now()}).Error)
+
+	dev := store.IOSDevice{ID: "dev_ready_1", UDID: "00008140-AABBCCDDEEFF0011", DeviceName: "测试机 A", Model: "iPhone17,1", OSVersion: "18.2"}
+	must(db.Create(&dev).Error)
+	// Device only bound to iSlate, NOT iScope.
+	must(db.Create(&store.DeviceAppBinding{ID: "bind_1", DeviceID: dev.ID, UDID: dev.UDID, VariantID: "var_islate"}).Error)
+
+	// Queue auto-resign notifications for both releases, then finish both.
+	addResignNotifyDevices(relSlate.ID, []store.IOSDevice{dev})
+	addResignNotifyDevices(relScope.ID, []store.IOSDevice{dev})
+	recordResign(db, cfg, relSlate, nil)
+	recordResign(db, cfg, relScope, nil)
+
+	select {
+	case p := <-doneCh:
+		if p != "/islate" {
+			t.Fatalf("expected /islate ready notice, got %s", p)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for device.ready webhook")
+	}
+
+	// Give any unintended goroutine a brief window, then assert iScope got nothing.
+	time.Sleep(100 * time.Millisecond)
+	mu.Lock()
+	slateMsgs := append([]string(nil), received["/islate"]...)
+	scopeMsgs := append([]string(nil), received["/iscope"]...)
+	mu.Unlock()
+	if len(slateMsgs) != 1 || len(scopeMsgs) != 0 {
+		t.Fatalf("expected islate=1 iscope=0, got islate=%d iscope=%d", len(slateMsgs), len(scopeMsgs))
+	}
+
+	var card struct {
+		MsgType    string `json:"msgtype"`
+		ActionCard struct {
+			Title, Text string
+			Btns        []struct{ Title, ActionURL string }
+		} `json:"actionCard"`
+	}
+	must(json.Unmarshal([]byte(slateMsgs[0]), &card))
+	if card.MsgType != "actionCard" || !strings.Contains(card.ActionCard.Title, "iSlate 新设备已就绪") ||
+		!strings.Contains(card.ActionCard.Text, "2.4.0 (2408)") ||
+		!strings.Contains(card.ActionCard.Text, "测试机 A") ||
+		len(card.ActionCard.Btns) != 1 || card.ActionCard.Btns[0].Title != "立即安装" ||
+		card.ActionCard.Btns[0].ActionURL != "dingtalk://dingtalkclient/page/link?url="+url.QueryEscape("https://ota.example.com/products/islate?r=rel_islate&variant=var_islate")+"&pc_slide=false" {
+		t.Fatalf("unexpected device.ready card: %+v", card)
+	}
+
+	// Manual resign (no pending devices queued) must not send any product notice.
+	recordResign(db, cfg, relSlate, nil)
+	time.Sleep(80 * time.Millisecond)
+	mu.Lock()
+	afterManual := len(received["/islate"])
+	mu.Unlock()
+	if afterManual != 1 {
+		t.Fatalf("manual resign unexpectedly triggered ready notice (count=%d)", afterManual)
+	}
+}
+
+func TestAdminWebhookCRUDAndTest(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db, err := store.OpenDB(filepath.Join(t.TempDir(), "aota.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AutoMigrate(db); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.Server.PrimaryDomain = "https://ota.example.com"
+
+	var testBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		testBody = string(b)
+		_, _ = io.WriteString(w, `{"errcode":0,"errmsg":"ok"}`)
+	}))
+	defer srv.Close()
+
+	r := gin.New()
+	r.GET("/admin/api/admin-webhook", AdminGetAdminWebhook(db))
+	r.PUT("/admin/api/admin-webhook", AdminPutAdminWebhook(db))
+	r.DELETE("/admin/api/admin-webhook", AdminDeleteAdminWebhook(db))
+	r.POST("/admin/api/admin-webhook/test", AdminTestAdminWebhook(db, cfg))
+
+	req := func(method, target, body string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		hr := httptest.NewRequest(method, target, bytes.NewBufferString(body))
+		hr.Header.Set("Content-Type", "application/json")
+		r.ServeHTTP(w, hr)
+		return w
+	}
+
+	if w := req("GET", "/admin/api/admin-webhook", ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"configured":false`) {
+		t.Fatalf("initial GET: %d %s", w.Code, w.Body.String())
+	}
+	putBody := fmt.Sprintf(`{"kind":"dingtalk","url":%q,"secret":"SECtest"}`, srv.URL+"/robot/send?access_token=secret")
+	w := req("PUT", "/admin/api/admin-webhook", putBody)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"configured":true`) || !strings.Contains(w.Body.String(), `"secret_set":true`) || strings.Contains(w.Body.String(), "access_token") {
+		t.Fatalf("PUT failed or leaked token: %d %s", w.Code, w.Body.String())
+	}
+	if w := req("POST", "/admin/api/admin-webhook/test", ""); w.Code != 200 || !strings.Contains(testBody, "[测试]") || !strings.Contains(testBody, "去登记") {
+		t.Fatalf("POST test failed: %d %s body=%s", w.Code, w.Body.String(), testBody)
+	}
+	if w := req("DELETE", "/admin/api/admin-webhook", ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"configured":false`) {
+		t.Fatalf("DELETE failed: %d %s", w.Code, w.Body.String())
 	}
 }

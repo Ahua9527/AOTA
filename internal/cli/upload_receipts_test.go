@@ -18,8 +18,8 @@ import (
 
 	"gorm.io/gorm"
 
-	"github.com/openprx/fenfa/internal/client"
-	"github.com/openprx/fenfa/internal/store"
+	"github.com/Ahua9527/AOTA/internal/client"
+	"github.com/Ahua9527/AOTA/internal/store"
 )
 
 // receiptHarness runs the CLI against the real server handlers and SQLite,
@@ -52,7 +52,7 @@ type uploadPost struct {
 
 func newReceiptHarness(t *testing.T, receipts bool) *receiptHarness {
 	t.Helper()
-	backend, workDir, db := startTestFenfaServerDB(t)
+	backend, workDir, db := startTestAOTAServerDB(t)
 	h := &receiptHarness{t: t, db: db, workDir: workDir, backend: backend.Config.Handler, receipts: receipts}
 	h.proxy = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -72,10 +72,10 @@ func newReceiptHarness(t *testing.T, receipts bool) *receiptHarness {
 		}
 	}))
 	t.Cleanup(h.proxy.Close)
-	t.Setenv("FENFA_SERVER", h.proxy.URL)
-	t.Setenv("FENFA_UPLOAD_URL", "")
-	t.Setenv("FENFA_TOKEN", "test-admin-token")
-	t.Setenv("FENFA_CONFIG", filepath.Join(workDir, "cli", "config.json"))
+	t.Setenv("AOTA_SERVER", h.proxy.URL)
+	t.Setenv("AOTA_UPLOAD_URL", "")
+	t.Setenv("AOTA_TOKEN", "test-admin-token")
+	t.Setenv("AOTA_CONFIG", filepath.Join(workDir, "cli", "config.json"))
 	return h
 }
 
@@ -85,7 +85,7 @@ func (h *receiptHarness) startCache(passesKeys bool) *httptest.Server {
 	cache := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodHead {
 			if passesKeys {
-				w.Header().Set("X-Fenfa-Upload-Receipts", "1")
+				w.Header().Set("X-AOTA-Upload-Receipts", "1")
 			}
 			return
 		}

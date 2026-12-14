@@ -1,0 +1,166 @@
+# AOTA 部署指南
+
+AOTA 提供开箱即用的多架构 Docker 镜像（`ghcr.io/ahua9527/aota`，支持 `linux/amd64` 与 `linux/arm64`），内置前后端静态资源、SQLite 以及服务端签名工具链（`zsign`、`rcodesign`、`apksigner`、JRE 21）。**主服务端**与可选的**办公室局域网缓存节点**共用同一份镜像。
+
+---
+
+## 三种部署模式总览
+
+| 模式 | 适用场景 | 组件构成 | 存储方式 |
+| :--- | :--- | :--- | :--- |
+| **1. 单容器极简版** | 小团队、3 分钟快速自托管 | 1 个容器（`aota`）+ HTTPS 反向代理 | 本地 Docker 卷 |
+| **2. 云端对象存储版** | 正式生产环境、低带宽 VPS | 轻量公网 VPS（`aota`）+ 私有 S3 / Cloudflare R2 | 私有 S3 / R2 + 定时 SQLite 备份 |
+| **3. 办公网加速版** | 高频内测、大体积移动端/桌面端安装包 | 公网 VPS（`aota`）+ S3 / R2 + 办公室缓存机（`aota-cache`） | S3 / R2 + 办公室本地高速缓存 |
+
+---
+
+## 一、快速部署（单容器极简版）
+
+下载仓库根目录的 [`docker-compose.yml`](../docker-compose.yml) 与 [`.env.example`](../.env.example)：
+
+```sh
+mkdir -p aota && cd aota
+curl -fsSLO https://raw.githubusercontent.com/Ahua9527/AOTA/main/docker-compose.yml
+curl -fsSL https://raw.githubusercontent.com/Ahua9527/AOTA/main/.env.example -o .env
+```
+
+生成管理员令牌与签名加密密钥：
+
+```sh
+# 1) 管理员访问令牌（用于登录 /admin 与 CLI）
+openssl rand -hex 32
+
+# 2) 签名证书加密密钥（32 字节 Base64，启用自动签名必填）
+openssl rand -base64 32
+```
+
+编辑 `.env`，至少填写 `AOTA_PRIMARY_DOMAIN`、`AOTA_ADMIN_TOKEN` 与 `AOTA_SECRET_KEY`，然后启动：
+
+```sh
+docker compose up -d
+```
+
+验证服务健康状态：
+
+```sh
+curl -fsS http://127.0.0.1:8000/healthz
+```
+
+### 配置 HTTPS 反向代理（iOS 安装必需）
+
+iOS `itms-services://` 在线安装必须通过有效 HTTPS 域名提供服务。以 Caddy 为例：
+
+```caddyfile
+ota.example.com {
+    request_body {
+        max_size 2GB
+    }
+    reverse_proxy 127.0.0.1:8000
+}
+```
+
+浏览器访问 `https://ota.example.com/admin`，输入 `AOTA_ADMIN_TOKEN` 即可登录管理控制台。
+
+---
+
+## 二、生产环境推荐（VPS + 私有 S3 / Cloudflare R2）
+
+将安装包托管到 S3 兼容对象存储，公网 VPS 仅处理网页、权限与签名调度，大幅节省服务器流量与磁盘：
+
+1. 在 `.env` 中开启私有 S3 模式并重启容器：
+   ```env
+   AOTA_PRIVATE_S3=true
+   # AWS S3 请填写对应区域（如 ap-southeast-1），Cloudflare R2 留空或填 auto
+   AOTA_S3_REGION=auto
+   ```
+2. 登录 **管理控制台 → 系统设置 → 存储服务**，切换为 **对象存储 (S3 / R2)**，填入 Endpoint、Bucket、Access Key ID 与 Secret Access Key 后点击 **保存设置**。
+3. 在 **系统设置 → 数据备份** 中开启 **自动定时备份**，将 SQLite 业务元数据定期加密备份到同一存储桶。
+
+> [!TIP]
+> **纯环境变量零配置部署**：AOTA 已支持将 `private_s3` 与 `lan_cache` 全部通过环境变量配置，无需额外挂载 `config.json`，可直接用于 Docker Compose、Sealos、Coolify 等容器平台。现有 `config.json` 部署方式完全向后兼容。
+
+---
+
+## 三、办公室局域网缓存加速（可选）
+
+如果团队常在办公室高频发包与装机，可在办公室一台常开设备（Mac、Linux 小主机或 NAS）上使用**同一镜像**启动缓存节点：
+
+1. 使用 `openssl rand -base64 32` 生成主站与缓存共享的 `AOTA_LAN_CACHE_KEY`。
+2. 在**公网主站**的 `.env` 中补充以下变量并执行 `docker compose up -d`：
+   ```env
+   AOTA_PRIVATE_S3=true
+   AOTA_LAN_CACHE_ORIGIN=https://lan-ota.example.com
+   AOTA_LAN_CACHE_KEY=<共享 Base64 密钥>
+   AOTA_OFFICE_NETWORKS=203.0.113.10/32
+   AOTA_TRUSTED_PROXIES=127.0.0.1,172.16.0.0/12
+   ```
+3. 在**办公室缓存机**的 `.env` 中配置 `AOTA_PRIMARY_DOMAIN`、`AOTA_LAN_CACHE_KEY` 与 `AOTA_IMAGE_TAG`，启动 `cache` profile：
+   ```sh
+   docker compose --profile cache up -d aota-cache
+   ```
+4. 为 `https://lan-ota.example.com` 配置 HTTPS 反向代理（推荐使用 Caddy + DNS-01 申请公信证书）转发至 `127.0.0.1:8081`。
+
+更详细的跨办公室路由分流、局域网优先发布、iOS 增量重签卸载与验收步骤，请参考 [`docs/shared-lan-cache.zh-CN.md`](shared-lan-cache.zh-CN.md)。
+
+---
+
+## 四、镜像标签与升级流程
+
+GitHub Actions 会自动构建并推送 `linux/amd64` 与 `linux/arm64` 双架构镜像至 `ghcr.io/ahua9527/aota`：
+
+| 镜像标签 | 含义 | 适用场景 |
+| :--- | :--- | :--- |
+| `vX.Y.Z`（如 `v0.4.0`） | 锁定正式版本 | 生产主站与办公室缓存节点（推荐锁定同一版本） |
+| `latest` | 最新正式版本 | 单机自托管快速跟进 |
+| `main` / `main-<sha>` | 主分支最新构建 | 测试环境与开发尝鲜 |
+
+### 升级步骤（约 10 秒完成）
+
+```sh
+# 修改 .env 中的 AOTA_IMAGE_TAG（如保持 latest 则直接拉取）
+docker compose pull
+docker compose up -d
+```
+
+若启用了办公室缓存节点，**请同步将主站与 `aota-cache` 升级至相同镜像版本**，以确保上传回执与重签协议一致。
+
+### 升级发布端 CLI 与 Agent Skill
+
+```sh
+aota update
+```
+
+---
+
+## 五、环境变量完整参考
+
+所有环境变量均优先于 `config.json` 中的对应字段（完整 JSON 结构见 [`docs/config.example.json`](config.example.json)）：
+
+| 变量名 | 是否必填 | 默认值 | 说明 |
+| :--- | :---: | :--- | :--- |
+| `AOTA_ADMIN_TOKEN` | 是* | — | 主管理员令牌（或在 `config.json` 的 `auth.admin_tokens` 中配置） |
+| `AOTA_PRIMARY_DOMAIN` | 是 | `http://localhost:8000` | 主站对外 HTTPS 地址（如 `https://ota.example.com`） |
+| `AOTA_SECRET_KEY` | 推荐 | — | 32 字节 Base64 密钥，用于加密存储签名证书与私钥 |
+| `AOTA_PORT` | 否 | `8000` | 服务监听端口 |
+| `AOTA_ORGANIZATION` | 否 | `AOTA Distribution` | 组织名称默认值 |
+| `AOTA_MCP_ENABLED` | 否 | `false` | 是否开启 `/mcp` 远程 Streamable HTTP MCP 接口 |
+| `AOTA_PRIVATE_S3` | 否 | `false` | 开启后对 S3/R2 私有桶签发短效预签名下载链接 |
+| `AOTA_S3_REGION` | 否 | `auto` | 对象存储区域（Cloudflare R2 保持默认 `auto`） |
+| `AOTA_LAN_CACHE_ORIGIN` | 否 | — | 办公室缓存节点的 HTTPS 域名 |
+| `AOTA_LAN_CACHE_KEY` | 启用缓存时必填 | — | 32 字节 Base64 密钥，用于主站与缓存节点双向鉴权 |
+| `AOTA_OFFICE_NETWORKS` | 启用缓存时必填 | — | 逗号分隔的办公室公网出口 CIDR（如 `192.0.2.10/32`） |
+| `AOTA_TRUSTED_PROXIES` | 否 | *（空，不信任任意代理）* | 逗号分隔的可信反向代理 IP/CIDR 列表（如 Caddy、Cloudflare 网段） |
+| `AOTA_DATA_DIR` | 否 | `data` | 数据目录（Docker 内默认 `/data`） |
+| `AOTA_DB_PATH` | 否 | `<data_dir>/aota.db` | 显式指定 SQLite 数据库文件路径 |
+| `AOTA_SECONDARY_DOMAINS` | 否 | — | 逗号分隔的备用分发域名 |
+| `AOTA_BUNDLE_ID_PREFIX` | 否 | `com.aota.profile` | UDID 登记描述文件标识符前缀 |
+| `AOTA_SIGNING_DIR` | 否 | — | 可选的宿主机签名策略目录 |
+
+---
+
+## 六、运维与安全建议
+
+- **妥善备份密钥**：严禁将 `.env` 或 `config.json` 提交到代码仓库；请安全备份 `AOTA_SECRET_KEY`，一旦遗失将无法解密数据库中已托管的签名证书。
+- **避免自动重启打断重签队列**：建议关闭对 `aota` 容器的 Watchtower 自动升级，在业务低峰通过 `docker compose pull && docker compose up -d` 主动发布。
+- **反代日志脱敏**：若 Caddy / Nginx 记录完整请求路径与参数，请过滤含凭据的 `a`、`lan`、`ticket` 查询参数。
+- **准确配置 `AOTA_TRUSTED_PROXIES`**：位于 Caddy、Nginx 或 Cloudflare 之后时，务必仅填写实际反代地址或网段，防止伪造 `X-Forwarded-For` 绕过办公室出口 IP 判定。

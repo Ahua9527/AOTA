@@ -14,9 +14,9 @@ import (
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 
-	"github.com/openprx/fenfa/internal/config"
-	"github.com/openprx/fenfa/internal/lancache"
-	"github.com/openprx/fenfa/internal/store"
+	"github.com/Ahua9527/AOTA/internal/config"
+	"github.com/Ahua9527/AOTA/internal/lancache"
+	"github.com/Ahua9527/AOTA/internal/store"
 )
 
 // Re-signing for new devices with an office cache: the server queues the
@@ -68,6 +68,7 @@ func checkLANResign(db *gorm.DB, cfg *config.Config, id string) {
 		// Deleted, or re-signed or replaced meanwhile.
 		delete(lanResign.jobs, id)
 		lanResign.Unlock()
+		takeResignNotifyDevices(id)
 		return
 	}
 	wait := lanResignClaimWait - time.Since(job.queued)
@@ -92,7 +93,7 @@ func checkLANResign(db *gorm.DB, cfg *config.Config, id string) {
 func resignOnServer(db *gorm.DB, cfg *config.Config, rel store.Release) {
 	iosResignMu.Lock()
 	defer iosResignMu.Unlock()
-	recordResign(db, rel, resignIOSRelease(context.Background(), db, cfg, rel))
+	recordResign(db, cfg, rel, resignIOSRelease(context.Background(), db, cfg, rel))
 }
 
 // claimedLANResign returns the job for a release the cache has claimed.
@@ -114,7 +115,7 @@ func finishLANResign(db *gorm.DB, cfg *config.Config, rel store.Release, err err
 	delete(lanResign.jobs, rel.ID)
 	lanResign.Unlock()
 	if err == nil {
-		recordResign(db, rel, nil)
+		recordResign(db, cfg, rel, nil)
 		return
 	}
 	var cur store.Release
@@ -123,7 +124,7 @@ func finishLANResign(db *gorm.DB, cfg *config.Config, rel store.Release, err err
 		go resignOnServer(db, cfg, cur)
 		return
 	}
-	recordResign(db, rel, errors.New("office cache: "+err.Error()))
+	recordResign(db, cfg, rel, errors.New("office cache: "+err.Error()))
 }
 
 type lanResignClaim struct {

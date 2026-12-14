@@ -29,8 +29,8 @@ import (
 	"gorm.io/gorm"
 	"howett.net/plist"
 
-	"github.com/openprx/fenfa/internal/config"
-	"github.com/openprx/fenfa/internal/store"
+	"github.com/Ahua9527/AOTA/internal/config"
+	"github.com/Ahua9527/AOTA/internal/store"
 )
 
 type releaseSigningPolicy struct {
@@ -40,7 +40,7 @@ type releaseSigningPolicy struct {
 }
 
 // signingSource is where a variant's signing policy and materials come from:
-// the database (admin-managed, encrypted) or the legacy FENFA_SIGNING_DIR.
+// the database (admin-managed, encrypted) or AOTA_SIGNING_DIR.
 type signingSource struct {
 	policy  releaseSigningPolicy
 	dir     string
@@ -48,42 +48,68 @@ type signingSource struct {
 	fromDB  bool
 }
 
-// findSigningSource prefers a database policy and falls back to
-// FENFA_SIGNING_DIR/<variant>/policy.json. A nil source means no signing.
+// findSigningSource prefers an explicit database policy, falls back to
+// AOTA_SIGNING_DIR/<variant>/policy.json, and defaults iOS variants to
+// server-side signing whenever a team iOS distribution identity is configured
+// in the database (unless explicitly disabled via SigningPolicy.Disabled).
+// A nil source means no signing.
 func findSigningSource(db *gorm.DB, root, variantID, platform string) (*signingSource, error) {
 	var p store.SigningPolicy
 	if err := db.Where("variant_id = ?", variantID).Limit(1).Find(&p).Error; err != nil {
 		return nil, errors.New("could not read the variant signing policy")
 	}
 	if p.VariantID != "" {
+		if p.Disabled {
+			return nil, nil
+		}
 		src := &signingSource{policy: releaseSigningPolicy{Platform: platform, Identifier: p.Identifier, KeyAlias: p.KeyAlias}, fromDB: true}
 		if err := db.Where("scope IN ?", []string{teamSigningScope, variantID}).Find(&src.secrets).Error; err != nil {
 			return nil, errors.New("could not read the signing materials")
 		}
 		return src, nil
 	}
-	if root == "" {
-		return nil, nil
+	if root != "" {
+		absRoot, err := filepath.Abs(root)
+		if err != nil {
+			return nil, errors.New("signing directory is invalid")
+		}
+		if _, err := os.Stat(absRoot); err != nil {
+			return nil, errors.New("signing directory is unavailable")
+		}
+		src := &signingSource{dir: filepath.Join(absRoot, variantID)}
+		raw, err := os.ReadFile(filepath.Join(src.dir, "policy.json"))
+		if err == nil {
+			if err := json.Unmarshal(raw, &src.policy); err != nil || src.policy.Platform != platform {
+				return nil, errors.New("variant signing policy is invalid")
+			}
+			return src, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, errors.New("could not read the variant signing policy")
+		}
 	}
-	root, err := filepath.Abs(root)
-	if err != nil {
-		return nil, errors.New("signing directory is invalid")
+	if platform == "ios" {
+		var secrets []store.SigningSecret
+		if err := db.Where("scope IN ?", []string{teamSigningScope, variantID}).Find(&secrets).Error; err != nil {
+			return nil, errors.New("could not read the signing materials")
+		}
+		if hasTeamIOSSigningIdentity(secrets) {
+			var v store.Variant
+			if err := db.Select("identifier").Where("id = ?", variantID).Limit(1).Find(&v).Error; err != nil {
+				return nil, errors.New("could not read the variant metadata")
+			}
+			id := strings.TrimSpace(v.Identifier)
+			if !signingIdentifier.MatchString(id) {
+				id = ""
+			}
+			return &signingSource{
+				policy:  releaseSigningPolicy{Platform: platform, Identifier: id},
+				secrets: secrets,
+				fromDB:  true,
+			}, nil
+		}
 	}
-	if _, err := os.Stat(root); err != nil {
-		return nil, errors.New("signing directory is unavailable")
-	}
-	src := &signingSource{dir: filepath.Join(root, variantID)}
-	raw, err := os.ReadFile(filepath.Join(src.dir, "policy.json"))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, errors.New("could not read the variant signing policy")
-	}
-	if err := json.Unmarshal(raw, &src.policy); err != nil || src.policy.Platform != platform {
-		return nil, errors.New("variant signing policy is invalid")
-	}
-	return src, nil
+	return nil, nil
 }
 
 // prepareSignedRelease signs filename in place when the variant has a signing
@@ -169,7 +195,7 @@ func signAndroidRelease(ctx context.Context, work, dir, input, output string, po
 	if xml.Unmarshal(manifest.Bytes(), &info) != nil || policy.Identifier == "" || info.Package != policy.Identifier {
 		return false, errors.New("APK package name does not match the signing policy")
 	}
-	const apkSigner = "/opt/fenfa-signing/apksigner.jar"
+	const apkSigner = "/opt/aota-signing/apksigner.jar"
 	verify := []string{"-jar", apkSigner, "verify"}
 	unsigned, err := unsignedAPK(input)
 	if err != nil {
@@ -249,11 +275,17 @@ func unsignedAPK(filename string) (bool, error) {
 // extensions under the bound bundle ID, and lets fetchProfile keep or replace
 // each stored profile (nil when missing or invalid).
 func signIOSRelease(ctx context.Context, work, dir, input, output, identifier string, fetchProfile func(string, *x509.Certificate, []byte) ([]byte, error)) (bool, error) {
-	bundles, err := readIPABundles(input, identifier)
+	managed := fetchProfile != nil
+	if identifier == "" && !managed {
+		return false, errors.New("IPA bundle identifier does not match the signing policy")
+	}
+	bundles, mainID, err := readIPABundles(input, identifier)
 	if err != nil {
 		return false, err
 	}
-	managed := fetchProfile != nil
+	if identifier == "" {
+		identifier = mainID
+	}
 	main := bundles[identifier]
 	if len(main) == 0 && !managed {
 		return false, errors.New("IPA has no embedded profile to identify its distribution type")
@@ -273,7 +305,7 @@ func signIOSRelease(ctx context.Context, work, dir, input, output, identifier st
 		}
 	}
 	bundlePath := filepath.Join(work, "distribution.pem")
-	// A certificate Fenfa requested itself is staged as PEM, not p12.
+	// A certificate AOTA requested itself is staged as PEM, not p12.
 	generated := filepath.Join(dir, "distribution.pem")
 	if _, err := os.Stat(generated); managed && err == nil {
 		bundlePath = generated
@@ -332,7 +364,7 @@ func signIOSRelease(ctx context.Context, work, dir, input, output, identifier st
 	if runSigningTool(ctx, work, "zsign", append(args, "-o", output, input)...) != nil {
 		return false, errors.New("iOS re-signing failed; check profiles and bundled extensions")
 	}
-	signed, err := readIPABundles(output, identifier)
+	signed, _, err := readIPABundles(output, identifier)
 	if err != nil || len(bundles) != len(signed) {
 		return false, errors.New("re-signed IPA bundle check failed")
 	}
@@ -355,10 +387,10 @@ func signingLeaf(contents []byte) *x509.Certificate {
 	return nil
 }
 
-func readIPABundles(filename, identifier string) (map[string][]byte, error) {
+func readIPABundles(filename, identifier string) (map[string][]byte, string, error) {
 	zr, err := zip.OpenReader(filename)
 	if err != nil {
-		return nil, errors.New("could not open IPA")
+		return nil, "", errors.New("could not open IPA")
 	}
 	defer zr.Close()
 	files := make(map[string]*zip.File, len(zr.File))
@@ -367,10 +399,10 @@ func readIPABundles(filename, identifier string) (map[string][]byte, error) {
 		if m == "." || m == ".." || path.Clean(m) != m || strings.HasPrefix(m, "/") ||
 			strings.HasPrefix(m, "../") || strings.ContainsAny(m, "\\:\x00") ||
 			strings.TrimSpace(m) != m || f.Mode()&os.ModeSymlink != 0 {
-			return nil, errors.New("IPA contains an unsupported archive entry")
+			return nil, "", errors.New("IPA contains an unsupported archive entry")
 		}
 		if _, exists := files[f.Name]; exists {
-			return nil, errors.New("IPA contains duplicate archive entries")
+			return nil, "", errors.New("IPA contains duplicate archive entries")
 		}
 		files[f.Name] = f
 	}
@@ -390,23 +422,26 @@ func readIPABundles(filename, identifier string) (map[string][]byte, error) {
 		}
 		if _, err := plist.Unmarshal(readZipLimited(f, 5<<20), &info); err != nil ||
 			info.ID == "" || info.ID == "." || info.ID == ".." || info.ID != path.Base(info.ID) || strings.ContainsAny(info.ID, "\\:\x00") {
-			return nil, errors.New("IPA contains invalid bundle metadata")
+			return nil, "", errors.New("IPA contains invalid bundle metadata")
 		}
 		if _, dup := bundles[info.ID]; dup || info.Executable == "" || info.Executable != path.Base(info.Executable) || files[bp+"/"+info.Executable] == nil {
-			return nil, errors.New("IPA contains invalid or duplicate app bundles")
+			return nil, "", errors.New("IPA contains invalid or duplicate app bundles")
 		}
 		if path.Dir(bp) == "Payload" && strings.HasSuffix(bp, ".app") {
 			if main != "" {
-				return nil, errors.New("IPA contains multiple main app bundles")
+				return nil, "", errors.New("IPA contains multiple main app bundles")
 			}
 			main = info.ID
 		}
 		bundles[info.ID] = readZipLimited(files[bp+"/embedded.mobileprovision"], 5<<20)
 	}
-	if identifier == "" || main != identifier {
-		return nil, errors.New("IPA bundle identifier does not match the signing policy")
+	if main == "" || (identifier != "" && main != identifier) {
+		return nil, "", errors.New("IPA bundle identifier does not match the signing policy")
 	}
-	return bundles, nil
+	if identifier == "" && !signingIdentifier.MatchString(main) {
+		return nil, "", errors.New("IPA bundle identifier is invalid")
+	}
+	return bundles, main, nil
 }
 
 func validAdHocProfile(data []byte, identifier string, cert *x509.Certificate) bool {

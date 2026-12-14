@@ -59,7 +59,7 @@ func AutoMigrate(db *gorm.DB) error {
 		&Product{}, &Variant{}, &App{}, &Release{}, &AuthToken{},
 		&Event{}, &IOSDevice{}, &DeviceAppBinding{}, &SystemSettings{},
 		&UDIDNonce{}, &ProvisioningProfile{}, &AccessToken{}, &AccessTokenProduct{},
-		&SigningPolicy{}, &SigningSecret{}, &ProductWebhook{}, &ShareLink{}, &ServerKey{}, &UploadSession{}, &UploadReceipt{}, &ObjectCleanup{},
+		&SigningPolicy{}, &SigningSecret{}, &ProductWebhook{}, &AdminWebhook{}, &ShareLink{}, &ServerKey{}, &UploadSession{}, &UploadReceipt{}, &ObjectCleanup{},
 	); err != nil {
 		return err
 	}
@@ -76,7 +76,7 @@ func AutoMigrate(db *gorm.DB) error {
 	if err := db.Where("id = ?", "default").First(&settings).Error; err == gorm.ErrRecordNotFound {
 		return db.Create(&SystemSettings{
 			ID: "default", PrimaryDomain: "http://localhost:8000",
-			SecondaryDomains: "[]", Organization: "Fenfa Distribution", UpdatedAt: time.Now(),
+			SecondaryDomains: "[]", Organization: "AOTA Distribution", UpdatedAt: time.Now(),
 		}).Error
 	}
 	return nil

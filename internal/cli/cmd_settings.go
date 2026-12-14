@@ -7,11 +7,11 @@ import (
 	"os"
 	"strings"
 
-	"github.com/openprx/fenfa/internal/client"
+	"github.com/Ahua9527/AOTA/internal/client"
 )
 
 func (a *App) runSettings(ctx context.Context, args []string) error {
-	return a.dispatch(args, "settings", "fenfa settings <get|set> [flags]", map[string]func([]string) error{
+	return a.dispatch(args, "settings", "aota settings <get|set> [flags]", map[string]func([]string) error{
 		"get":    func([]string) error { return a.runSettingsGet(ctx) },
 		"show":   func([]string) error { return a.runSettingsGet(ctx) },
 		"set":    func(r []string) error { return a.runSettingsSet(ctx, r) },
@@ -21,7 +21,7 @@ func (a *App) runSettings(ctx context.Context, args []string) error {
 
 func (a *App) runSettingsGet(ctx context.Context) error {
 	if a.Global.Help {
-		fmt.Fprintln(a.Stdout, "Usage: fenfa settings get [--json]")
+		fmt.Fprintln(a.Stdout, "Usage: aota settings get [--json]")
 		return nil
 	}
 	c, _, err := a.newClient(true)
@@ -47,7 +47,7 @@ func (a *App) runSettingsGet(ctx context.Context) error {
 
 func (a *App) runSettingsSet(ctx context.Context, args []string) error {
 	if a.Global.Help {
-		fmt.Fprintln(a.Stdout, "Usage: fenfa settings set [--primary-domain <url>] [--secondary-domains <a,b>] [--organization <n>] [--storage-type local|s3] [--upload-domain <url>] [--s3-*] [--apple-*]")
+		fmt.Fprintln(a.Stdout, "Usage: aota settings set [--primary-domain <url>] [--secondary-domains <a,b>] [--organization <n>] [--storage-type local|s3] [--upload-domain <url>] [--s3-*] [--apple-*]")
 		return nil
 	}
 	fs := flag.NewFlagSet("settings set", flag.ContinueOnError)

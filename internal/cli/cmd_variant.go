@@ -6,11 +6,11 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/openprx/fenfa/internal/client"
+	"github.com/Ahua9527/AOTA/internal/client"
 )
 
 func (a *App) runVariant(ctx context.Context, args []string) error {
-	return a.dispatch(args, "variant", "fenfa variant <list|create|ensure|update|stats|delete> [flags]", map[string]func([]string) error{
+	return a.dispatch(args, "variant", "aota variant <list|create|ensure|update|stats|delete> [flags]", map[string]func([]string) error{
 		"list":   func(r []string) error { return a.runVariantList(ctx, r) },
 		"ls":     func(r []string) error { return a.runVariantList(ctx, r) },
 		"create": func(r []string) error { return a.runVariantCreate(ctx, r, false) },
@@ -18,17 +18,17 @@ func (a *App) runVariant(ctx context.Context, args []string) error {
 		"update": func(r []string) error { return a.runVariantUpdate(ctx, r) },
 		"stats":  func(r []string) error { return a.runVariantStats(ctx, r) },
 		"delete": func(r []string) error {
-			return a.confirmDelete(r, "variant", "fenfa variant delete <variant-id> --yes", func(c *client.Client, id string) error { return c.DeleteVariant(ctx, id) })
+			return a.confirmDelete(r, "variant", "aota variant delete <variant-id> --yes", func(c *client.Client, id string) error { return c.DeleteVariant(ctx, id) })
 		},
 		"rm": func(r []string) error {
-			return a.confirmDelete(r, "variant", "fenfa variant delete <variant-id> --yes", func(c *client.Client, id string) error { return c.DeleteVariant(ctx, id) })
+			return a.confirmDelete(r, "variant", "aota variant delete <variant-id> --yes", func(c *client.Client, id string) error { return c.DeleteVariant(ctx, id) })
 		},
 	})
 }
 
 func (a *App) runVariantList(ctx context.Context, args []string) error {
 	if a.Global.Help {
-		fmt.Fprintln(a.Stdout, "Usage: fenfa variant list [product-id-or-slug]")
+		fmt.Fprintln(a.Stdout, "Usage: aota variant list [product-id-or-slug]")
 		return nil
 	}
 	pos, err := parseFlagsInterspersed(flag.NewFlagSet("variant list", flag.ContinueOnError), args)
@@ -36,7 +36,7 @@ func (a *App) runVariantList(ctx context.Context, args []string) error {
 		return err
 	}
 	if len(pos) > 1 {
-		return &UsageError{Code: "INVALID_ARGS", Message: "usage: fenfa variant list [product-id-or-slug]"}
+		return &UsageError{Code: "INVALID_ARGS", Message: "usage: aota variant list [product-id-or-slug]"}
 	}
 	c, _, err := a.newClient(true)
 	if err != nil {
@@ -93,7 +93,7 @@ func (a *App) runVariantCreate(ctx context.Context, args []string, idempotent bo
 		verb = "ensure"
 	}
 	if a.Global.Help {
-		fmt.Fprintf(a.Stdout, "Usage: fenfa variant %s <product-id-or-slug> --platform <p> [--arch <a>] [--installer-type <t>] [--identifier <id>] [--name <n>] [--min-os <v>] [--sort-order <n>] [--published=<bool>]\n", verb)
+		fmt.Fprintf(a.Stdout, "Usage: aota variant %s <product-id-or-slug> --platform <p> [--arch <a>] [--installer-type <t>] [--identifier <id>] [--name <n>] [--min-os <v>] [--sort-order <n>] [--published=<bool>]\n", verb)
 		return nil
 	}
 	pos, in, rawPlat, err := parseVariantFlags("variant "+verb, args)
@@ -101,7 +101,7 @@ func (a *App) runVariantCreate(ctx context.Context, args []string, idempotent bo
 		return err
 	}
 	if len(pos) != 1 {
-		return &UsageError{Code: "INVALID_ARGS", Message: fmt.Sprintf("usage: fenfa variant %s <product-id-or-slug> --platform <platform>", verb)}
+		return &UsageError{Code: "INVALID_ARGS", Message: fmt.Sprintf("usage: aota variant %s <product-id-or-slug> --platform <platform>", verb)}
 	}
 	if in.Platform = NormalizePlatform(rawPlat); in.Platform == "" {
 		return &UsageError{Code: "INVALID_PLATFORM", Message: "--platform must be one of: ios, android, macos, windows, linux"}
@@ -128,7 +128,7 @@ func (a *App) runVariantCreate(ctx context.Context, args []string, idempotent bo
 
 func (a *App) runVariantUpdate(ctx context.Context, args []string) error {
 	if a.Global.Help {
-		fmt.Fprintln(a.Stdout, "Usage: fenfa variant update <variant-id> [--platform <p>] [--arch <a>] [--installer-type <t>] [--identifier <id>] [--name <n>] [--min-os <v>] [--sort-order <n>] [--published=<bool>]")
+		fmt.Fprintln(a.Stdout, "Usage: aota variant update <variant-id> [--platform <p>] [--arch <a>] [--installer-type <t>] [--identifier <id>] [--name <n>] [--min-os <v>] [--sort-order <n>] [--published=<bool>]")
 		return nil
 	}
 	pos, in, rawPlat, err := parseVariantFlags("variant update", args)
@@ -136,7 +136,7 @@ func (a *App) runVariantUpdate(ctx context.Context, args []string) error {
 		return err
 	}
 	if len(pos) != 1 {
-		return &UsageError{Code: "INVALID_ARGS", Message: "usage: fenfa variant update <variant-id> [flags]"}
+		return &UsageError{Code: "INVALID_ARGS", Message: "usage: aota variant update <variant-id> [flags]"}
 	}
 	if rawPlat != "" {
 		if in.Platform = NormalizePlatform(rawPlat); in.Platform == "" {
@@ -156,7 +156,7 @@ func (a *App) runVariantUpdate(ctx context.Context, args []string) error {
 
 func (a *App) runVariantStats(ctx context.Context, args []string) error {
 	if a.Global.Help {
-		fmt.Fprintln(a.Stdout, "Usage: fenfa variant stats <variant-id>")
+		fmt.Fprintln(a.Stdout, "Usage: aota variant stats <variant-id>")
 		return nil
 	}
 	pos, err := parseFlagsInterspersed(flag.NewFlagSet("variant stats", flag.ContinueOnError), args)
@@ -164,7 +164,7 @@ func (a *App) runVariantStats(ctx context.Context, args []string) error {
 		return err
 	}
 	if len(pos) != 1 {
-		return &UsageError{Code: "INVALID_ARGS", Message: "usage: fenfa variant stats <variant-id>"}
+		return &UsageError{Code: "INVALID_ARGS", Message: "usage: aota variant stats <variant-id>"}
 	}
 	c, _, err := a.newClient(true)
 	if err != nil {

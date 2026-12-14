@@ -1,22 +1,23 @@
+import i18n from '../i18n'
 import type { AccessMode, ProductInfo, ProductPayload, UdidStatus } from '../types'
 
 interface ApiEnvelope<T> { ok: boolean; data?: T; error?: { code?: string; message?: string; mode?: AccessMode; product?: ProductInfo } }
 
 /** The install page needs a password or a share link before it can load. */
 export class AccessRequiredError extends Error {
-  constructor(public mode: AccessMode, public product: ProductInfo) { super('需要访问权限') }
+  constructor(public mode: AccessMode, public product: ProductInfo) { super(i18n.t('common.accessRequired')) }
 }
 
-async function request<T>(url: string, init?: RequestInit, fallback = '服务响应异常', mapErr?: (m?: string) => string): Promise<T> {
+async function request<T>(url: string, init?: RequestInit, fallbackKey = 'common.invalidResponse', mapErr?: (m?: string) => string): Promise<T> {
   const res = await fetch(url, init)
   let payload: ApiEnvelope<T>
   try { payload = (await res.json()) as ApiEnvelope<T> }
-  catch { payload = { ok: false, error: { code: 'INVALID_RESPONSE', message: fallback } } }
+  catch { payload = { ok: false, error: { code: 'INVALID_RESPONSE', message: i18n.t(fallbackKey) } } }
   if (payload.error?.code === 'ACCESS_REQUIRED' && payload.error.mode && payload.error.product) {
     throw new AccessRequiredError(payload.error.mode, payload.error.product)
   }
   if (!res.ok || !payload.ok || !payload.data) {
-    throw new Error(mapErr ? mapErr(payload.error?.message) : payload.error?.message || fallback)
+    throw new Error(mapErr ? mapErr(payload.error?.message) : payload.error?.message || i18n.t(fallbackKey))
   }
   return payload.data
 }
@@ -24,18 +25,27 @@ async function request<T>(url: string, init?: RequestInit, fallback = '服务响
 export const unlockProduct = (key: string, body: { password: string } | { share: string }) =>
   request<{ unlocked: boolean }>(`/api/products/${encodeURIComponent(key)}/unlock`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), cache: 'no-store',
-  }, '验证失败，请重试', (m) => (!m ? '验证失败，请重试' : /wrong password/i.test(m) ? '密码不正确' : /share link/i.test(m) ? '链接已失效或已过期' : /not found/i.test(m) ? '产品不存在或尚未公开' : m))
+  }, 'common.verifyFailedRetry', (m) => {
+    if (!m) return i18n.t('common.verifyFailedRetry')
+    if (/wrong password/i.test(m)) return i18n.t('common.wrongPassword')
+    if (/share link/i.test(m)) return i18n.t('common.shareLinkInvalid')
+    if (/not found/i.test(m)) return i18n.t('common.notFoundOrDraft')
+    return m
+  })
 
 export const fetchProduct = (key: string, signal?: AbortSignal) =>
-  request<ProductPayload>(`/api/products/${encodeURIComponent(key)}`, { signal }, '产品不存在或尚未公开', (m) =>
-    !m ? '产品不存在或尚未公开' : /not published/i.test(m) ? '产品尚未公开' : /not found/i.test(m) ? '产品不存在或链接已失效' : m,
-  )
+  request<ProductPayload>(`/api/products/${encodeURIComponent(key)}`, { signal }, 'common.notFoundOrDraft', (m) => {
+    if (!m) return i18n.t('common.notFoundOrDraft')
+    if (/not published/i.test(m)) return i18n.t('common.productNotPublished')
+    if (/not found/i.test(m)) return i18n.t('common.productNotFoundOrExpired')
+    return m
+  })
 
 export function fetchUdidStatus(variantID: string, releaseID: string, nonce: string): Promise<UdidStatus> {
   const p = new URLSearchParams({ variant: variantID })
   if (releaseID) p.set('release', releaseID)
   if (nonce) p.set('nonce', nonce)
-  return request<UdidStatus>(`/udid/status?${p.toString()}`, { cache: 'no-store' }, '状态查询失败')
+  return request<UdidStatus>(`/udid/status?${p.toString()}`, { cache: 'no-store' }, 'common.udidQueryFailed')
 }
 
 export function postEvent(type: string, variantID: string, releaseID: string, extra: Record<string, unknown>) {
@@ -72,7 +82,7 @@ export async function probeLAN(href: string, signal?: AbortSignal): Promise<stri
     const { data } = await candidate.json() as ApiEnvelope<{ url: string; sha256: string; ticket: string }>
     if (!data?.url || !data.sha256 || !data.ticket) return ''
     const response = await fetch(data.url, { ...init, method: 'HEAD', credentials: 'omit', referrerPolicy: 'no-referrer' })
-    return response.ok && response.headers.get('X-Fenfa-SHA256') === data.sha256 ? data.ticket : ''
+    return response.ok && response.headers.get('X-AOTA-SHA256') === data.sha256 ? data.ticket : ''
   } catch {
     return ''
   } finally {

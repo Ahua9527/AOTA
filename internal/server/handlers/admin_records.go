@@ -13,9 +13,9 @@ import (
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 
-	"github.com/openprx/fenfa/internal/apple"
-	"github.com/openprx/fenfa/internal/server/middleware"
-	"github.com/openprx/fenfa/internal/store"
+	"github.com/Ahua9527/AOTA/internal/apple"
+	"github.com/Ahua9527/AOTA/internal/server/middleware"
+	"github.com/Ahua9527/AOTA/internal/store"
 )
 
 func PostEvent(db *gorm.DB) gin.HandlerFunc {
@@ -142,7 +142,10 @@ func AdminRenameIOSDevice(db *gorm.DB) gin.HandlerFunc {
 }
 
 // deviceFilter selects bound iOS devices; Query matches UDID, name, model, or OS.
-type deviceFilter struct{ VariantID, AppID, Query, From, To string }
+type deviceFilter struct {
+	VariantID, AppID, Query, From, To string
+	Unregistered                      bool
+}
 
 func listIOSDevices(db *gorm.DB, f deviceFilter, limit, offset int) ([]gin.H, int64, error) {
 	q := db.Model(&store.IOSDevice{})
@@ -152,12 +155,17 @@ func listIOSDevices(db *gorm.DB, f deviceFilter, limit, offset int) ([]gin.H, in
 		q = q.Joins("INNER JOIN device_app_bindings ON device_app_bindings.ud_id = ios_devices.ud_id").Where("device_app_bindings.app_id = ?", f.AppID)
 	}
 	q = applyDateRange(q, "ios_devices.created_at", f.From, f.To)
+	if f.Unregistered {
+		q = q.Where("ios_devices.apple_registered = ?", false)
+	}
 	if f.Query != "" {
 		like := "%" + f.Query + "%"
 		q = q.Where("ios_devices.ud_id LIKE ? OR ios_devices.device_name LIKE ? OR ios_devices.model LIKE ? OR ios_devices.os_version LIKE ?", like, like, like, like)
 	}
 	var total int64
-	q.Count(&total)
+	if err := q.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
 	var ds []store.IOSDevice
 	if err := q.Order("ios_devices.created_at desc").Limit(limit).Offset(offset).Find(&ds).Error; err != nil {
 		return nil, 0, err
@@ -176,9 +184,9 @@ func listIOSDevices(db *gorm.DB, f deviceFilter, limit, offset int) ([]gin.H, in
 func AdminListIOSDevices(db *gorm.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		limit, offset := parseLimitOffset(c, 100, 1000)
-		items, total, err := listIOSDevices(db, deviceFilter{c.Query("variant_id"), c.Query("app_id"), c.Query("q"), c.Query("from"), c.Query("to")}, limit, offset)
+		items, total, err := listIOSDevices(db, deviceFilter{VariantID: c.Query("variant_id"), AppID: c.Query("app_id"), Query: c.Query("q"), From: c.Query("from"), To: c.Query("to"), Unregistered: c.Query("unregistered") == "1" || strings.EqualFold(c.Query("unregistered"), "true")}, limit, offset)
 		if err != nil {
-			okJSON(c, http.StatusOK, gin.H{"items": []gin.H{}, "total": 0})
+			errJSON(c, http.StatusInternalServerError, "DB", "failed to list iOS devices")
 			return
 		}
 		okJSON(c, http.StatusOK, gin.H{"items": items, "total": total})

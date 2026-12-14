@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/openprx/fenfa/internal/client"
+	"github.com/Ahua9527/AOTA/internal/client"
 )
 
 func (a *App) confirmDelete(args []string, name, usage string, del func(*client.Client, string) error) error {
@@ -37,7 +37,7 @@ func (a *App) confirmDelete(args []string, name, usage string, del func(*client.
 }
 
 func (a *App) runProduct(ctx context.Context, args []string) error {
-	return a.dispatch(args, "product", "fenfa product <list|get|create|update|publish|unpublish|delete> [flags]", map[string]func([]string) error{
+	return a.dispatch(args, "product", "aota product <list|get|create|update|publish|unpublish|delete> [flags]", map[string]func([]string) error{
 		"list":      func(r []string) error { return a.runProductList(ctx, r) },
 		"ls":        func(r []string) error { return a.runProductList(ctx, r) },
 		"get":       func(r []string) error { return a.runProductGet(ctx, r) },
@@ -47,17 +47,17 @@ func (a *App) runProduct(ctx context.Context, args []string) error {
 		"publish":   func(r []string) error { return a.runProductSetPublished(ctx, r, true) },
 		"unpublish": func(r []string) error { return a.runProductSetPublished(ctx, r, false) },
 		"delete": func(r []string) error {
-			return a.confirmDelete(r, "product", "fenfa product delete <id|slug> --yes", func(c *client.Client, id string) error { return c.DeleteProduct(ctx, id) })
+			return a.confirmDelete(r, "product", "aota product delete <id|slug> --yes", func(c *client.Client, id string) error { return c.DeleteProduct(ctx, id) })
 		},
 		"rm": func(r []string) error {
-			return a.confirmDelete(r, "product", "fenfa product delete <id|slug> --yes", func(c *client.Client, id string) error { return c.DeleteProduct(ctx, id) })
+			return a.confirmDelete(r, "product", "aota product delete <id|slug> --yes", func(c *client.Client, id string) error { return c.DeleteProduct(ctx, id) })
 		},
 	})
 }
 
 func (a *App) runProductList(ctx context.Context, args []string) error {
 	if a.Global.Help {
-		fmt.Fprintln(a.Stdout, "Usage: fenfa product list [--q <q>] [--published all|true|false] [--limit <n>] [--offset <n>]")
+		fmt.Fprintln(a.Stdout, "Usage: aota product list [--q <q>] [--published all|true|false] [--limit <n>] [--offset <n>]")
 		return nil
 	}
 	fs := flag.NewFlagSet("product list", flag.ContinueOnError)
@@ -86,7 +86,7 @@ func (a *App) runProductList(ctx context.Context, args []string) error {
 
 func (a *App) runProductGet(ctx context.Context, args []string) error {
 	if a.Global.Help {
-		fmt.Fprintln(a.Stdout, "Usage: fenfa product get <id|slug>")
+		fmt.Fprintln(a.Stdout, "Usage: aota product get <id|slug>")
 		return nil
 	}
 	pos, err := parseFlagsInterspersed(flag.NewFlagSet("product get", flag.ContinueOnError), args)
@@ -94,7 +94,7 @@ func (a *App) runProductGet(ctx context.Context, args []string) error {
 		return err
 	}
 	if len(pos) != 1 {
-		return &UsageError{Code: "INVALID_ARGS", Message: "usage: fenfa product get <id|slug>"}
+		return &UsageError{Code: "INVALID_ARGS", Message: "usage: aota product get <id|slug>"}
 	}
 	c, res, err := a.newClient(true)
 	if err != nil {
@@ -128,7 +128,7 @@ func (a *App) runProductGet(ctx context.Context, args []string) error {
 
 func (a *App) runProductCreate(ctx context.Context, args []string) error {
 	if a.Global.Help {
-		fmt.Fprintln(a.Stdout, "Usage: fenfa product create --name <name> [--slug <slug>] [--description <text>] [--published] [--if-not-exists]")
+		fmt.Fprintln(a.Stdout, "Usage: aota product create --name <name> [--slug <slug>] [--description <text>] [--published] [--if-not-exists]")
 		return nil
 	}
 	fs := flag.NewFlagSet("product create", flag.ContinueOnError)
@@ -168,7 +168,7 @@ func (a *App) runProductCreate(ctx context.Context, args []string) error {
 
 func (a *App) runProductUpdate(ctx context.Context, args []string) error {
 	if a.Global.Help {
-		fmt.Fprintln(a.Stdout, "Usage: fenfa product update <id|slug> [--name <n>] [--slug <s>] [--description <d>] [--published=<bool>]")
+		fmt.Fprintln(a.Stdout, "Usage: aota product update <id|slug> [--name <n>] [--slug <s>] [--description <d>] [--published=<bool>]")
 		return nil
 	}
 	fs := flag.NewFlagSet("product update", flag.ContinueOnError)
@@ -182,7 +182,7 @@ func (a *App) runProductUpdate(ctx context.Context, args []string) error {
 		return err
 	}
 	if len(pos) != 1 {
-		return &UsageError{Code: "INVALID_ARGS", Message: "usage: fenfa product update <id|slug> [flags]"}
+		return &UsageError{Code: "INVALID_ARGS", Message: "usage: aota product update <id|slug> [flags]"}
 	}
 	in := client.ProductUpdateInput{Name: strings.TrimSpace(*name), Slug: strings.TrimSpace(*slug)}
 	if desc.set {
@@ -211,7 +211,7 @@ func (a *App) runProductSetPublished(ctx context.Context, args []string, publish
 		verb = "unpublish"
 	}
 	if a.Global.Help {
-		fmt.Fprintf(a.Stdout, "Usage: fenfa product %s <id|slug>\n", verb)
+		fmt.Fprintf(a.Stdout, "Usage: aota product %s <id|slug>\n", verb)
 		return nil
 	}
 	pos, err := parseFlagsInterspersed(flag.NewFlagSet("product "+verb, flag.ContinueOnError), args)
@@ -219,7 +219,7 @@ func (a *App) runProductSetPublished(ctx context.Context, args []string, publish
 		return err
 	}
 	if len(pos) != 1 {
-		return &UsageError{Code: "INVALID_ARGS", Message: fmt.Sprintf("usage: fenfa product %s <id|slug>", verb)}
+		return &UsageError{Code: "INVALID_ARGS", Message: fmt.Sprintf("usage: aota product %s <id|slug>", verb)}
 	}
 	c, res, err := a.newClient(true)
 	if err != nil {

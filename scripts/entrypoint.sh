@@ -10,4 +10,4 @@ done
 
 # The server binary starts the HTTP service with no subcommand. Arguments are
 # passed through so operators can override server flags when needed.
-exec su-exec appuser /app/fenfa-server "$@"
+exec su-exec appuser /app/aota-server "$@"

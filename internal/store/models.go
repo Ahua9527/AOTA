@@ -162,7 +162,7 @@ type AuthToken struct {
 }
 
 // AccessToken is a personal credential bound to one person. Authentication
-// uses the SHA-256 hash. With FENFA_SECRET_KEY set, the plaintext is also kept
+// uses the SHA-256 hash. With AOTA_SECRET_KEY set, the plaintext is also kept
 // encrypted so admins can copy it again later.
 type AccessToken struct {
 	ID              string    `gorm:"primaryKey;size:64" json:"id"`
@@ -276,12 +276,14 @@ type ProvisioningProfile struct {
 	CreatedAt            time.Time `json:"created_at"`
 }
 
-// SigningPolicy turns on server-side signing for one variant. Identifier is
-// the bundle ID or package name the admin allows Fenfa to sign for it.
+// SigningPolicy turns server-side signing on (or explicitly off via Disabled,
+// for iOS variants that default to on when a team iOS identity is configured).
+// Identifier is the bundle ID or package name the admin allows AOTA to sign.
 type SigningPolicy struct {
 	VariantID  string    `gorm:"primaryKey;size:64" json:"variant_id"`
 	Identifier string    `gorm:"size:255" json:"identifier"`
 	KeyAlias   string    `gorm:"size:255" json:"key_alias"`
+	Disabled   bool      `gorm:"default:false" json:"disabled,omitempty"`
 	UpdatedAt  time.Time `json:"updated_at"`
 }
 
@@ -295,6 +297,18 @@ type ProductWebhook struct {
 	Secret     string `gorm:"size:512"`
 	NotifiedAt time.Time
 	UpdatedAt  time.Time
+}
+
+// AdminWebhook sends admin-facing notifications (such as newly bound iOS
+// devices awaiting Apple Developer registration) to a DingTalk bot or a
+// generic JSON endpoint. URL and Secret are credentials and are never
+// returned by the API.
+type AdminWebhook struct {
+	ID        string `gorm:"primaryKey;size:64"`
+	Kind      string `gorm:"size:16"` // "dingtalk" or "json"
+	URL       string `gorm:"type:text"`
+	Secret    string `gorm:"size:512"`
+	UpdatedAt time.Time
 }
 
 // SigningSecret is one AES-256-GCM sealed signing file. Scope is "team" for

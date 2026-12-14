@@ -15,8 +15,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"github.com/openprx/fenfa/internal/client"
-	"github.com/openprx/fenfa/internal/server/handlers"
+	"github.com/Ahua9527/AOTA/internal/client"
+	"github.com/Ahua9527/AOTA/internal/server/handlers"
 )
 
 // Property 1: extractGlobalFlags NEVER steals values belonging to subcommand value flags (e.g. --description -q, --changelog --json).

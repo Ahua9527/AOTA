@@ -2,17 +2,19 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"sort"
 	"strings"
 
-	"github.com/openprx/fenfa/internal/client"
+	"github.com/Ahua9527/AOTA/internal/client"
 )
 
 func (a *App) runAuth(ctx context.Context, args []string) error {
-	return a.dispatch(args, "auth", "fenfa auth <login|status|profiles|use|logout> [flags]", map[string]func([]string) error{
+	return a.dispatch(args, "auth", "aota auth <login|status|profiles|use|logout> [flags]", map[string]func([]string) error{
 		"login":    func(r []string) error { return a.runAuthLogin(ctx, r) },
 		"status":   func([]string) error { return a.runAuthStatus(ctx) },
 		"whoami":   func([]string) error { return a.runAuthStatus(ctx) },
@@ -38,13 +40,17 @@ func probeTokenScope(ctx context.Context, c *client.Client) (string, []string, e
 
 func (a *App) runAuthLogin(ctx context.Context, args []string) error {
 	if a.Global.Help {
-		fmt.Fprintln(a.Stdout, "Usage: fenfa auth login --server <url> (--token <token> | --token-stdin) [--upload-server <url>] [--profile <name>] [--no-verify] [--no-activate]")
+		fmt.Fprintln(a.Stdout, "Usage: aota auth login --server <url> (--token <token> | --token-stdin | --token-file <path>) [--upload-server <url>] [--profile <name>] [--no-verify] [--no-activate]")
 		return nil
 	}
 	fs := flag.NewFlagSet("auth login", flag.ContinueOnError)
 	tokenStdin, noVerify, noActivate := fs.Bool("token-stdin", false, ""), fs.Bool("no-verify", false, ""), fs.Bool("no-activate", false, "")
+	tokenFile := fs.String("token-file", "", "")
 	if _, err := parseFlagsInterspersed(fs, args); err != nil {
 		return err
+	}
+	if *tokenStdin && strings.TrimSpace(*tokenFile) != "" {
+		return &UsageError{Code: "INVALID_FLAGS", Message: "use only one of --token-stdin or --token-file"}
 	}
 	serverURL, token := client.NormalizeServerURL(a.Global.Server), strings.TrimSpace(a.Global.Token)
 	if *tokenStdin {
@@ -53,12 +59,24 @@ func (a *App) runAuthLogin(ctx context.Context, args []string) error {
 			return fmt.Errorf("read token from stdin: %w", err)
 		}
 		token = strings.TrimSpace(string(raw))
+		if token == "" {
+			return &UsageError{Code: "MISSING_TOKEN", Message: "stdin token is empty; verify the piped variable or file has content"}
+		}
+	} else if path := strings.TrimSpace(*tokenFile); path != "" {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return fmt.Errorf("read token file %q: %w", path, err)
+		}
+		token = strings.TrimSpace(string(raw))
+		if token == "" {
+			return &UsageError{Code: "MISSING_TOKEN", Message: fmt.Sprintf("token file %q is empty", path)}
+		}
 	}
 	if serverURL == "" {
 		return &UsageError{Code: "MISSING_SERVER", Message: "--server <url> is required"}
 	}
 	if token == "" {
-		return &UsageError{Code: "MISSING_TOKEN", Message: "--token <token> or --token-stdin is required"}
+		return &UsageError{Code: "MISSING_TOKEN", Message: "--token <token>, --token-stdin, or --token-file <path> is required"}
 	}
 	cfgPath := a.Global.ConfigPath
 	if cfgPath == "" {
@@ -76,7 +94,7 @@ func (a *App) runAuthLogin(ctx context.Context, args []string) error {
 	var scopes []string
 	if !*noVerify {
 		c := client.New(serverURL, token)
-		c.UserAgent = "fenfa-cli/" + a.Version
+		c.UserAgent = "aota-cli/" + a.Version
 		if _, err := c.Health(ctx); err != nil {
 			return err
 		}
@@ -103,7 +121,7 @@ func (a *App) runAuthLogin(ctx context.Context, args []string) error {
 
 func (a *App) runAuthStatus(ctx context.Context) error {
 	if a.Global.Help {
-		fmt.Fprintln(a.Stdout, "Usage: fenfa auth status [--profile <name>] [--json]")
+		fmt.Fprintln(a.Stdout, "Usage: aota auth status [--profile <name>] [--json]")
 		return nil
 	}
 	res, err := a.resolveConfig()
@@ -116,7 +134,7 @@ func (a *App) runAuthStatus(ctx context.Context) error {
 	}
 	if res.Server != "" {
 		c := client.New(res.Server, res.Token)
-		c.UserAgent = "fenfa-cli/" + a.Version
+		c.UserAgent = "aota-cli/" + a.Version
 		if _, err := c.Health(ctx); err == nil {
 			out["healthy"] = true
 		} else {
@@ -146,7 +164,7 @@ func (a *App) runAuthStatus(ctx context.Context) error {
 
 func (a *App) runAuthProfiles() error {
 	if a.Global.Help {
-		fmt.Fprintln(a.Stdout, "Usage: fenfa auth profiles [--json]")
+		fmt.Fprintln(a.Stdout, "Usage: aota auth profiles [--json]")
 		return nil
 	}
 	cfg, err := client.LoadConfig(a.Global.ConfigPath)
@@ -169,16 +187,16 @@ func (a *App) runAuthProfiles() error {
 		rows = append(rows, []any{mark, n, p.Server, p.Token != ""})
 	}
 	return a.emitTable(map[string]any{"active_profile": cfg.ActiveProfile, "profiles": items},
-		"No profiles configured. Run `fenfa auth login --server <url> --token <token>`.", "ACTIVE\tPROFILE\tSERVER\tTOKEN", rows, "%s\t%s\t%s\t%v")
+		"No profiles configured. Run `aota auth login --server <url> --token <token>`.", "ACTIVE\tPROFILE\tSERVER\tTOKEN", rows, "%s\t%s\t%s\t%v")
 }
 
 func (a *App) runAuthUse(args []string) error {
 	if a.Global.Help {
-		fmt.Fprintln(a.Stdout, "Usage: fenfa auth use <profile>")
+		fmt.Fprintln(a.Stdout, "Usage: aota auth use <profile>")
 		return nil
 	}
 	if len(args) != 1 {
-		return &UsageError{Code: "INVALID_ARGS", Message: "usage: fenfa auth use <profile>"}
+		return &UsageError{Code: "INVALID_ARGS", Message: "usage: aota auth use <profile>"}
 	}
 	cfg, err := client.LoadConfig(a.Global.ConfigPath)
 	if err != nil {
@@ -197,7 +215,7 @@ func (a *App) runAuthUse(args []string) error {
 
 func (a *App) runAuthLogout(args []string) error {
 	if a.Global.Help {
-		fmt.Fprintln(a.Stdout, "Usage: fenfa auth logout [--profile <name>]")
+		fmt.Fprintln(a.Stdout, "Usage: aota auth logout [--profile <name>]")
 		return nil
 	}
 	cfg, err := client.LoadConfig(a.Global.ConfigPath)
@@ -221,7 +239,7 @@ func (a *App) runAuthLogout(args []string) error {
 
 func (a *App) runDoctor(ctx context.Context, _ []string) error {
 	if a.Global.Help {
-		fmt.Fprintln(a.Stdout, "Usage: fenfa doctor [--json]")
+		fmt.Fprintln(a.Stdout, "Usage: aota doctor [--json]")
 		return nil
 	}
 	res, err := a.resolveConfig()
@@ -242,7 +260,15 @@ func (a *App) runDoctor(ctx context.Context, _ []string) error {
 		}
 		rows = append(rows, []any{st, name, msg})
 	}
-	srvMsg, tokMsg := "server URL not configured", "auth token not configured"
+	serverHints, tokenHints := doctorMissingConfigHints(res)
+	srvMsg := fmt.Sprintf("no server URL found (checked --server, AOTA_SERVER, AOTA_URL, and profile %q in %s); run 'aota auth login --server <url> --token-stdin'", res.Profile, res.ConfigPath)
+	if len(serverHints) > 0 {
+		srvMsg += "; " + strings.Join(serverHints, "; ")
+	}
+	tokMsg := fmt.Sprintf("no token found (checked --token, AOTA_TOKEN, and profile %q in %s; CLI accepts any non-empty admin or personal token); run 'aota auth login --server <url> --token-stdin'", res.Profile, res.ConfigPath)
+	if len(tokenHints) > 0 {
+		tokMsg += "; " + strings.Join(tokenHints, "; ")
+	}
 	if res.Server != "" {
 		srvMsg = fmt.Sprintf("%s (%s)", res.Server, res.ServerSource)
 	}
@@ -253,7 +279,7 @@ func (a *App) runDoctor(ctx context.Context, _ []string) error {
 	add("config.token", res.TokenSet, tokMsg)
 	if res.Server != "" {
 		c := client.New(res.Server, res.Token)
-		c.UserAgent = "fenfa-cli/" + a.Version
+		c.UserAgent = "aota-cli/" + a.Version
 		if _, err := c.Health(ctx); err != nil {
 			add("server.healthz", false, err.Error())
 		} else {
@@ -309,6 +335,38 @@ func isAPIStatus(err error, status int, out **client.APIError) bool {
 		return true
 	}
 	return false
+}
+
+func hasTopLevelNonEmptyString(raw map[string]json.RawMessage, key string) bool {
+	v, ok := raw[key]
+	if !ok {
+		return false
+	}
+	var s string
+	return json.Unmarshal(v, &s) == nil && strings.TrimSpace(s) != ""
+}
+
+func doctorMissingConfigHints(res *client.ResolvedConfig) (serverHints, tokenHints []string) {
+	if res.Server != "" && res.TokenSet {
+		return nil, nil
+	}
+	if res.ConfigPath != "" {
+		if b, err := os.ReadFile(res.ConfigPath); err == nil {
+			var raw map[string]json.RawMessage
+			if json.Unmarshal(b, &raw) == nil {
+				if res.Server == "" && (hasTopLevelNonEmptyString(raw, "server") || hasTopLevelNonEmptyString(raw, "url")) {
+					serverHints = append(serverHints, fmt.Sprintf("found top-level server/url in %s (expected profiles.%s.server); run 'aota auth login' instead of editing config.json manually", res.ConfigPath, res.Profile))
+				}
+				if !res.TokenSet && hasTopLevelNonEmptyString(raw, "token") {
+					tokenHints = append(tokenHints, fmt.Sprintf("found top-level \"token\" in %s (expected profiles.%s.token); run 'aota auth login' instead of editing config.json manually", res.ConfigPath, res.Profile))
+				}
+			}
+		}
+	}
+	if !res.TokenSet && strings.TrimSpace(os.Getenv("AOTA_ADMIN_TOKEN")) != "" {
+		tokenHints = append(tokenHints, "AOTA_ADMIN_TOKEN is set in env, but the CLI reads AOTA_TOKEN (not AOTA_ADMIN_TOKEN)")
+	}
+	return serverHints, tokenHints
 }
 
 func valueOrDash(s string) string {

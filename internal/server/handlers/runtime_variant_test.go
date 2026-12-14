@@ -14,8 +14,8 @@ import (
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 
-	"github.com/openprx/fenfa/internal/config"
-	"github.com/openprx/fenfa/internal/store"
+	"github.com/Ahua9527/AOTA/internal/config"
+	"github.com/Ahua9527/AOTA/internal/store"
 )
 
 func openRuntimeTestDB(t *testing.T) *gorm.DB {
@@ -224,7 +224,7 @@ func TestUDIDRegistrationReusesDeviceAcrossProducts(t *testing.T) {
 	body := `<?xml version="1.0"?><plist><dict><key>UDID</key><string>ABC-123</string><key>PRODUCT</key><string>iPhone15,3</string><key>VERSION</key><string>17.4</string><key>DEVICE_NAME</key><string>Test iPhone</string></dict></plist>`
 	enroll := func(target store.Variant, build store.Release, slug string) (*http.Cookie, string) {
 		t.Helper()
-		rr := request(http.MethodGet, "/udid/profile.mobileconfig?variant="+target.ID+"&release="+build.ID, "")
+		rr := request(http.MethodGet, "/udid/profile.mobileconfig?variant="+target.ID+"&release="+build.ID+"&name=Test%20iPhone", "")
 		cookies := rr.Result().Cookies()
 		if rr.Code != 200 || len(cookies) != 1 || cookies[0].Name != pendingDeviceCookie || !cookies[0].Secure || !cookies[0].HttpOnly {
 			t.Fatalf("invalid registration response: %d", rr.Code)

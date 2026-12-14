@@ -33,17 +33,20 @@ type ResolvedConfig struct {
 }
 
 func DefaultConfigPath() (string, error) {
-	if p := strings.TrimSpace(os.Getenv("FENFA_CONFIG")); p != "" {
+	if p := strings.TrimSpace(os.Getenv("AOTA_CONFIG")); p != "" {
 		return p, nil
 	}
+	var base string
 	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
-		return filepath.Join(xdg, "fenfa", "config.json"), nil
+		base = xdg
+	} else {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("resolve home directory: %w", err)
+		}
+		base = filepath.Join(home, ".config")
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", fmt.Errorf("resolve home directory: %w", err)
-	}
-	return filepath.Join(home, ".config", "fenfa", "config.json"), nil
+	return filepath.Join(base, "aota", "config.json"), nil
 }
 
 func resolvePath(path string) (string, error) {
@@ -144,11 +147,11 @@ func Resolve(opts ResolveOptions) (*ResolvedConfig, error) {
 	if err != nil {
 		return nil, err
 	}
-	profileName, _ := firstSourced([2]string{opts.Profile, ""}, [2]string{os.Getenv("FENFA_PROFILE"), ""}, [2]string{cfg.ActiveProfile, ""}, [2]string{"default", ""})
+	profileName, _ := firstSourced([2]string{opts.Profile, ""}, [2]string{os.Getenv("AOTA_PROFILE"), ""}, [2]string{cfg.ActiveProfile, ""}, [2]string{"default", ""})
 	prof := cfg.Profiles[profileName]
-	srv, srvSrc := firstSourced([2]string{opts.Server, "flag"}, [2]string{os.Getenv("FENFA_SERVER"), "env:FENFA_SERVER"}, [2]string{os.Getenv("FENFA_URL"), "env:FENFA_URL"}, [2]string{prof.Server, "profile:" + profileName})
-	tok, tokSrc := firstSourced([2]string{opts.Token, "flag"}, [2]string{os.Getenv("FENFA_TOKEN"), "env:FENFA_TOKEN"}, [2]string{prof.Token, "profile:" + profileName})
-	up, _ := firstSourced([2]string{opts.UploadServer, ""}, [2]string{os.Getenv("FENFA_UPLOAD_URL"), ""}, [2]string{prof.UploadServer, ""})
+	srv, srvSrc := firstSourced([2]string{opts.Server, "flag"}, [2]string{os.Getenv("AOTA_SERVER"), "env:AOTA_SERVER"}, [2]string{os.Getenv("AOTA_URL"), "env:AOTA_URL"}, [2]string{prof.Server, "profile:" + profileName})
+	tok, tokSrc := firstSourced([2]string{opts.Token, "flag"}, [2]string{os.Getenv("AOTA_TOKEN"), "env:AOTA_TOKEN"}, [2]string{prof.Token, "profile:" + profileName})
+	up, _ := firstSourced([2]string{opts.UploadServer, ""}, [2]string{os.Getenv("AOTA_UPLOAD_URL"), ""}, [2]string{prof.UploadServer, ""})
 	return &ResolvedConfig{
 		ConfigPath: cfgPath, Profile: profileName, Server: NormalizeServerURL(srv), ServerSource: srvSrc,
 		Token: tok, TokenSet: tok != "", TokenSource: tokSrc, UploadServer: NormalizeServerURL(up),

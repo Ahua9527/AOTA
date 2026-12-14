@@ -1,0 +1,164 @@
+---
+name: aota
+description: Complete onboarding and operating guide for AI Agents using AOTA (multi-platform app distribution). Follow the One-Shot Setup section to automatically install the CLI, install this Skill, authenticate, and configure Remote MCP (/mcp) in a single flow; then use MCP for product/release management and the aota CLI on build hosts to upload binaries.
+---
+
+# AOTA Agent Guide
+
+AOTA splits automation across two surfaces:
+- **Remote MCP (`/mcp`)** — Streamable HTTP endpoint for creating/inspecting products and variants, updating metadata, configuring/testing DingTalk & JSON notification webhooks, publishing/unpublishing, deleting with confirmation, and (with admin tokens) managing the global admin UDID webhook and listing iOS devices and events. **Binaries cannot be sent over MCP.**
+- **Standalone CLI (`aota`)** — Run on the build machine to parse and upload installers, run multi-platform batch publishes, trigger manual iOS re-signing (`aota release resign`), configure/test webhooks (`aota webhook`), verify connectivity, self-upgrade (`aota update`), and run admin tasks (`device`, `settings`, `token`).
+
+## 0. One-Shot Setup Flow (CLI + Skill + Login + Remote MCP)
+
+When a user asks you to connect or set up AOTA, complete **all 4 steps below in one seamless flow** without asking the user to manually pick an OS/architecture or run separate install steps:
+
+### Step 1: Ask the User for Server URL and Token
+- Before running setup commands, ask the user for the two missing values (if not already provided):
+  1. **AOTA Server URL** (e.g., `https://ota.example.com`)
+  2. **AOTA Token** — **both personal tokens (`ffp_...`) and arbitrary-format admin tokens work identically across the CLI (`aota`), REST API, and Remote MCP (`/mcp`).**
+- **Keep secrets out of chat, prompts, and command history.** If your host supports a secure secret prompt (such as `request_secret`), collect the token through it instead of plain chat (use file delivery for CLI login and `secretRef` for MCP headers when supported); otherwise ask the user to export `AOTA_TOKEN` or supply it once. Never echo the token back.
+
+### Step 2: Auto-Install `aota` CLI, Install Skill, and Log In (Auto OS/Arch)
+Run the platform installer — it automatically detects OS (`darwin`/`linux`/`windows`) and CPU architecture (`arm64`/`amd64`), downloads the matching archive from [GitHub Releases](https://github.com/Ahua9527/AOTA/releases/latest), verifies its SHA-256 against `SHA256SUMS`, installs `aota`, installs this Skill into all detected agent directories (`aota skill install --target auto --force`), and (when `AOTA_SERVER` and `AOTA_TOKEN` are set in the process environment) signs in via stdin and runs `aota doctor --json`:
+
+- **macOS / Linux**:
+  ```sh
+  curl -fsSL https://github.com/Ahua9527/AOTA/releases/latest/download/install.sh | sh
+  ```
+- **Windows (PowerShell)**:
+  ```powershell
+  irm https://github.com/Ahua9527/AOTA/releases/latest/download/install.ps1 | iex
+  ```
+
+If `AOTA_SERVER` / `AOTA_TOKEN` were not passed in the environment during install, sign in afterwards from a secret file or stdin (never pass the raw token as a CLI flag, never hand-write `~/.config/aota/config.json`, and do not assume `export` persists across separate shell calls):
+```sh
+# Preferred when your host delivered the token to a file (e.g. request_secret delivery="file"):
+aota auth login --server "$AOTA_SERVER" --token-file "$SECRET_FILE"
+# Or via stdin redirection / pipe in the same command:
+aota auth login --server "$AOTA_SERVER" --token-stdin < "$SECRET_FILE"
+printf '%s' "$AOTA_TOKEN" | aota auth login --server "$AOTA_SERVER" --token-stdin
+```
+
+*(Fallback manual downloads if needed: `https://github.com/Ahua9527/AOTA/releases/latest/download/aota-<darwin|linux>-<arm64|amd64>.tar.gz`, `aota-windows-<amd64|arm64>.zip`, `aota-skill.zip`, and `SHA256SUMS`.)*
+
+### Step 3: Register Remote MCP (`/mcp`) for Your Current Agent Host
+Configure Streamable HTTP MCP pointing to `<AOTA_SERVER>/mcp` with header `Authorization: Bearer <token>`:
+
+- **T3 Code**: Call `t3_mcp_server_update` with `name: "aota"`, `server: { enabled: true, url: "<AOTA_SERVER>/mcp", headers: { Authorization: { secretRef: "<ref>", prefix: "Bearer " } } }` (or `"Bearer ${AOTA_TOKEN}"` / stored secret — never edit `settings.json` directly).
+- **Claude Code**:
+  ```sh
+  claude mcp add --transport http aota "${AOTA_SERVER%/}/mcp" --header "Authorization: Bearer ${AOTA_TOKEN}"
+  ```
+- **Codex**: Add to `~/.codex/config.toml`:
+  ```toml
+  [mcp_servers.aota]
+  url = "https://<your-aota-domain>/mcp"
+  bearer_token_env_var = "AOTA_TOKEN"
+  ```
+- **Cursor / Generic MCP JSON** (`~/.cursor/mcp.json` or `.mcp.json`):
+  ```json
+  {
+    "mcpServers": {
+      "aota": {
+        "url": "https://<your-aota-domain>/mcp",
+        "headers": { "Authorization": "Bearer <token>" }
+      }
+    }
+  }
+  ```
+
+### Step 4: Verify End-to-End
+1. Run `aota doctor --json` and confirm `config.server`, `config.token`, `server.healthz`, and `auth.whoami` are all `ok: true`.
+2. If MCP is already loaded in this session, call `aota_list_products` (otherwise note that MCP tools activate in the next session/reload).
+3. Report concise status to the user (CLI version, skill path(s), token scope, server health, and MCP registration) without printing any secret.
+
+**Auth troubleshooting:**
+- If `aota doctor --json` fails `config.token`, the CLI received an **empty** token — it **never** rejects a token by format. Check that you ran `aota auth login` (not a hand-edited `config.json`), used `AOTA_TOKEN` (not `AOTA_ADMIN_TOKEN`), and that your secret file/variable is non-empty (e.g. `wc -c < "$SECRET_FILE"` — never print the secret).
+- If `/mcp` returns `401`, verify the request sends `Authorization: Bearer <token>` (or `X-Auth-Token: <token>`) and that the shell or MCP host actually interpolated a non-empty token.
+
+---
+
+## 1. Live Discovery & Schemas
+
+Always inspect live schemas instead of guessing flags or payloads:
+- **CLI contract**: Run `aota schema` for the authoritative JSON catalog of commands, flags, exit codes (`0` OK, `1` general error, `2` usage, `3` auth, `4` not found, `5` server error, `6` partial failure), artifact detection extensions, and release manifest fields.
+- **MCP tools & skill**: Inspect `tools/list` on `/mcp`, or read the `aota://skill` resource (`aota skill print` in CLI).
+
+## 2. Token Scope & Permissions
+
+- **Verify active credentials before operating**: Run `aota auth status --json` or `aota doctor --json`.
+- **Personal token (`ffp_...`)**: Sees and fully controls only its assigned products and products it creates (unassigned products return `not found`). Works across MCP, CLI, REST API, and `/admin`.
+- **Admin token**: Required for system settings, global admin UDID notification webhook (`webhook * --admin`, `aota_*_admin_webhook`), bound iOS devices (`device *`, `aota_list_devices`), distribution events (`event *`, `aota_list_events`), Apple Developer registration, and personal token management (`token *`). Never print a secret returned by `aota token create` except once to the person it belongs to.
+
+To discover new UDID submissions, poll `aota_list_events` with `type: "device.pending"` and then read the matching pending records with `aota_list_devices` and `unregistered: true`. The CLI equivalent is `aota device list --unregistered`. This polling contract works with Muse Bot without depending on a vendor-specific push channel.
+
+## 3. MCP Tools Quick Reference
+
+| Action | Tool | Notes |
+| :--- | :--- | :--- |
+| Find products | `aota_list_products` | Supports `q`, `published`, `limit`, `offset` |
+| Inspect product | `aota_inspect_product` | Returns variants, releases, download URLs, and `lan_only` status |
+| Create product | `aota_create_product` | Creates unpublished product (`prd_...`) |
+| Update product | `aota_update_product` | Name, slug, description, `retain_releases` |
+| Ensure variant | `aota_ensure_variant` | Idempotently finds or creates platform/arch/installer variant (`var_...`) |
+| Update variant | `aota_update_variant` | Display name, `min_os`, `published`, `sort_order` |
+| Update release | `aota_update_release` | Changelog, channel, `min_os` (omitted unchanged; empty clears) |
+| Re-sign iOS release | `aota_resign_release` | Manually queue an iOS release to re-sign with the latest Ad Hoc profile |
+| Publish / unpublish | `aota_publish_product`, `aota_unpublish_product` | Refuses publish if no published variant has a release |
+| Delete resources | `aota_delete_product`, `aota_delete_variant`, `aota_delete_release` | Requires `confirm` repeating the exact `prd_`/`var_`/`rel_` ID |
+| Product webhook | `aota_get_product_webhook`, `aota_set_product_webhook`, `aota_test_product_webhook`, `aota_delete_product_webhook` | Configure/test/remove per-product DingTalk or JSON notifications; delete requires `confirm` == exact `prd_...` ID |
+| Admin webhook | `aota_get_admin_webhook`, `aota_set_admin_webhook`, `aota_test_admin_webhook`, `aota_delete_admin_webhook` | Admin token required; global DingTalk/JSON webhook for pending iOS UDID alerts; delete requires `confirm` == `"admin-webhook"` |
+| Admin read-only | `aota_list_events`, `aota_list_devices` | Admin token required |
+
+Also available: prompt template `aota_release_workflow` and resource `aota://skill`.
+
+CLI equivalent for webhooks (prefer `--webhook-url-file` / `--secret-file` so DingTalk access tokens and signing secrets stay out of command history):
+```sh
+aota webhook set <product> --kind dingtalk --webhook-url-file "$URL_FILE" --secret-file "$SECRET_FILE" --json
+aota webhook test <product> --json
+aota webhook set --admin --kind dingtalk --webhook-url-file "$URL_FILE" --secret-file "$SECRET_FILE" --json
+aota webhook test --admin --json
+```
+
+## 4. Standard Workflows
+
+### Workflow A: Publish a Brand-New Product from Scratch
+When the user asks to publish a brand-new product (e.g., *"Use AOTA to publish a brand-new product"*):
+1. Locate the build artifacts in the workspace (or ask which files to ship) and confirm the product display name, URL slug, and whether to publish publicly immediately. Note that personal tokens (`ffp_...`) can create new products and automatically gain full control over them.
+2. **Preview first** with `--create-missing --dry-run --json` so the product, platform variants, and detected versions/architectures are verified before uploading:
+   ```sh
+   aota release publish --product <slug> --product-name "<Product Name>" --version <ver> --create-missing --dry-run --json <files...>
+   ```
+3. Run without `--dry-run` (add `--public` only when the user explicitly wants the install page public right away):
+   ```sh
+   aota release publish --product <slug> --product-name "<Product Name>" --version <ver> --create-missing --public --json <files...>
+   ```
+4. Verify with `aota_inspect_product` (or `aota product get <slug> --json`) and return the install page URL (`<AOTA_SERVER>/products/<slug>`) plus uploaded release details.
+
+### Workflow B: MCP + Build-Host Single Upload (Existing Product)
+1. Locate the product over MCP (`aota_list_products`, or `aota_create_product`).
+2. Ensure the target platform variant exists (`aota_ensure_variant`).
+3. Upload the binary from the build host with CLI:
+   ```sh
+   aota release upload <file> --variant <var_id> --version <ver> --changelog "<notes>" --json
+   ```
+4. Verify with `aota_inspect_product`, then call `aota_publish_product` only when the user intends the product to be live.
+
+### Workflow C: Multi-Platform Batch Publish via CLI
+1. **Preview first** with `--dry-run --json` before sending any binaries:
+   ```sh
+   aota release publish --product <slug> --version 1.4.0 --create-missing --dry-run --json ./dist/*
+   ```
+   Supported artifact detection includes `.ipa`, `.apk`, `.dmg`, `.pkg`, `.exe`, `.msi`, `.AppImage`, `.deb`, `.rpm`, `.tar.gz`, and `.zip` (override via `--artifact <platform>[:<arch>[:<type>]]=<file>` or `--manifest`).
+2. Run without `--dry-run` (pass `--public` only if requested to publish immediately):
+   ```sh
+   aota release publish --product <slug> --version 1.4.0 --create-missing --json ./dist/*
+   ```
+
+## 5. Irreducible Operational Rules
+
+1. **Always pass `--json` on CLI commands** for deterministic structured parsing. On partial batch failures (exit `6` or `PRODUCT_PUBLISH_FAILED`), preserve any returned release IDs and retry only failed uploads or `aota product publish <id> --json`.
+2. **Expect LAN-first uploads (`lan_only: true`).** When `aota doctor --json` reports a reachable `upload.lan_cache`, `aota release upload` and `aota release publish` submit through the office cache first. The returned release immediately has `lan_only: true` — office networks can install right away while public downloads and update checks wait until the cache finishes uploading to cloud storage, when `lan_only` clears automatically. Inform the user it is office-only for now and **do not re-upload it**. Pass `--no-lan-cache` only when the user explicitly asks to bypass the cache.
+3. **Recover safely using upload receipts.** Once the cache or server accepts a file, network errors (such as `ORIGIN_UNREACHABLE`) may still mean the release was recorded. When upload receipts are active, the CLI stores request keys locally in `pending-uploads/` until confirmed: **rerun the exact same command** (in CI, pass the same `--idempotency-key` across retries) so AOTA replays the recorded release instead of creating duplicates. Otherwise inspect `aota release list <product> --json` or `aota_inspect_product` before retrying.
+4. **Destructive & visibility changes require explicit user intent.** Never pass `--yes` to `product|variant|release|token|webhook delete`, never call `aota_delete_*`, and never publish/unpublish unless the user explicitly asked.

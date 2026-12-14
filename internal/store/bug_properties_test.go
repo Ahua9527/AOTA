@@ -84,7 +84,7 @@ func TestPropertyAutoMigrateIdempotenceAndUnpublishedPreservation(t *testing.T) 
 // connection inside an open transaction, so every commit failed with
 // "SQL statements in progress" and a fresh database stayed empty.
 func TestOpenDBCommitsWrites(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "fenfa.db")
+	path := filepath.Join(t.TempDir(), "aota.db")
 	db, err := OpenDB(path)
 	if err != nil {
 		t.Fatalf("open: %v", err)

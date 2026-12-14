@@ -59,4 +59,4 @@ docs/dev/
 
 # Build output binaries (root only, not cmd/server/)
 /server
-/fenfa
+/aota

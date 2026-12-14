@@ -9,7 +9,7 @@ import (
 // TestMain puts a stand-in rcodesign on PATH that finds a notarization ticket
 // for every package, so macOS uploads in tests do not need Apple.
 func TestMain(m *testing.M) {
-	dir, err := os.MkdirTemp("", "fenfa-test-bin-")
+	dir, err := os.MkdirTemp("", "aota-test-bin-")
 	if err != nil {
 		panic(err)
 	}
