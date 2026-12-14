@@ -152,6 +152,7 @@ func StartDirectUpload(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 		}
 		s.PartSize = multipartPartSize(req.Size)
 		s.ObjectKey = releaseS3Key(s.ProductID, s.VariantID, s.ReleaseID, s.FileName)
+		s.S3Endpoint, s.S3Bucket = cloud.Endpoint(), cloud.Bucket()
 		ctx := c.Request.Context()
 		if s.MultipartID, err = cloud.CreateMultipartUpload(ctx, s.ObjectKey, contentTypeForExt(ext)); err != nil {
 			errJSON(c, http.StatusBadGateway, "S3", err.Error())
@@ -204,7 +205,14 @@ func CompleteDirectUpload(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 		}
 		settings, _ := getCachedSettings(db)
 		cloud, err := directUploadClient(cfg, settings)
-		if err != nil {
+		if s.S3Endpoint != "" || s.S3Bucket != "" {
+			if err != nil || !sameS3Target(s.S3Endpoint, s.S3Bucket, cloud.Endpoint(), cloud.Bucket()) {
+				fail := storageChangedFailure()
+				failDirectUpload(db, s.ID, fail)
+				errJSON(c, fail.Status, fail.Code, fail.Message)
+				return
+			}
+		} else if err != nil {
 			errJSON(c, http.StatusConflict, "DIRECT_UPLOAD_UNAVAILABLE", err.Error())
 			return
 		}
@@ -271,6 +279,10 @@ func directUploadView(c *gin.Context, db *gorm.DB, cfg *config.Config, s store.U
 	return view
 }
 
+func storageChangedFailure() *uploadFailure {
+	return &uploadFailure{http.StatusConflict, "STORAGE_CHANGED", "storage settings changed while the upload was in progress"}
+}
+
 func failDirectUpload(db *gorm.DB, id string, fail *uploadFailure) {
 	err := db.Model(&store.UploadSession{}).Where("id = ?", id).Updates(map[string]any{
 		"status": directFailed, "error_status": fail.Status, "error_code": fail.Code, "error_message": fail.Message,
@@ -315,7 +327,21 @@ func processDirectUpload(db *gorm.DB, cfg *config.Config, id string) {
 	defer cancel()
 	settings, _ := getCachedSettings(db)
 	cloud, err := directUploadClient(cfg, settings)
-	if err != nil {
+	if s.S3Endpoint != "" || s.S3Bucket != "" {
+		if err != nil || !sameS3Target(s.S3Endpoint, s.S3Bucket, cloud.Endpoint(), cloud.Bucket()) {
+			fail := storageChangedFailure()
+			log.Printf("[direct-upload] %s: %s", s.ID, fail.Message)
+			failDirectUpload(db, s.ID, fail)
+			if cleanupCloud, cerr := cleanupS3Client(cfg, settings); cerr == nil && sameS3Target(s.S3Endpoint, s.S3Bucket, cleanupCloud.Endpoint(), cleanupCloud.Bucket()) {
+				cleanup, stop := context.WithTimeout(context.Background(), 30*time.Second)
+				defer stop()
+				deleteAttemptObject(cleanup, db, cleanupCloud, s.ObjectKey)
+			} else {
+				enqueueObjectCleanup(db, s.ObjectKey, s.S3Endpoint, s.S3Bucket)
+			}
+			return
+		}
+	} else if err != nil {
 		failDirectUpload(db, s.ID, &uploadFailure{http.StatusServiceUnavailable, "S3", err.Error()})
 		return
 	}
@@ -340,6 +366,18 @@ func cleanupS3Client(cfg *config.Config, s store.SystemSettings) (*s3client.Clie
 	return s3client.NewClient(s.S3Endpoint, s.S3Bucket, s.S3AccessKey, s.S3SecretKey), nil
 }
 
+func enqueueObjectCleanup(db *gorm.DB, key, endpoint, bucket string) {
+	item := store.ObjectCleanup{
+		ObjectKey:  key,
+		S3Endpoint: endpoint,
+		S3Bucket:   bucket,
+		CreatedAt:  time.Now(),
+	}
+	if err := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&item).Error; err != nil {
+		log.Printf("[upload] remember %s for deletion: %v", key, err)
+	}
+}
+
 // deleteAttemptObject deletes an S3 object that only an upload attempt
 // without a recorded release uses from cloud, the store that holds it. When
 // that fails, the key and cloud's endpoint and bucket are kept so
@@ -350,15 +388,7 @@ func deleteAttemptObject(ctx context.Context, db *gorm.DB, cloud *s3client.Clien
 		return
 	}
 	log.Printf("[upload] delete %s: %v; will retry", key, err)
-	item := store.ObjectCleanup{
-		ObjectKey:  key,
-		S3Endpoint: cloud.Endpoint(),
-		S3Bucket:   cloud.Bucket(),
-		CreatedAt:  time.Now(),
-	}
-	if err := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&item).Error; err != nil {
-		log.Printf("[upload] remember %s for deletion: %v", key, err)
-	}
+	enqueueObjectCleanup(db, key, cloud.Endpoint(), cloud.Bucket())
 }
 
 // retryObjectCleanups deletes the objects deleteAttemptObject could not. A task
@@ -451,8 +481,9 @@ func runDirectUpload(ctx context.Context, db *gorm.DB, cfg *config.Config, cloud
 	p.Receipt = receipt
 	release := newUploadRelease(p, s.ReleaseID, ext)
 	release.FileName = s.FileName
+	var cleanSourceS3 bool
 	var fail *uploadFailure
-	keepLocal, fail = finishUpload(ctx, db, cfg, p, &release, destPath, preHash, preSize, true, s.ClientIP, s.UserAgent, func(tx *gorm.DB) error {
+	keepLocal, cleanSourceS3, fail = finishUpload(ctx, db, cfg, p, &release, destPath, preHash, preSize, cloud, s.ClientIP, s.UserAgent, func(tx *gorm.DB) error {
 		return tx.Model(&store.UploadSession{}).Where("id = ?", s.ID).Updates(map[string]any{"status": directDone, "identifier": p.Identifier}).Error
 	})
 	if fail != nil && fail.Code == receiptTaken {
@@ -471,11 +502,10 @@ func runDirectUpload(ctx context.Context, db *gorm.DB, cfg *config.Config, cloud
 		}
 		return nil
 	}
-	if fail == nil && keepLocal {
-		// Storage was switched to local while the package was processed.
-		if err := cloud.Delete(ctx, s.ObjectKey); err != nil {
-			log.Printf("[direct-upload] %s: delete uploaded object: %v", s.ID, err)
-		}
+	if fail == nil && cleanSourceS3 {
+		// Storage was switched away from the original S3 store while the
+		// package was processed, so the release lives elsewhere now.
+		deleteAttemptObject(ctx, db, cloud, s.ObjectKey)
 	}
 	return fail
 }
@@ -513,7 +543,8 @@ func expireDirectUploads(db *gorm.DB, cfg *config.Config) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
 		for _, s := range stale {
-			if cloudErr == nil {
+			canAbort := cloudErr == nil && ((s.S3Endpoint == "" && s.S3Bucket == "") || sameS3Target(s.S3Endpoint, s.S3Bucket, cloud.Endpoint(), cloud.Bucket()))
+			if canAbort {
 				if err := cloud.AbortMultipartUpload(ctx, s.ObjectKey, s.MultipartID); err != nil {
 					log.Printf("[direct-upload] %s: abort upload: %v", s.ID, err)
 				}

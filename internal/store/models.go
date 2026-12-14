@@ -84,6 +84,8 @@ type UploadSession struct {
 	PartSize     int64
 	ObjectKey    string `gorm:"size:512"`
 	MultipartID  string `gorm:"size:1024"`
+	S3Endpoint   string `gorm:"size:512"`
+	S3Bucket     string `gorm:"size:255"`
 	Smart        bool
 	Version      string `gorm:"size:64"`
 	Build        int64

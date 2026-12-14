@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -253,12 +254,20 @@ func TestConcurrentFormUploadsWithOneKeyRecordOnce(t *testing.T) {
 	}
 }
 
+type fakeS3Request struct {
+	method   string
+	key      string
+	uploadID string
+}
+
 // fakeS3 is enough of S3 for direct uploads: objects by key, without the bucket.
 type fakeS3 struct {
 	mu         sync.Mutex
 	url        string
 	objects    map[string][]byte
 	denyDelete bool
+	reqs       []fakeS3Request
+	onGet      func(key string)
 }
 
 func newFakeS3(t *testing.T, db *gorm.DB) *fakeS3 {
@@ -270,13 +279,33 @@ func newFakeS3(t *testing.T, db *gorm.DB) *fakeS3 {
 		if !ok {
 			key = trimmed
 		}
+		uploadID := r.URL.Query().Get("uploadId")
+		f.mu.Lock()
+		f.reqs = append(f.reqs, fakeS3Request{method: r.Method, key: key, uploadID: uploadID})
+		onGet := f.onGet
+		f.mu.Unlock()
+		if r.Method == http.MethodGet && onGet != nil {
+			onGet(key)
+		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		switch r.Method {
 		case http.MethodPost:
-			_, _ = io.WriteString(w, `<InitiateMultipartUploadResult><Bucket>bucket</Bucket><Key>`+key+`</Key><UploadId>up1</UploadId></InitiateMultipartUploadResult>`)
+			if uploadID != "" {
+				_, _ = io.WriteString(w, `<CompleteMultipartUploadResult><Bucket>bucket</Bucket><Key>`+key+`</Key><ETag>"etag"</ETag></CompleteMultipartUploadResult>`)
+			} else {
+				_, _ = io.WriteString(w, `<InitiateMultipartUploadResult><Bucket>bucket</Bucket><Key>`+key+`</Key><UploadId>up1</UploadId></InitiateMultipartUploadResult>`)
+			}
 		case http.MethodPut:
 			f.objects[key], _ = io.ReadAll(r.Body)
+			w.Header().Set("ETag", `"etag"`)
+		case http.MethodHead:
+			if b, ok := f.objects[key]; ok {
+				w.Header().Set("Content-Length", strconv.Itoa(len(b)))
+				w.WriteHeader(http.StatusOK)
+			} else {
+				w.WriteHeader(http.StatusNotFound)
+			}
 		case http.MethodGet:
 			if b, ok := f.objects[key]; ok {
 				_, _ = w.Write(b)
@@ -284,6 +313,10 @@ func newFakeS3(t *testing.T, db *gorm.DB) *fakeS3 {
 				w.WriteHeader(http.StatusNotFound)
 			}
 		case http.MethodDelete:
+			if uploadID != "" {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
 			if f.denyDelete {
 				w.WriteHeader(http.StatusForbidden)
 				return
@@ -308,6 +341,28 @@ func (f *fakeS3) has(key string) bool {
 	defer f.mu.Unlock()
 	_, ok := f.objects[key]
 	return ok
+}
+
+func (f *fakeS3) get(key string) ([]byte, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	b, ok := f.objects[key]
+	if !ok {
+		return nil, false
+	}
+	return append([]byte(nil), b...), true
+}
+
+func (f *fakeS3) requests() []fakeS3Request {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]fakeS3Request(nil), f.reqs...)
+}
+
+func (f *fakeS3) resetRequests() {
+	f.mu.Lock()
+	f.reqs = nil
+	f.mu.Unlock()
 }
 
 // seedDirectUpload stands for a direct upload the client has completed.
@@ -659,7 +714,7 @@ func TestLosingAttemptObjectIsDeletedLater(t *testing.T) {
 	if err := os.WriteFile(staged, receiptPackage, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, fail := finishUpload(t.Context(), db, cfg, p, &release, staged, "", 0, false, "", "", nil); fail == nil || fail.Code != receiptTaken {
+	if _, _, fail := finishUpload(t.Context(), db, cfg, p, &release, staged, "", 0, nil, "", "", nil); fail == nil || fail.Code != receiptTaken {
 		t.Fatalf("losing form attempt: %+v", fail)
 	}
 	formKey := releaseS3Key(v.ProductID, v.ID, "rel_formloser", "app.tar.gz")
@@ -859,8 +914,9 @@ func TestObjectCleanupMatchesTargetAsTheSDKRoutesIt(t *testing.T) {
 }
 
 // Storage switched from A to B while a direct upload in A was processed, the
-// upload lost to another with its request key, and neither store would
-// delete then: the object stays queued for A and is deleted once A is back.
+// upload copied to B and then lost to another with its request key, and neither
+// store would delete then: both A and B get their own cleanup task and are
+// deleted once their respective store is active again.
 func TestDirectUploadSwitchedStorageCleansOriginalStore(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	withUploadWorkdir(t)
@@ -881,10 +937,17 @@ func TestDirectUploadSwitchedStorageCleansOriginalStore(t *testing.T) {
 	if fail := runDirectUpload(t.Context(), db, cfg, cloudA, s); fail != nil {
 		t.Fatalf("direct upload: %+v", fail)
 	}
+	if !s3A.has(s.ObjectKey) || !s3B.has(s.ObjectKey) {
+		t.Fatalf("expected both stores to hold %s until retry (A=%v B=%v)", s.ObjectKey, s3A.has(s.ObjectKey), s3B.has(s.ObjectKey))
+	}
 	var queued []store.ObjectCleanup
-	db.Find(&queued)
-	if len(queued) != 1 || queued[0].ObjectKey != s.ObjectKey || queued[0].S3Endpoint != s3A.url {
-		t.Fatalf("queued %+v, want %s in store A only", queued, s.ObjectKey)
+	db.Order("s3_endpoint").Find(&queued)
+	if len(queued) != 2 {
+		t.Fatalf("queued %+v, want 2 tasks (one per store)", queued)
+	}
+	if countRows(t, db, &store.ObjectCleanup{}, "object_key = ? AND s3_endpoint = ? AND s3_bucket = ?", s.ObjectKey, s3A.url, "bucket") != 1 ||
+		countRows(t, db, &store.ObjectCleanup{}, "object_key = ? AND s3_endpoint = ? AND s3_bucket = ?", s.ObjectKey, s3B.url, "bucket") != 1 {
+		t.Fatalf("queued %+v, want tasks for store A and store B", queued)
 	}
 
 	setS3Target(t, db, s3A.url, "bucket")
@@ -892,8 +955,17 @@ func TestDirectUploadSwitchedStorageCleansOriginalStore(t *testing.T) {
 	s3A.denyDelete = false
 	s3A.mu.Unlock()
 	retryObjectCleanups(db, cfg)
-	if s3A.has(s.ObjectKey) || countRows(t, db, &store.ObjectCleanup{}, "1 = 1") != 0 {
-		t.Fatal("the object in store A was not deleted after switching back")
+	if s3A.has(s.ObjectKey) || !s3B.has(s.ObjectKey) || countRows(t, db, &store.ObjectCleanup{}, "1 = 1") != 1 {
+		t.Fatal("retrying on store A should delete only store A's object and leave store B's queued")
+	}
+
+	setS3Target(t, db, s3B.url, "bucket")
+	s3B.mu.Lock()
+	s3B.denyDelete = false
+	s3B.mu.Unlock()
+	retryObjectCleanups(db, cfg)
+	if s3B.has(s.ObjectKey) || countRows(t, db, &store.ObjectCleanup{}, "1 = 1") != 0 {
+		t.Fatal("retrying on store B should delete store B's object and clear the queue")
 	}
 }
 
