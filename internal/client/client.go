@@ -146,6 +146,13 @@ func intStr(n int) string {
 	return ""
 }
 
+func boolStr(v bool) string {
+	if v {
+		return "true"
+	}
+	return ""
+}
+
 func decodeEnvelope(resp *http.Response, out any) error {
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -247,6 +254,10 @@ func (c *Client) GetVariantStats(ctx context.Context, variantID string) (*Varian
 func (c *Client) UpdateRelease(ctx context.Context, releaseID string, in ReleaseUpdateInput) (*Release, error) {
 	w, err := doReq[releaseWrap](c, ctx, http.MethodPut, "/admin/api/releases/"+url.PathEscape(releaseID), nil, in)
 	return &w.Release, err
+}
+func (c *Client) ResignRelease(ctx context.Context, releaseID string, noLANCache bool) (*ResignReleaseResult, error) {
+	body := map[string]any{"no_lan_cache": noLANCache}
+	return doReq[ResignReleaseResult](c, ctx, http.MethodPost, "/admin/api/releases/"+url.PathEscape(releaseID)+"/resign", nil, body)
 }
 func (c *Client) DeleteRelease(ctx context.Context, releaseID string) error {
 	return c.doJSON(ctx, http.MethodDelete, "/admin/api/releases/"+url.PathEscape(releaseID), nil, nil, nil)
@@ -474,11 +485,12 @@ func (p *progressWriter) Write(b []byte) (int, error) {
 type ListDevicesOptions struct {
 	VariantID, AppID, Query, From, To string
 	Limit, Offset                     int
+	Unregistered                      bool
 }
 
 func (c *Client) ListDevices(ctx context.Context, o ListDevicesOptions) (*IOSDeviceListData, error) {
 	return doReq[IOSDeviceListData](c, ctx, http.MethodGet, "/admin/api/ios_devices",
-		buildQuery("variant_id", o.VariantID, "app_id", o.AppID, "q", o.Query, "from", o.From, "to", o.To, "limit", intStr(o.Limit), "offset", intStr(o.Offset)), nil)
+		buildQuery("variant_id", o.VariantID, "app_id", o.AppID, "q", o.Query, "from", o.From, "to", o.To, "limit", intStr(o.Limit), "offset", intStr(o.Offset), "unregistered", boolStr(o.Unregistered)), nil)
 }
 func (c *Client) RegisterDevice(ctx context.Context, deviceID string) (map[string]any, error) {
 	var data map[string]any
@@ -576,4 +588,30 @@ func (c *Client) GetSettings(ctx context.Context) (*SystemSettings, error) {
 }
 func (c *Client) UpdateSettings(ctx context.Context, in SystemSettingsUpdate) (*SystemSettings, error) {
 	return doReq[SystemSettings](c, ctx, http.MethodPut, "/admin/api/settings", nil, in)
+}
+
+func (c *Client) GetProductWebhook(ctx context.Context, productIDOrSlug string) (*WebhookConfig, error) {
+	return doReq[WebhookConfig](c, ctx, http.MethodGet, "/admin/api/products/"+url.PathEscape(productIDOrSlug)+"/webhook", nil, nil)
+}
+func (c *Client) SetProductWebhook(ctx context.Context, productIDOrSlug string, in WebhookInput) (*WebhookConfig, error) {
+	return doReq[WebhookConfig](c, ctx, http.MethodPut, "/admin/api/products/"+url.PathEscape(productIDOrSlug)+"/webhook", nil, in)
+}
+func (c *Client) DeleteProductWebhook(ctx context.Context, productIDOrSlug string) (*WebhookConfig, error) {
+	return doReq[WebhookConfig](c, ctx, http.MethodDelete, "/admin/api/products/"+url.PathEscape(productIDOrSlug)+"/webhook", nil, nil)
+}
+func (c *Client) TestProductWebhook(ctx context.Context, productIDOrSlug string) (*WebhookTestResult, error) {
+	return doReq[WebhookTestResult](c, ctx, http.MethodPost, "/admin/api/products/"+url.PathEscape(productIDOrSlug)+"/webhook/test", nil, nil)
+}
+
+func (c *Client) GetAdminWebhook(ctx context.Context) (*WebhookConfig, error) {
+	return doReq[WebhookConfig](c, ctx, http.MethodGet, "/admin/api/admin-webhook", nil, nil)
+}
+func (c *Client) SetAdminWebhook(ctx context.Context, in WebhookInput) (*WebhookConfig, error) {
+	return doReq[WebhookConfig](c, ctx, http.MethodPut, "/admin/api/admin-webhook", nil, in)
+}
+func (c *Client) DeleteAdminWebhook(ctx context.Context) (*WebhookConfig, error) {
+	return doReq[WebhookConfig](c, ctx, http.MethodDelete, "/admin/api/admin-webhook", nil, nil)
+}
+func (c *Client) TestAdminWebhook(ctx context.Context) (*WebhookTestResult, error) {
+	return doReq[WebhookTestResult](c, ctx, http.MethodPost, "/admin/api/admin-webhook/test", nil, nil)
 }

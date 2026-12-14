@@ -21,6 +21,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 
+	"github.com/Ahua9527/AOTA/internal/apple"
 	"github.com/Ahua9527/AOTA/internal/config"
 	"github.com/Ahua9527/AOTA/internal/store"
 )
@@ -33,9 +34,13 @@ const (
 	webhookMaxBackoff   = time.Hour
 	webhookChangelogMax = 1500 // runes of each changelog shown in a DingTalk card
 
-	webhookEventRelease = "release.published"
-	webhookEventDevice  = "device.pending"
-	webhookEventTest    = "test"
+	adminDeviceWebhookID = "device_pending"
+
+	webhookEventRelease         = "release.published"
+	webhookEventDevice          = "device.pending"
+	webhookEventDeviceSubmitted = "device.submitted"
+	webhookEventDeviceReady     = "device.ready"
+	webhookEventTest            = "test"
 )
 
 var webhookHTTP = &http.Client{
@@ -67,13 +72,14 @@ type webhookRelease struct {
 	DownloadURL string    `json:"download_url"`
 }
 
-// webhookDevice is an iOS device waiting for an admin to register it with Apple.
+// webhookDevice describes an iOS device in pending/submitted/ready events.
 type webhookDevice struct {
 	ID        string `json:"id"`
+	UDID      string `json:"udid,omitempty"`
 	Name      string `json:"name"`
 	Model     string `json:"model"`
 	OSVersion string `json:"os_version"`
-	AdminURL  string `json:"admin_url"`
+	AdminURL  string `json:"admin_url,omitempty"`
 }
 
 // webhookPayload is the body sent to "json" webhooks.
@@ -82,6 +88,21 @@ type webhookPayload struct {
 	Product  webhookProduct   `json:"product"`
 	Releases []webhookRelease `json:"releases"`
 	Device   *webhookDevice   `json:"device,omitempty"`
+	Devices  []webhookDevice  `json:"devices,omitempty"`
+}
+
+type webhookEndpoint struct {
+	Kind   string
+	URL    string
+	Secret string
+}
+
+func productWebhookEndpoint(h store.ProductWebhook) webhookEndpoint {
+	return webhookEndpoint{Kind: h.Kind, URL: h.URL, Secret: h.Secret}
+}
+
+func adminWebhookEndpoint(h store.AdminWebhook) webhookEndpoint {
+	return webhookEndpoint{Kind: h.Kind, URL: h.URL, Secret: h.Secret}
 }
 
 // RunWebhookNotifier announces new releases to product webhooks until the
@@ -162,7 +183,7 @@ func (n *webhookNotifier) deliver(ctx context.Context, h store.ProductWebhook, n
 		}
 	}
 	if len(visible) > 0 {
-		if err := sendWebhook(ctx, h, buildWebhookPayload(n.db, n.cfg, webhookEventRelease, p, variants, visible)); err != nil {
+		if err := sendWebhook(ctx, productWebhookEndpoint(h), buildWebhookPayload(n.db, n.cfg, webhookEventRelease, p, variants, visible)); err != nil {
 			return err
 		}
 	}
@@ -207,11 +228,23 @@ func buildWebhookPayload(db *gorm.DB, cfg *config.Config, event string, p store.
 
 var platformNames = map[string]string{"ios": "iOS", "android": "Android", "macos": "macOS", "windows": "Windows", "linux": "Linux"}
 
-// dingTalkActionCard renders the payload as a DingTalk actionCard: a markdown
-// summary with one button per platform and one for the install page.
+// dingTalkActionCard renders the payload as a DingTalk actionCard (or markdown
+// notice when no action button should be shown).
 func dingTalkActionCard(pl webhookPayload) gin.H {
+	switch pl.Event {
+	case webhookEventDevice:
+		return dingTalkAdminDeviceCard(pl, false)
+	case webhookEventDeviceSubmitted:
+		return dingTalkProductDeviceSubmittedCard(pl)
+	case webhookEventDeviceReady:
+		return dingTalkProductDeviceReadyCard(pl)
+	case webhookEventTest:
+		if pl.Device != nil {
+			return dingTalkAdminDeviceCard(pl, true)
+		}
+	}
 	if pl.Device != nil {
-		return dingTalkDeviceCard(pl)
+		return dingTalkAdminDeviceCard(pl, false)
 	}
 	title := pl.Product.Name + " 新版本"
 	if n := len(pl.Releases); n > 0 {
@@ -277,51 +310,233 @@ func dingTalkActionCard(pl webhookPayload) gin.H {
 	return gin.H{"msgtype": "actionCard", "actionCard": gin.H{"title": title, "text": b.String(), "btnOrientation": orientation, "btns": btns}}
 }
 
-// dingTalkDeviceCard asks an admin to register a tester's device with Apple.
-func dingTalkDeviceCard(pl webhookPayload) gin.H {
+func formatWebhookDeviceName(d webhookDevice) string {
+	model := apple.ModelName(d.Model)
+	return strings.Join(strings.Fields(coalesceFirstNonEmpty(d.Name, model, d.ID)), " ")
+}
+
+func formatWebhookDeviceModel(d webhookDevice) string {
+	return apple.ModelName(d.Model)
+}
+
+// dingTalkAdminDeviceCard asks an admin to register a tester's device with Apple.
+func dingTalkAdminDeviceCard(pl webhookPayload, isTest bool) gin.H {
 	d := pl.Device
 	title := pl.Product.Name + " 有新设备待登记"
-	// The device reports its own name; keep it on one line of the card.
-	name := strings.Join(strings.Fields(coalesceFirstNonEmpty(d.Name, d.Model, d.ID)), " ")
-	var b strings.Builder
-	fmt.Fprintf(&b, "#### %s\n\n- 设备：%s\n", title, name)
-	if d.Model != "" && d.OSVersion != "" {
-		fmt.Fprintf(&b, "- 型号：%s · iOS %s\n", d.Model, d.OSVersion)
-	} else if d.Model != "" {
-		fmt.Fprintf(&b, "- 型号：%s\n", d.Model)
+	if isTest {
+		title = "[测试] " + title
 	}
-	fmt.Fprintf(&b, "\n请管理员在后台「设备与设置 → iOS 设备」点「登记 Apple」。开了服务端签名的平台会自动重签最新版本，其他平台需要重新上传。[去登记](%s)\n", d.AdminURL)
+	name := formatWebhookDeviceName(*d)
+	model := formatWebhookDeviceModel(*d)
+	var b strings.Builder
+	fmt.Fprintf(&b, "#### %s\n\n- 应用：%s\n- 设备：%s\n", title, pl.Product.Name, name)
+	if model != "" && d.OSVersion != "" {
+		fmt.Fprintf(&b, "- 型号：%s · iOS %s\n", model, d.OSVersion)
+	} else if model != "" {
+		fmt.Fprintf(&b, "- 型号：%s\n", model)
+	}
+	if d.UDID != "" {
+		fmt.Fprintf(&b, "- UDID：`%s`\n", d.UDID)
+	}
+	fmt.Fprintf(&b, "\n请管理员前往后台「iOS 设备」完成 Apple 登记；登记后将自动重签最新版本并通知产品群。[去登记](%s)\n", d.AdminURL)
 	return gin.H{"msgtype": "actionCard", "actionCard": gin.H{"title": title, "text": b.String(), "btnOrientation": "1",
 		"btns": []gin.H{{"title": "去登记", "actionURL": dingTalkExternalURL(d.AdminURL)}}}}
 }
 
-// notifyPendingDevice tells the product's webhook, if any, that a tester
-// registered a device an admin still has to register with Apple. It is a
-// one-shot reminder, so a failure is logged and not retried.
+// dingTalkProductDeviceSubmittedCard informs the product group that a new
+// device was submitted and is awaiting admin review/registration (no admin CTA).
+func dingTalkProductDeviceSubmittedCard(pl webhookPayload) gin.H {
+	d := pl.Device
+	title := pl.Product.Name + " 新设备等待登记"
+	name := formatWebhookDeviceName(*d)
+	model := formatWebhookDeviceModel(*d)
+	var b strings.Builder
+	fmt.Fprintf(&b, "#### %s\n\n- 设备：%s\n", title, name)
+	if model != "" && d.OSVersion != "" {
+		fmt.Fprintf(&b, "- 型号：%s · iOS %s\n", model, d.OSVersion)
+	} else if model != "" {
+		fmt.Fprintf(&b, "- 型号：%s\n", model)
+	}
+	b.WriteString("\n设备信息已提交，管理员正在审核并登记至 Apple 开发者账号。登记并自动重签完成后，将在此群通知安装。\n")
+	return gin.H{"msgtype": "markdown", "markdown": gin.H{"title": title, "text": b.String()}}
+}
+
+// dingTalkProductDeviceReadyCard informs the product group that newly
+// registered device(s) have finished auto-resigning and can now install.
+func dingTalkProductDeviceReadyCard(pl webhookPayload) gin.H {
+	title := pl.Product.Name + " 新设备已就绪"
+	var b strings.Builder
+	fmt.Fprintf(&b, "#### %s\n\n", title)
+	installURL := pl.Product.URL
+	if len(pl.Releases) > 0 {
+		r := pl.Releases[0]
+		if r.PageURL != "" {
+			installURL = r.PageURL
+		}
+		version := r.Version
+		if r.Build > 0 {
+			version += fmt.Sprintf(" (%d)", r.Build)
+		}
+		if version != "" {
+			fmt.Fprintf(&b, "- 版本：%s\n", version)
+		}
+	}
+	names := make([]string, 0, len(pl.Devices))
+	for _, d := range pl.Devices {
+		label := formatWebhookDeviceName(d)
+		model := formatWebhookDeviceModel(d)
+		if model != "" && model != label {
+			label += "（" + model + "）"
+		}
+		names = append(names, label)
+	}
+	if len(names) > 0 {
+		fmt.Fprintf(&b, "- 已就绪设备：%s\n", strings.Join(names, "、"))
+	}
+	fmt.Fprintf(&b, "\n最新版本已完成自动重签，请返回安装页点击安装。[立即安装](%s)\n", installURL)
+	return gin.H{"msgtype": "actionCard", "actionCard": gin.H{
+		"title":          title,
+		"text":           b.String(),
+		"btnOrientation": "1",
+		"btns":           []gin.H{{"title": "立即安装", "actionURL": dingTalkExternalURL(installURL)}},
+	}}
+}
+
+// notifyPendingDevice dispatches UDID registration notices when a tester binds
+// an unregistered device:
+//  1. Global admin webhook (if configured): actionable card with "去登记" link.
+//  2. Product webhook (if configured): tester-facing notice (no admin button)
+//     stating that an admin is reviewing and registering the device.
 func notifyPendingDevice(db *gorm.DB, cfg *config.Config, variantID string, dev store.IOSDevice) {
-	ctx, err := loadVariantProductContext(db, variantID)
+	pctx, err := loadVariantProductContext(db, variantID)
 	if err != nil {
 		log.Printf("[webhook] pending device: %v", err)
 		return
 	}
+	d := publicDomainsForRequest(db, cfg, nil)
+	prod := webhookProduct{
+		ID:   pctx.Product.ID,
+		Slug: pctx.Product.Slug,
+		Name: pctx.Product.Name,
+		URL:  d.Primary + "/products/" + productPathKey(pctx.Product),
+	}
+
+	var adminHook store.AdminWebhook
+	if err := db.Where("id = ?", adminDeviceWebhookID).Limit(1).Find(&adminHook).Error; err != nil {
+		log.Printf("[webhook] load admin webhook: %v", err)
+	} else if adminHook.ID != "" {
+		pl := webhookPayload{
+			Event:    webhookEventDevice,
+			Product:  prod,
+			Releases: []webhookRelease{},
+			Device: &webhookDevice{
+				ID:        dev.ID,
+				UDID:      dev.UDID,
+				Name:      dev.DeviceName,
+				Model:     dev.Model,
+				OSVersion: dev.OSVersion,
+				AdminURL:  d.Primary + "/admin/#/devices",
+			},
+		}
+		sendCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		if err := sendWebhook(sendCtx, adminWebhookEndpoint(adminHook), pl); err != nil {
+			log.Printf("[webhook] admin pending device (%s): %v", pctx.Product.ID, err)
+		}
+		cancel()
+	}
+
+	var prodHook store.ProductWebhook
+	if err := db.Where("product_id = ?", pctx.Product.ID).Limit(1).Find(&prodHook).Error; err != nil {
+		log.Printf("[webhook] load product webhook: %v", err)
+	} else if prodHook.ProductID != "" {
+		pl := webhookPayload{
+			Event:    webhookEventDeviceSubmitted,
+			Product:  prod,
+			Releases: []webhookRelease{},
+			Device: &webhookDevice{
+				ID:        dev.ID,
+				Name:      dev.DeviceName,
+				Model:     dev.Model,
+				OSVersion: dev.OSVersion,
+			},
+		}
+		sendCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		if err := sendWebhook(sendCtx, productWebhookEndpoint(prodHook), pl); err != nil {
+			log.Printf("[webhook] product %s device submitted: %v", prodHook.ProductID, err)
+		}
+		cancel()
+	}
+}
+
+// notifyDevicesReadyAfterResign announces to the product's webhook that
+// auto-resigning has finished for newly registered device(s) bound to rel's
+// variant, so testers can now install the latest build.
+func notifyDevicesReadyAfterResign(db *gorm.DB, cfg *config.Config, rel store.Release, devices []store.IOSDevice) {
+	if len(devices) == 0 {
+		return
+	}
+	udids := make([]string, 0, len(devices))
+	byUDID := make(map[string]store.IOSDevice, len(devices))
+	for _, d := range devices {
+		u := strings.ToLower(strings.TrimSpace(d.UDID))
+		if u == "" {
+			continue
+		}
+		udids = append(udids, u)
+		byUDID[u] = d
+	}
+	if len(udids) == 0 {
+		return
+	}
+	var bindings []store.DeviceAppBinding
+	if err := db.Where("variant_id = ? AND LOWER(ud_id) IN ?", rel.VariantID, udids).Find(&bindings).Error; err != nil {
+		log.Printf("[webhook] device ready bindings: %v", err)
+		return
+	}
+	matched := make([]webhookDevice, 0, len(bindings))
+	seen := make(map[string]bool, len(bindings))
+	for _, b := range bindings {
+		u := strings.ToLower(strings.TrimSpace(b.UDID))
+		dev, ok := byUDID[u]
+		if !ok || seen[dev.ID] {
+			continue
+		}
+		seen[dev.ID] = true
+		matched = append(matched, webhookDevice{
+			ID:        dev.ID,
+			Name:      dev.DeviceName,
+			Model:     dev.Model,
+			OSVersion: dev.OSVersion,
+		})
+	}
+	if len(matched) == 0 {
+		return
+	}
+	pctx, err := loadVariantProductContext(db, rel.VariantID)
+	if err != nil {
+		log.Printf("[webhook] device ready product: %v", err)
+		return
+	}
+	if !pctx.Product.Published || !pctx.Variant.Published {
+		return
+	}
 	var h store.ProductWebhook
-	if err := db.Where("product_id = ?", ctx.Product.ID).Limit(1).Find(&h).Error; err != nil || h.ProductID == "" {
+	if err := db.Where("product_id = ?", pctx.Product.ID).Limit(1).Find(&h).Error; err != nil || h.ProductID == "" {
 		if err != nil {
-			log.Printf("[webhook] pending device: %v", err)
+			log.Printf("[webhook] device ready load hook: %v", err)
 		}
 		return
 	}
-	d := publicDomainsForRequest(db, cfg, nil)
-	pl := webhookPayload{
-		Event:    webhookEventDevice,
-		Product:  webhookProduct{ID: ctx.Product.ID, Slug: ctx.Product.Slug, Name: ctx.Product.Name, URL: d.Primary + "/products/" + productPathKey(ctx.Product)},
-		Releases: []webhookRelease{},
-		Device:   &webhookDevice{ID: dev.ID, Name: dev.DeviceName, Model: dev.Model, OSVersion: dev.OSVersion, AdminURL: d.Primary + "/admin/#/devices"},
+	var fresh store.Release
+	if err := db.Where("id = ?", rel.ID).First(&fresh).Error; err == nil {
+		rel = fresh
 	}
+	pl := buildWebhookPayload(db, cfg, webhookEventDeviceReady, pctx.Product, map[string]store.Variant{pctx.Variant.ID: pctx.Variant}, []store.Release{rel})
+	pl.Devices = matched
 	sendCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if err := sendWebhook(sendCtx, h, pl); err != nil {
-		log.Printf("[webhook] product %s pending device: %v", h.ProductID, err)
+	if err := sendWebhook(sendCtx, productWebhookEndpoint(h), pl); err != nil {
+		log.Printf("[webhook] product %s device ready: %v", h.ProductID, err)
 	}
 }
 
@@ -365,7 +580,7 @@ func dingTalkSignedURL(raw, secret string, now time.Time) (string, error) {
 
 // sendWebhook posts the payload. Errors never include the URL, which holds
 // the bot's access token.
-func sendWebhook(ctx context.Context, h store.ProductWebhook, pl webhookPayload) error {
+func sendWebhook(ctx context.Context, h webhookEndpoint, pl webhookPayload) error {
 	target, body := h.URL, []byte(nil)
 	var err error
 	if h.Kind == "dingtalk" {
@@ -429,12 +644,248 @@ type productWebhookView struct {
 	SecretSet  bool   `json:"secret_set"`
 }
 
-func webhookView(h store.ProductWebhook) productWebhookView {
+func webhookView(h webhookEndpoint) productWebhookView {
 	host := ""
 	if u, err := url.Parse(h.URL); err == nil {
 		host = u.Host
 	}
 	return productWebhookView{Configured: true, Kind: h.Kind, Host: host, SecretSet: h.Secret != ""}
+}
+
+func validateWebhookInput(kind, rawURL string, requiredURL bool) (string, string) {
+	if kind != "dingtalk" && kind != "json" {
+		return "INVALID_REQUEST", "kind must be dingtalk or json"
+	}
+	if requiredURL && rawURL == "" {
+		return "INVALID_REQUEST", "webhook url is required"
+	}
+	if rawURL != "" {
+		u, err := url.Parse(rawURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+			return "INVALID_REQUEST", "webhook url must be an http or https address"
+		}
+	}
+	return "", ""
+}
+
+type webhookError struct {
+	Status  int
+	Code    string
+	Message string
+}
+
+func (e *webhookError) Error() string { return e.Message }
+
+func writeWebhookError(c *gin.Context, err error) {
+	var we *webhookError
+	if errors.As(err, &we) {
+		errJSON(c, we.Status, we.Code, we.Message)
+		return
+	}
+	errJSON(c, http.StatusInternalServerError, "DB", err.Error())
+}
+
+func getAdminWebhook(db *gorm.DB) (productWebhookView, error) {
+	var h store.AdminWebhook
+	if err := db.Where("id = ?", adminDeviceWebhookID).First(&h).Error; err != nil {
+		if isMissingRecord(err) {
+			return productWebhookView{}, nil
+		}
+		return productWebhookView{}, &webhookError{Status: http.StatusInternalServerError, Code: "DB", Message: err.Error()}
+	}
+	return webhookView(adminWebhookEndpoint(h)), nil
+}
+
+func putAdminWebhook(db *gorm.DB, kind, rawURL, secret string) (productWebhookView, error) {
+	kind = strings.ToLower(strings.TrimSpace(kind))
+	rawURL, secret = strings.TrimSpace(rawURL), strings.TrimSpace(secret)
+	var h store.AdminWebhook
+	err := db.Where("id = ?", adminDeviceWebhookID).First(&h).Error
+	if err != nil && !isMissingRecord(err) {
+		return productWebhookView{}, &webhookError{Status: http.StatusInternalServerError, Code: "DB", Message: err.Error()}
+	}
+	isNew := err != nil
+	if code, msg := validateWebhookInput(kind, rawURL, isNew); code != "" {
+		return productWebhookView{}, &webhookError{Status: http.StatusBadRequest, Code: code, Message: msg}
+	}
+	if isNew {
+		h = store.AdminWebhook{ID: adminDeviceWebhookID}
+	}
+	if rawURL != "" {
+		h.URL = rawURL
+	}
+	if secret != "" {
+		h.Secret = secret
+	}
+	h.Kind, h.UpdatedAt = kind, time.Now()
+	if err := db.Save(&h).Error; err != nil {
+		return productWebhookView{}, &webhookError{Status: http.StatusInternalServerError, Code: "DB", Message: err.Error()}
+	}
+	return webhookView(adminWebhookEndpoint(h)), nil
+}
+
+func deleteAdminWebhook(db *gorm.DB) (productWebhookView, error) {
+	if err := db.Where("id = ?", adminDeviceWebhookID).Delete(&store.AdminWebhook{}).Error; err != nil {
+		return productWebhookView{}, &webhookError{Status: http.StatusInternalServerError, Code: "DB", Message: err.Error()}
+	}
+	return productWebhookView{}, nil
+}
+
+func testAdminWebhook(ctx context.Context, db *gorm.DB, cfg *config.Config) error {
+	var h store.AdminWebhook
+	if err := db.Where("id = ?", adminDeviceWebhookID).First(&h).Error; err != nil {
+		if isMissingRecord(err) {
+			return &webhookError{Status: http.StatusNotFound, Code: "NOT_FOUND", Message: "admin webhook not configured"}
+		}
+		return &webhookError{Status: http.StatusInternalServerError, Code: "DB", Message: err.Error()}
+	}
+	d := publicDomainsForRequest(db, cfg, nil)
+	s, _ := getCachedSettings(db)
+	name := coalesceFirstNonEmpty(strings.TrimSpace(s.Organization), "AOTA")
+	pl := webhookPayload{
+		Event:    webhookEventTest,
+		Product:  webhookProduct{ID: "test", Slug: "test", Name: name, URL: d.Primary + "/admin/#/devices"},
+		Releases: []webhookRelease{},
+		Device: &webhookDevice{
+			ID:        "dev_test",
+			UDID:      "00008140-000000000000TEST",
+			Name:      "测试设备",
+			Model:     "iPhone17,1",
+			OSVersion: "18.2",
+			AdminURL:  d.Primary + "/admin/#/devices",
+		},
+	}
+	if err := sendWebhook(ctx, adminWebhookEndpoint(h), pl); err != nil {
+		return &webhookError{Status: http.StatusBadGateway, Code: "WEBHOOK_FAILED", Message: err.Error()}
+	}
+	return nil
+}
+
+func getProductWebhook(db *gorm.DB, productID string) (productWebhookView, error) {
+	var h store.ProductWebhook
+	if err := db.Where("product_id = ?", productID).First(&h).Error; err != nil {
+		if isMissingRecord(err) {
+			return productWebhookView{}, nil
+		}
+		return productWebhookView{}, &webhookError{Status: http.StatusInternalServerError, Code: "DB", Message: err.Error()}
+	}
+	return webhookView(productWebhookEndpoint(h)), nil
+}
+
+func putProductWebhook(db *gorm.DB, productID, kind, rawURL, secret string) (productWebhookView, error) {
+	kind = strings.ToLower(strings.TrimSpace(kind))
+	rawURL, secret = strings.TrimSpace(rawURL), strings.TrimSpace(secret)
+	var h store.ProductWebhook
+	err := db.Where("product_id = ?", productID).First(&h).Error
+	if err != nil && !isMissingRecord(err) {
+		return productWebhookView{}, &webhookError{Status: http.StatusInternalServerError, Code: "DB", Message: err.Error()}
+	}
+	isNew := err != nil
+	if code, msg := validateWebhookInput(kind, rawURL, isNew); code != "" {
+		return productWebhookView{}, &webhookError{Status: http.StatusBadRequest, Code: code, Message: msg}
+	}
+	if isNew {
+		h = store.ProductWebhook{ProductID: productID, NotifiedAt: time.Now()}
+	}
+	if rawURL != "" {
+		h.URL = rawURL
+	}
+	if secret != "" {
+		h.Secret = secret
+	}
+	h.Kind, h.UpdatedAt = kind, time.Now()
+	if err := db.Save(&h).Error; err != nil {
+		return productWebhookView{}, &webhookError{Status: http.StatusInternalServerError, Code: "DB", Message: err.Error()}
+	}
+	return webhookView(productWebhookEndpoint(h)), nil
+}
+
+func deleteProductWebhook(db *gorm.DB, productID string) (productWebhookView, error) {
+	if err := db.Where("product_id = ?", productID).Delete(&store.ProductWebhook{}).Error; err != nil {
+		return productWebhookView{}, &webhookError{Status: http.StatusInternalServerError, Code: "DB", Message: err.Error()}
+	}
+	return productWebhookView{}, nil
+}
+
+func testProductWebhook(ctx context.Context, db *gorm.DB, cfg *config.Config, p store.Product) error {
+	var h store.ProductWebhook
+	if err := db.Where("product_id = ?", p.ID).First(&h).Error; err != nil {
+		if isMissingRecord(err) {
+			return &webhookError{Status: http.StatusNotFound, Code: "NOT_FOUND", Message: "webhook not configured"}
+		}
+		return &webhookError{Status: http.StatusInternalServerError, Code: "DB", Message: err.Error()}
+	}
+	var published []store.Variant
+	if err := db.Where("product_id = ? AND published = ?", p.ID, true).Order("sort_order, created_at").Find(&published).Error; err != nil {
+		return &webhookError{Status: http.StatusInternalServerError, Code: "DB", Message: err.Error()}
+	}
+	variants := make(map[string]store.Variant, len(published))
+	var rels []store.Release
+	for _, v := range published {
+		variants[v.ID] = v
+		var r store.Release
+		if err := db.Where("variant_id = ?", v.ID).Order("created_at desc").First(&r).Error; err == nil {
+			rels = append(rels, r)
+		} else if !isMissingRecord(err) {
+			return &webhookError{Status: http.StatusInternalServerError, Code: "DB", Message: err.Error()}
+		}
+	}
+	if err := sendWebhook(ctx, productWebhookEndpoint(h), buildWebhookPayload(db, cfg, webhookEventTest, p, variants, rels)); err != nil {
+		return &webhookError{Status: http.StatusBadGateway, Code: "WEBHOOK_FAILED", Message: err.Error()}
+	}
+	return nil
+}
+
+func AdminGetAdminWebhook(db *gorm.DB) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		view, err := getAdminWebhook(db)
+		if err != nil {
+			writeWebhookError(c, err)
+			return
+		}
+		okJSON(c, http.StatusOK, view)
+	}
+}
+
+func AdminPutAdminWebhook(db *gorm.DB) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		var in struct {
+			Kind   string `json:"kind"`
+			URL    string `json:"url"`
+			Secret string `json:"secret"`
+		}
+		if err := c.ShouldBindJSON(&in); err != nil {
+			errJSON(c, http.StatusBadRequest, "INVALID_REQUEST", "invalid webhook payload")
+			return
+		}
+		view, err := putAdminWebhook(db, in.Kind, in.URL, in.Secret)
+		if err != nil {
+			writeWebhookError(c, err)
+			return
+		}
+		okJSON(c, http.StatusOK, view)
+	}
+}
+
+func AdminDeleteAdminWebhook(db *gorm.DB) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		view, err := deleteAdminWebhook(db)
+		if err != nil {
+			writeWebhookError(c, err)
+			return
+		}
+		okJSON(c, http.StatusOK, view)
+	}
+}
+
+func AdminTestAdminWebhook(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if err := testAdminWebhook(c.Request.Context(), db, cfg); err != nil {
+			writeWebhookError(c, err)
+			return
+		}
+		okJSON(c, http.StatusOK, gin.H{"sent": true})
+	}
 }
 
 func AdminGetProductWebhook(db *gorm.DB) gin.HandlerFunc {
@@ -444,16 +895,12 @@ func AdminGetProductWebhook(db *gorm.DB) gin.HandlerFunc {
 			errJSON(c, http.StatusNotFound, "NOT_FOUND", "product not found")
 			return
 		}
-		var h store.ProductWebhook
-		if err := db.Where("product_id = ?", p.ID).First(&h).Error; err != nil {
-			if isMissingRecord(err) {
-				okJSON(c, http.StatusOK, productWebhookView{})
-				return
-			}
-			errJSON(c, http.StatusInternalServerError, "DB", err.Error())
+		view, err := getProductWebhook(db, p.ID)
+		if err != nil {
+			writeWebhookError(c, err)
 			return
 		}
-		okJSON(c, http.StatusOK, webhookView(h))
+		okJSON(c, http.StatusOK, view)
 	}
 }
 
@@ -476,41 +923,12 @@ func AdminPutProductWebhook(db *gorm.DB) gin.HandlerFunc {
 			errJSON(c, http.StatusBadRequest, "INVALID_REQUEST", "invalid webhook payload")
 			return
 		}
-		in.URL, in.Secret = strings.TrimSpace(in.URL), strings.TrimSpace(in.Secret)
-		if in.Kind != "dingtalk" && in.Kind != "json" {
-			errJSON(c, http.StatusBadRequest, "INVALID_REQUEST", "kind must be dingtalk or json")
-			return
-		}
-		var h store.ProductWebhook
-		err = db.Where("product_id = ?", p.ID).First(&h).Error
-		if err != nil && !isMissingRecord(err) {
-			errJSON(c, http.StatusInternalServerError, "DB", err.Error())
-			return
-		}
+		view, err := putProductWebhook(db, p.ID, in.Kind, in.URL, in.Secret)
 		if err != nil {
-			if in.URL == "" {
-				errJSON(c, http.StatusBadRequest, "INVALID_REQUEST", "webhook url is required")
-				return
-			}
-			h = store.ProductWebhook{ProductID: p.ID, NotifiedAt: time.Now()}
-		}
-		if in.URL != "" {
-			u, err := url.Parse(in.URL)
-			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
-				errJSON(c, http.StatusBadRequest, "INVALID_REQUEST", "webhook url must be an http or https address")
-				return
-			}
-			h.URL = in.URL
-		}
-		if in.Secret != "" {
-			h.Secret = in.Secret
-		}
-		h.Kind, h.UpdatedAt = in.Kind, time.Now()
-		if err := db.Save(&h).Error; err != nil {
-			errJSON(c, http.StatusInternalServerError, "DB", err.Error())
+			writeWebhookError(c, err)
 			return
 		}
-		okJSON(c, http.StatusOK, webhookView(h))
+		okJSON(c, http.StatusOK, view)
 	}
 }
 
@@ -521,11 +939,12 @@ func AdminDeleteProductWebhook(db *gorm.DB) gin.HandlerFunc {
 			errJSON(c, http.StatusNotFound, "NOT_FOUND", "product not found")
 			return
 		}
-		if err := db.Where("product_id = ?", p.ID).Delete(&store.ProductWebhook{}).Error; err != nil {
-			errJSON(c, http.StatusInternalServerError, "DB", err.Error())
+		view, err := deleteProductWebhook(db, p.ID)
+		if err != nil {
+			writeWebhookError(c, err)
 			return
 		}
-		okJSON(c, http.StatusOK, productWebhookView{})
+		okJSON(c, http.StatusOK, view)
 	}
 }
 
@@ -538,30 +957,8 @@ func AdminTestProductWebhook(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			errJSON(c, http.StatusNotFound, "NOT_FOUND", "product not found")
 			return
 		}
-		var h store.ProductWebhook
-		if err := db.Where("product_id = ?", p.ID).First(&h).Error; err != nil {
-			errJSON(c, http.StatusNotFound, "NOT_FOUND", "webhook not configured")
-			return
-		}
-		var published []store.Variant
-		if err := db.Where("product_id = ? AND published = ?", p.ID, true).Order("sort_order, created_at").Find(&published).Error; err != nil {
-			errJSON(c, http.StatusInternalServerError, "DB", err.Error())
-			return
-		}
-		variants := make(map[string]store.Variant, len(published))
-		var rels []store.Release
-		for _, v := range published {
-			variants[v.ID] = v
-			var r store.Release
-			if err := db.Where("variant_id = ?", v.ID).Order("created_at desc").First(&r).Error; err == nil {
-				rels = append(rels, r)
-			} else if !isMissingRecord(err) {
-				errJSON(c, http.StatusInternalServerError, "DB", err.Error())
-				return
-			}
-		}
-		if err := sendWebhook(c.Request.Context(), h, buildWebhookPayload(db, cfg, webhookEventTest, p, variants, rels)); err != nil {
-			errJSON(c, http.StatusBadGateway, "WEBHOOK_FAILED", err.Error())
+		if err := testProductWebhook(c.Request.Context(), db, cfg, p); err != nil {
+			writeWebhookError(c, err)
 			return
 		}
 		okJSON(c, http.StatusOK, gin.H{"sent": true})

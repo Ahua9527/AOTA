@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Ahua9527/AOTA/internal/client"
 )
@@ -73,11 +74,137 @@ func (a *App) runRelease(ctx context.Context, args []string) error {
 	}
 	list := func(r []string) error { return a.runReleaseList(ctx, r) }
 	pub := func(r []string) error { return a.runReleasePublish(ctx, r) }
-	return a.dispatch(args, "release", "aota release <list|parse|upload|publish|update|delete> [flags]", map[string]func([]string) error{
+	return a.dispatch(args, "release", "aota release <list|parse|upload|publish|update|resign|delete> [flags]", map[string]func([]string) error{
 		"list": list, "ls": list, "parse": func(r []string) error { return a.runReleaseParse(ctx, r) },
 		"upload": func(r []string) error { return a.runReleaseUpload(ctx, r) }, "publish": pub, "deploy": pub, "delete": del, "rm": del,
 		"update": func(r []string) error { return a.runReleaseUpdate(ctx, r) },
+		"resign": func(r []string) error { return a.runReleaseResign(ctx, r) },
 	})
+}
+
+func (a *App) runReleaseResign(ctx context.Context, args []string) error {
+	const usage = "aota release resign [<release-id>] [--variant <variant-id>] [--product <id|slug>] [--no-lan-cache] [--wait] [--timeout <duration>] [--json]"
+	if a.Global.Help {
+		fmt.Fprintln(a.Stdout, "Usage: "+usage)
+		return nil
+	}
+	fs := flag.NewFlagSet("release resign", flag.ContinueOnError)
+	variantID := fs.String("variant", "", "")
+	productRef := fs.String("product", "", "")
+	noLANCache := fs.Bool("no-lan-cache", false, "")
+	wait := fs.Bool("wait", false, "")
+	timeoutRaw := fs.String("timeout", "2m", "")
+	pos, err := parseFlagsInterspersed(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 1 {
+		return &UsageError{Code: "INVALID_ARGS", Message: "usage: " + usage}
+	}
+	releaseID := ""
+	if len(pos) == 1 {
+		releaseID = strings.TrimSpace(pos[0])
+	}
+	vID, pRef := strings.TrimSpace(*variantID), strings.TrimSpace(*productRef)
+	if releaseID == "" && vID == "" && pRef == "" {
+		return &UsageError{Code: "INVALID_ARGS", Message: "specify <release-id>, --variant <id>, or --product <id|slug>"}
+	}
+	timeout, err := time.ParseDuration(strings.TrimSpace(*timeoutRaw))
+	if err != nil || timeout <= 0 {
+		return &UsageError{Code: "INVALID_FLAGS", Message: "invalid --timeout duration (example: 2m, 90s)"}
+	}
+	c, _, err := a.newClient(true)
+	if err != nil {
+		return err
+	}
+	if releaseID == "" {
+		if vID != "" {
+			stats, err := c.GetVariantStats(ctx, vID)
+			if err != nil {
+				return err
+			}
+			if stats.Variant.Platform != "ios" {
+				return &UsageError{Code: "INVALID_PLATFORM", Message: fmt.Sprintf("variant %s is %s; only iOS variants can be re-signed", vID, stats.Variant.Platform)}
+			}
+			if len(stats.Releases) == 0 {
+				return &client.APIError{StatusCode: 404, Code: "NOT_FOUND", Message: fmt.Sprintf("variant %s has no releases", vID)}
+			}
+			releaseID = stats.Releases[0].ID
+		} else {
+			detail, err := c.GetProduct(ctx, pRef)
+			if err != nil {
+				return err
+			}
+			var iosWithRel []client.Variant
+			for _, v := range detail.Variants {
+				if v.Platform == "ios" && len(v.Releases) > 0 {
+					iosWithRel = append(iosWithRel, v)
+				}
+			}
+			if len(iosWithRel) == 0 {
+				return &client.APIError{StatusCode: 404, Code: "NOT_FOUND", Message: fmt.Sprintf("product %q has no iOS release to re-sign", pRef)}
+			}
+			if len(iosWithRel) > 1 {
+				return &UsageError{Code: "AMBIGUOUS_VARIANT", Message: fmt.Sprintf("product %q has multiple iOS variants; specify --variant <id> or <release-id>", pRef)}
+			}
+			releaseID = iosWithRel[0].Releases[0].ID
+		}
+	}
+	res, err := c.ResignRelease(ctx, releaseID, *noLANCache)
+	if err != nil {
+		return err
+	}
+	if !*wait {
+		return a.emit(res, "Queued re-signing for release %s (v%s build %d) via %s\n", res.ReleaseID, res.Version, res.Build, res.Via)
+	}
+	deadline := time.Now().Add(timeout)
+	ticker := time.NewTicker(3 * time.Second)
+	defer ticker.Stop()
+	for {
+		detail, pollErr := c.GetProduct(ctx, res.ProductID)
+		if pollErr == nil {
+			for _, v := range detail.Variants {
+				if v.ID != res.VariantID {
+					continue
+				}
+				for _, rel := range v.Releases {
+					if rel.ID == res.ReleaseID && rel.SHA256 != "" && rel.SHA256 != res.SHA256 {
+						deviceCount := 0
+						if rel.ProvisioningProfile != nil {
+							deviceCount = rel.ProvisioningProfile.DeviceCount
+						}
+						shortSHA := rel.SHA256
+						if len(shortSHA) > 12 {
+							shortSHA = shortSHA[:12]
+						}
+						out := map[string]any{
+							"release_id":   res.ReleaseID,
+							"variant_id":   res.VariantID,
+							"product_id":   res.ProductID,
+							"version":      res.Version,
+							"build":        res.Build,
+							"status":       "resigned",
+							"via":          res.Via,
+							"old_sha256":   res.SHA256,
+							"sha256":       rel.SHA256,
+							"device_count": deviceCount,
+							"lan_only":     rel.LANOnly,
+						}
+						return a.emit(out, "Re-signed release %s (v%s build %d) via %s (devices=%d, sha256=%s)\n",
+							res.ReleaseID, res.Version, res.Build, res.Via, deviceCount, shortSHA)
+					}
+				}
+			}
+		}
+		if time.Now().After(deadline) {
+			return &client.APIError{StatusCode: 504, Code: "RESIGN_TIMEOUT", Message: fmt.Sprintf("timed out waiting for release %s to finish re-signing (queued via %s; check `aota event list`)", res.ReleaseID, res.Via)}
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
 }
 
 func (a *App) runReleaseUpdate(ctx context.Context, args []string) error {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"net/http"
 	"os"
 	"path"
 	"path/filepath"
@@ -14,23 +15,77 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 
 	"github.com/Ahua9527/AOTA/internal/config"
 	s3client "github.com/Ahua9527/AOTA/internal/s3"
+	"github.com/Ahua9527/AOTA/internal/server/middleware"
 	"github.com/Ahua9527/AOTA/internal/store"
 )
 
 // iosResignMu runs one background re-signing at a time.
 var iosResignMu sync.Mutex
 
+// resignNotify tracks newly registered iOS devices waiting for a queued
+// auto-resign of a release to complete so the product group can be notified.
+var resignNotify = struct {
+	sync.Mutex
+	pending map[string][]store.IOSDevice
+}{pending: map[string][]store.IOSDevice{}}
+
+func addResignNotifyDevices(releaseID string, devices []store.IOSDevice) {
+	if releaseID == "" || len(devices) == 0 {
+		return
+	}
+	resignNotify.Lock()
+	defer resignNotify.Unlock()
+	cur := resignNotify.pending[releaseID]
+	seen := make(map[string]bool, len(cur))
+	for _, d := range cur {
+		seen[d.ID] = true
+	}
+	for _, d := range devices {
+		if d.ID != "" && !seen[d.ID] {
+			seen[d.ID] = true
+			cur = append(cur, d)
+		}
+	}
+	resignNotify.pending[releaseID] = cur
+}
+
+func takeResignNotifyDevices(releaseID string) []store.IOSDevice {
+	resignNotify.Lock()
+	defer resignNotify.Unlock()
+	devs := resignNotify.pending[releaseID]
+	delete(resignNotify.pending, releaseID)
+	return devs
+}
+
 // releasesMissingDevices returns the newest release of every iOS variant with
-// a server signing policy whose profile lacks any of udids.
+// server-side signing active (explicitly enabled, or default-on when a team
+// iOS identity is configured and not explicitly disabled) whose profile lacks
+// any of udids.
 func releasesMissingDevices(db *gorm.DB, udids []string) ([]store.Release, error) {
-	var variantIDs []string
-	if err := db.Model(&store.SigningPolicy{}).Joins("JOIN variants ON variants.id = signing_policies.variant_id").
-		Where("variants.platform = ?", "ios").Pluck("signing_policies.variant_id", &variantIDs).Error; err != nil {
+	teamReady, err := hasTeamIOSSigningConfigured(db)
+	if err != nil {
 		return nil, err
+	}
+	var variantIDs []string
+	if teamReady {
+		if err := db.Model(&store.Variant{}).
+			Joins("LEFT JOIN signing_policies ON signing_policies.variant_id = variants.id").
+			Where("variants.platform = ? AND (signing_policies.variant_id IS NULL OR NOT signing_policies.disabled)", "ios").
+			Pluck("variants.id", &variantIDs).Error; err != nil {
+			return nil, err
+		}
+	} else {
+		if err := db.Model(&store.SigningPolicy{}).
+			Joins("JOIN variants ON variants.id = signing_policies.variant_id").
+			Where("variants.platform = ? AND NOT signing_policies.disabled", "ios").
+			Pluck("signing_policies.variant_id", &variantIDs).Error; err != nil {
+			return nil, err
+		}
 	}
 	var out []store.Release
 	for _, vid := range variantIDs {
@@ -72,7 +127,16 @@ func listsUDIDs(provisioned string, udids []string) bool {
 // their testers can install without a new upload. Builds in S3 go to the
 // office cache when there is one (see queueLANResign). It returns how many
 // releases it queued; each result is recorded as a resign or resign_failed event.
-func resignForNewDevices(db *gorm.DB, cfg *config.Config, udids []string) int {
+func resignForNewDevices(db *gorm.DB, cfg *config.Config, devices []store.IOSDevice) int {
+	if len(devices) == 0 {
+		return 0
+	}
+	udids := make([]string, 0, len(devices))
+	for _, d := range devices {
+		if d.UDID != "" {
+			udids = append(udids, d.UDID)
+		}
+	}
 	if len(udids) == 0 {
 		return 0
 	}
@@ -89,6 +153,7 @@ func resignForNewDevices(db *gorm.DB, cfg *config.Config, udids []string) int {
 		return cfg.Server.LANCache.Origin != "" && strings.HasPrefix(r.StoragePath, "s3://")
 	}
 	for _, rel := range rels {
+		addResignNotifyDevices(rel.ID, devices)
 		if toCache(rel) {
 			queueLANResign(db, cfg, rel)
 		}
@@ -96,6 +161,7 @@ func resignForNewDevices(db *gorm.DB, cfg *config.Config, udids []string) int {
 	if !slices.ContainsFunc(rels, func(r store.Release) bool { return !toCache(r) }) {
 		return len(rels)
 	}
+	origRels := rels
 	go func() {
 		iosResignMu.Lock()
 		defer iosResignMu.Unlock()
@@ -105,24 +171,143 @@ func resignForNewDevices(db *gorm.DB, cfg *config.Config, udids []string) int {
 			log.Printf("[resign] find releases: %v", err)
 			return
 		}
+		stillMissing := make(map[string]bool, len(rels))
 		for _, rel := range rels {
+			stillMissing[rel.ID] = true
 			if !toCache(rel) {
-				recordResign(db, rel, resignIOSRelease(context.Background(), db, cfg, rel))
+				recordResign(db, cfg, rel, resignIOSRelease(context.Background(), db, cfg, rel))
+			}
+		}
+		// If a concurrent re-sign already covered these devices, notify for them now.
+		for _, rel := range origRels {
+			if !toCache(rel) && !stillMissing[rel.ID] {
+				if pendingDevs := takeResignNotifyDevices(rel.ID); len(pendingDevs) > 0 {
+					go notifyDevicesReadyAfterResign(db, cfg, rel, pendingDevs)
+				}
 			}
 		}
 	}()
 	return len(rels)
 }
 
+// ManualResignResult describes a manually queued iOS re-signing request.
+type ManualResignResult struct {
+	ReleaseID string `json:"release_id"`
+	VariantID string `json:"variant_id"`
+	ProductID string `json:"product_id"`
+	Version   string `json:"version"`
+	Build     int64  `json:"build"`
+	Status    string `json:"status"`
+	Via       string `json:"via"`
+	SHA256    string `json:"sha256"`
+}
+
+type manualResignError struct {
+	Status  int
+	Code    string
+	Message string
+}
+
+func (e *manualResignError) Error() string { return e.Message }
+
+// triggerManualIOSResign validates that rel belongs to an iOS variant with
+// server-side signing active and queues it for re-signing on the office cache
+// (when available for S3 builds and not bypassed) or on this server.
+func triggerManualIOSResign(db *gorm.DB, cfg *config.Config, rel store.Release, v store.Variant, noLANCache bool) (ManualResignResult, error) {
+	if v.Platform != "ios" {
+		return ManualResignResult{}, &manualResignError{Status: http.StatusBadRequest, Code: "INVALID_PLATFORM", Message: "only iOS releases can be re-signed"}
+	}
+	src, err := findSigningSource(db, cfg.Server.SigningDir, v.ID, "ios")
+	if err != nil {
+		return ManualResignResult{}, &manualResignError{Status: http.StatusInternalServerError, Code: "SIGNING", Message: err.Error()}
+	}
+	if src == nil {
+		return ManualResignResult{}, &manualResignError{
+			Status:  http.StatusUnprocessableEntity,
+			Code:    "SIGNING_NOT_CONFIGURED",
+			Message: "server-side iOS signing is not enabled for this variant; configure a team iOS distribution certificate or enable signing for the variant first",
+		}
+	}
+	useCache := !noLANCache && cfg.Server.LANCache.Origin != "" && strings.HasPrefix(rel.StoragePath, "s3://") && src.fromDB
+	if rel.LANOnly && !useCache {
+		return ManualResignResult{}, &manualResignError{
+			Status:  http.StatusConflict,
+			Code:    "LAN_ONLY",
+			Message: "this release is still uploading from the office cache and can only be re-signed through the office cache",
+		}
+	}
+	res := ManualResignResult{
+		ReleaseID: rel.ID,
+		VariantID: rel.VariantID,
+		ProductID: v.ProductID,
+		Version:   rel.Version,
+		Build:     rel.Build,
+		Status:    "queued",
+		SHA256:    rel.SHA256,
+	}
+	if useCache {
+		queueLANResign(db, cfg, rel)
+		res.Via = "lan_cache"
+		return res, nil
+	}
+	res.Via = "server"
+	go resignOnServer(db, cfg, rel)
+	return res, nil
+}
+
+// AdminResignRelease queues an iOS release for manual server-side or office-cache re-signing.
+func AdminResignRelease(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		var rel store.Release
+		if err := db.Where("id = ?", strings.TrimSpace(c.Param("releaseID"))).First(&rel).Error; err != nil {
+			errJSON(c, http.StatusNotFound, "NOT_FOUND", "release not found")
+			return
+		}
+		var v store.Variant
+		if err := db.Where("id = ?", rel.VariantID).First(&v).Error; err != nil {
+			errJSON(c, http.StatusNotFound, "NOT_FOUND", "variant not found")
+			return
+		}
+		if !middleware.PrincipalFrom(c).CanAccessProduct(v.ProductID) {
+			errJSON(c, http.StatusNotFound, "NOT_FOUND", "release not found")
+			return
+		}
+		var req struct {
+			NoLANCache bool `json:"no_lan_cache"`
+		}
+		if c.Request.ContentLength > 0 {
+			if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
+				errJSON(c, http.StatusBadRequest, "BAD_REQUEST", "invalid JSON body")
+				return
+			}
+		}
+		res, err := triggerManualIOSResign(db, cfg, rel, v, req.NoLANCache)
+		if err != nil {
+			var mErr *manualResignError
+			if errors.As(err, &mErr) {
+				errJSON(c, mErr.Status, mErr.Code, mErr.Message)
+				return
+			}
+			errJSON(c, http.StatusInternalServerError, "RESIGN_FAILED", err.Error())
+			return
+		}
+		okJSON(c, http.StatusOK, res)
+	}
+}
+
 // recordResign records the result of re-signing rel as a resign or
-// resign_failed event.
-func recordResign(db *gorm.DB, rel store.Release, err error) {
+// resign_failed event, and notifies the product webhook if auto-resign
+// succeeded for newly registered device(s).
+func recordResign(db *gorm.DB, cfg *config.Config, rel store.Release, err error) {
 	ev := store.Event{Type: "resign", VariantID: rel.VariantID, ReleaseID: rel.ID}
 	if err != nil {
 		log.Printf("[resign] release %s: %v", rel.ID, err)
 		ev.Type, ev.Extra = "resign_failed", err.Error()
 	}
 	_ = db.Create(&ev).Error
+	if devs := takeResignNotifyDevices(rel.ID); err == nil && len(devs) > 0 {
+		go notifyDevicesReadyAfterResign(db, cfg, rel, devs)
+	}
 }
 
 // resignIOSRelease signs a copy of the stored IPA with the variant's policy,

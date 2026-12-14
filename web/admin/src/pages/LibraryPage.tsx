@@ -1,92 +1,256 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react'
-import { Icon } from '../components/Icon'
-import { Field, Modal, useFeedback } from '../components/Feedback'
-import { copyText, createProduct } from '../lib/api'
-import { glyphColor, iosPlatformLabel, joinClasses, platformLabel, relativeDate, slugify } from '../lib/format'
+import { useMemo, useState } from 'react'
+import { useTranslation } from 'react-i18next'
+import { Modal, useFeedback } from '../components/Feedback'
+import { Icon, PlatformIcon } from '../components/Icon'
+import { CopyButton, EmptyState, ProductIcon, QrCodeImage, SegmentedControl, SpecularCard, StatusPill, Tooltip } from '../components/Primitives'
+import { glyphColor, iosPlatformLabel, joinClasses, platformLabel, relativeDate } from '../lib/format'
 import { navigate } from '../lib/router'
-import type { ProductSummary } from '../types'
+import type { AccessMode, ProductSummary } from '../types'
 
 type Filter = 'all' | 'published' | 'draft'
 
-export function LibraryPage({ products, loading, reload }: { products: ProductSummary[]; loading: boolean; reload: () => Promise<void> }) {
+export function LibraryPage({
+  products, loading, isAdmin, pendingDevices, onCreateProduct,
+}: {
+  products: ProductSummary[]
+  loading: boolean
+  isAdmin: boolean
+  pendingDevices: number
+  onCreateProduct: () => void
+}) {
+  const { t } = useTranslation()
   const { notify } = useFeedback()
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState<Filter>('all')
-  const [creating, setCreating] = useState(false)
-  const [newName, setNewName] = useState('')
-  const [newSlug, setNewSlug] = useState('')
-  const [saving, setSaving] = useState(false)
-  const [error, setError] = useState('')
-  const [copiedID, setCopiedID] = useState('')
-  useEffect(() => { if (!copiedID) return; const t = window.setTimeout(() => setCopiedID(''), 2400); return () => window.clearTimeout(t) }, [copiedID])
+  const [qrProduct, setQrProduct] = useState<ProductSummary | null>(null)
+
+  const accessBadge: Record<AccessMode, string> = {
+    public: '',
+    password: t('library.accessPassword'),
+    link: t('library.accessLink'),
+  }
+
+  const stats = useMemo(() => {
+    const published = products.filter((p) => p.published).length
+    const downloads = products.reduce((sum, p) => sum + (p.downloads || 0), 0)
+    const variants = products.reduce((sum, p) => sum + (p.variant_count || 0), 0)
+    return { total: products.length, published, draft: products.length - published, downloads, variants }
+  }, [products])
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
-    return products.filter((p) => (filter === 'all' || (filter === 'published' ? p.published : !p.published)) && (!q || p.name.toLowerCase().includes(q) || p.slug.toLowerCase().includes(q)))
+    return products.filter(
+      (p) =>
+        (filter === 'all' || (filter === 'published' ? p.published : !p.published)) &&
+        (!q || p.name.toLowerCase().includes(q) || p.slug.toLowerCase().includes(q) || (p.description || '').toLowerCase().includes(q)),
+    )
   }, [products, query, filter])
 
-  const openCreate = () => { setCreating(true); setNewName(''); setNewSlug(''); setError('') }
-  async function submitCreate(e: FormEvent) {
-    e.preventDefault()
-    const name = newName.trim()
-    if (!name) { setError('请输入产品名称'); return }
-    setSaving(true); setError('')
-    try { const res = await createProduct({ name, slug: newSlug.trim() || slugify(name), published: false }); setCreating(false); await reload(); notify('产品已创建', 'success'); navigate(`/products/${res.product.id}`) }
-    catch (err) { setError(err instanceof Error ? err.message : '创建失败') } finally { setSaving(false) }
-  }
-
   return (
-    <>
-      <div className="page-head"><h1 className="page-title">产品库</h1><button type="button" className="btn btn--primary" onClick={openCreate}><Icon name="plus" />新建产品</button></div>
-      <div className="toolbar toolbar--spread">
-        <input className="input search" type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜索产品名称或路径" aria-label="搜索产品" />
-        <div className="seg" role="tablist" aria-label="筛选状态">
-          {([['all', `全部 (${products.length})`], ['published', '已公开'], ['draft', '未公开']] as [Filter, string][]).map(([k, l]) => (
-            <button key={k} type="button" role="tab" className={joinClasses('seg-btn', filter === k && 'seg-btn--on')} onClick={() => setFilter(k)}>{l}</button>
-          ))}
+    <div className="page-stack">
+      <header className="page-header">
+        <div>
+          <h1 className="page-title">{t('library.title')}</h1>
+          <p className="page-desc">{t('library.desc')}</p>
         </div>
+      </header>
+
+      <section className="kpi-grid" aria-label={t('library.kpiAria')}>
+        <SpecularCard className="kpi-card stagger-item" style={{ '--i': 0 } as React.CSSProperties}>
+          <div className="kpi-top">
+            <span className="kpi-label">{t('library.kpiTotal')}</span>
+            <Icon name="box" size={15} className="kpi-icon" />
+          </div>
+          <div className="kpi-value">{stats.total}</div>
+          <div className="kpi-sub">{t('library.kpiVariants', { count: stats.variants })}</div>
+        </SpecularCard>
+
+        <SpecularCard className="kpi-card stagger-item" style={{ '--i': 1 } as React.CSSProperties}>
+          <div className="kpi-top">
+            <span className="kpi-label">{t('library.kpiPublished')}</span>
+            <StatusPill tone={stats.published > 0 ? 'ready' : 'muted'} label={stats.published > 0 ? t('library.kpiOnline') : t('library.kpiPendingPublish')} beacon={stats.published > 0} />
+          </div>
+          <div className="kpi-value">{stats.published}</div>
+          <div className="kpi-sub">{t('library.kpiDraftCount', { count: stats.draft })}</div>
+        </SpecularCard>
+
+        <SpecularCard className="kpi-card stagger-item" style={{ '--i': 2 } as React.CSSProperties}>
+          <div className="kpi-top">
+            <span className="kpi-label">{t('library.kpiDownloads')}</span>
+            <Icon name="download" size={15} className="kpi-icon" />
+          </div>
+          <div className="kpi-value">{stats.downloads.toLocaleString()}</div>
+          <div className="kpi-sub">{t('library.kpiDownloadsSub')}</div>
+        </SpecularCard>
+
+        {isAdmin ? (
+          <button type="button" className="kpi-card kpi-card--interactive specular-surface stagger-item" style={{ '--i': 3 } as React.CSSProperties} onClick={() => navigate('/devices')}>
+            <div className="kpi-top">
+              <span className="kpi-label">{t('library.kpiPendingDevices')}</span>
+              {pendingDevices > 0 ? <StatusPill tone="warn" label={t('library.kpiActionNeeded')} beacon /> : <Icon name="smartphone" size={15} className="kpi-icon" />}
+            </div>
+            <div className="kpi-value">{pendingDevices}</div>
+            <div className="kpi-sub">{pendingDevices > 0 ? t('library.kpiGoDevices') : t('library.kpiAllSynced')}</div>
+          </button>
+        ) : (
+          <SpecularCard className="kpi-card stagger-item" style={{ '--i': 3 } as React.CSSProperties}>
+            <div className="kpi-top">
+              <span className="kpi-label">{t('library.kpiPermission')}</span>
+              <Icon name="key" size={15} className="kpi-icon" />
+            </div>
+            <div className="kpi-value kpi-value--text">{t('library.kpiMember')}</div>
+            <div className="kpi-sub">{t('library.kpiMemberSub')}</div>
+          </SpecularCard>
+        )}
+      </section>
+
+      <div className="toolbar toolbar--spread">
+        <div className="search-wrap">
+          <Icon name="search" size={15} className="search-icon" />
+          <input
+            className="input input--search"
+            type="search"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder={t('library.searchPlaceholder')}
+            aria-label={t('library.searchAria')}
+          />
+        </div>
+        <SegmentedControl<Filter>
+          ariaLabel={t('library.filterAria')}
+          value={filter}
+          onChange={setFilter}
+          options={[
+            { value: 'all', label: t('common.all'), count: stats.total },
+            { value: 'published', label: t('library.filterPublished'), count: stats.published },
+            { value: 'draft', label: t('library.filterDraft'), count: stats.draft },
+          ]}
+        />
       </div>
-      {loading ? <p className="empty-line">正在加载产品…</p> : filtered.length === 0 ? (
-        <div className="empty-block"><p>{products.length === 0 ? '还没有产品。' : '没有匹配的产品。'}</p>{products.length === 0 ? <button type="button" className="btn btn--soft" onClick={openCreate}>新建第一个产品</button> : null}</div>
+
+      {loading && products.length === 0 ? (
+        <div className="prod-grid">
+          {[0, 1, 2].map((i) => <div key={i} className="skeleton-card" />)}
+        </div>
+      ) : filtered.length === 0 ? (
+        <EmptyState
+          icon="box"
+          title={products.length === 0 ? t('library.emptyTitle') : t('library.emptyMatchTitle')}
+          description={products.length === 0 ? t('library.emptyDesc') : t('library.emptyMatchDesc')}
+          action={products.length === 0 ? (
+            <button type="button" className="btn btn--primary cta-sheen" onClick={onCreateProduct}>
+              <Icon name="plus" size={15} />
+              <span>{t('library.createFirst')}</span>
+            </button>
+          ) : (
+            <button type="button" className="btn btn--soft" onClick={() => { setQuery(''); setFilter('all') }}>{t('common.resetFilters')}</button>
+          )}
+        />
       ) : (
-        <div className="card-grid">
-          {filtered.map((p) => (
-            <article className="prod-card" key={p.id}>
-              <div className="prod-card-top">
-                <a className="prod-identity" href={`#/products/${p.id}`}>
-                  <span className="prod-icon" style={{ color: glyphColor(p.name) }}>{p.icon_url ? <img src={p.icon_url} alt={p.name} /> : <span>{p.name.slice(0, 1).toUpperCase()}</span>}</span>
-                  <span className="prod-names"><span className="prod-name">{p.name}</span><span className="prod-slug">/products/{p.slug}</span></span>
-                </a>
-                <span className={joinClasses('state-text', p.published ? 'state-text--on' : 'state-text--off')}>{p.published ? '已公开' : '未公开'}</span>
-              </div>
-              <div className="prod-meta">
-                <span>{p.latest_version ? `${p.latest_version}${p.latest_build ? ` · Build ${p.latest_build}` : ''}` : '尚未发布版本'}</span>
-                <span className="prod-dim">{p.downloads || 0} 次下载 · {relativeDate(p.latest_release_at || p.updated_at) || '—'}</span>
-              </div>
-              <p className="prod-platforms">{p.platforms?.length ? p.platforms.map((pl) => (pl === 'ios' ? iosPlatformLabel(p.ios_device_family) : platformLabel(pl))).join(' · ') : '待添加平台'}</p>
-              <div className="prod-foot">
-                <a className="text-link" href={`#/products/${p.id}`}>管理与发布 →</a>
-                <button type="button" className="copy-btn" onClick={async () => { if (await copyText(`${window.location.origin}/products/${p.slug}`)) setCopiedID(p.id); else notify('复制失败，请手动复制', 'danger') }}>
-                  <Icon name="copy" size={14} />{copiedID === p.id ? '已复制链接' : '复制链接'}
-                </button>
-              </div>
-            </article>
-          ))}
+        <div className="prod-grid">
+          {filtered.map((p, idx) => {
+            const installUrl = `${window.location.origin}/products/${p.slug}`
+            const accessText = p.access_mode ? accessBadge[p.access_mode] : ''
+            return (
+              <SpecularCard as="article" className="prod-card stagger-item" style={{ '--i': Math.min(idx, 7) } as React.CSSProperties} key={p.id}>
+                <div className="prod-card-head">
+                  <a className="prod-identity" href={`#/products/${p.id}`}>
+                    <ProductIcon src={p.icon_url} name={p.name} className="prod-icon" style={{ color: glyphColor(p.name) }} />
+                    <span className="prod-names">
+                      <span className="prod-name">{p.name}</span>
+                    </span>
+                  </a>
+                  <StatusPill tone={p.published ? 'ready' : 'muted'} label={p.published ? t('library.filterPublished') : t('library.filterDraft')} />
+                </div>
+
+                {p.description ? <p className="prod-desc">{p.description}</p> : null}
+
+                <div className="prod-tags">
+                  {p.platforms?.length ? p.platforms.map((pl) => (
+                    <span className="plat-chip" key={pl}>
+                      <PlatformIcon platform={pl} size={13} />
+                      <span>{pl === 'ios' ? iosPlatformLabel(p.ios_device_family) : platformLabel(pl)}</span>
+                    </span>
+                  )) : <span className="plat-chip plat-chip--muted">{t('library.addPlatformTag')}</span>}
+                  {accessText ? (
+                    <span className="plat-chip plat-chip--lock">
+                      <Icon name="lock" size={12} />
+                      <span>{accessText}</span>
+                    </span>
+                  ) : null}
+                </div>
+
+                <div className="prod-stats">
+                  <span className="prod-ver">
+                    {p.latest_version ? (
+                      <>
+                        <strong>v{p.latest_version}</strong>
+                        {p.latest_build ? <span className="prod-build">Build {p.latest_build}</span> : null}
+                      </>
+                    ) : <span className="muted-text">{t('library.noReleaseYet')}</span>}
+                  </span>
+                  <span className="prod-dim">
+                    {t('library.downloadsSuffix', { count: (p.downloads || 0).toLocaleString() as unknown as number })} · {relativeDate(p.latest_release_at || p.updated_at) || '—'}
+                  </span>
+                </div>
+
+                <div className="prod-foot">
+                  <a className="prod-manage-link" href={`#/products/${p.id}`}>
+                    <span>{t('library.enterWorkbench')}</span>
+                    <Icon name="chevron-right" size={14} />
+                  </a>
+                  <div className="prod-foot-actions">
+                    <Tooltip content={t('library.qrTooltip')}>
+                      <button
+                        type="button"
+                        className="btn btn--ghost btn--xs"
+                        onClick={() => setQrProduct(p)}
+                        aria-label={t('library.qrAria', { name: p.name })}
+                      >
+                        <Icon name="qr" size={14} />
+                      </button>
+                    </Tooltip>
+                    <CopyButton
+                      value={installUrl}
+                      label={t('library.copyLink')}
+                      copiedLabel={t('common.copied')}
+                      variant="ghost"
+                      size="xs"
+                      onFailed={() => notify(t('common.copyFailed'), 'danger')}
+                    />
+                  </div>
+                </div>
+              </SpecularCard>
+            )
+          })}
         </div>
       )}
-      {creating ? (
-        <Modal title="新建产品" onClose={() => setCreating(false)}>
-          <form className="form-stack" onSubmit={submitCreate}>
-            <Field label="产品名称"><input className="input" value={newName} onChange={(e) => setNewName(e.target.value)} placeholder="例如 iSlate" autoFocus /></Field>
-            <Field label="路径别名"><input className="input" value={newSlug} onChange={(e) => setNewSlug(e.target.value)} placeholder={slugify(newName) || '例如 islate'} /></Field>
-            {error ? <p className="form-error" role="alert">{error}</p> : null}
-            <div className="modal-actions">
-              <button type="button" className="btn btn--soft" onClick={() => setCreating(false)}>取消</button>
-              <button type="submit" className="btn btn--primary" disabled={saving}>{saving ? '正在创建…' : '创建'}</button>
+
+      {qrProduct ? (
+        <Modal
+          title={qrProduct.name}
+          subtitle={t('library.qrModalSubtitle')}
+          onClose={() => setQrProduct(null)}
+        >
+          <div className="qr-modal-body">
+            <QrCodeImage value={`${window.location.origin}/products/${qrProduct.slug}`} size={188} alt={t('library.qrImgAlt', { name: qrProduct.name })} />
+            <code className="url-code">{`${window.location.origin}/products/${qrProduct.slug}`}</code>
+            <div className="row-actions row-actions--center">
+              <CopyButton
+                value={`${window.location.origin}/products/${qrProduct.slug}`}
+                label={t('library.copyInstallLink')}
+                copiedLabel={t('common.copied')}
+                variant="primary"
+                size="md"
+              />
+              <a className={joinClasses('btn btn--soft btn--md')} href={`${window.location.origin}/products/${qrProduct.slug}`} target="_blank" rel="noreferrer">
+                <span>{t('library.openInstallPage')}</span>
+                <Icon name="external" size={14} />
+              </a>
             </div>
-          </form>
+          </div>
         </Modal>
       ) : null}
-    </>
+    </div>
   )
 }

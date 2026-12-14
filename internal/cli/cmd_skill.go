@@ -40,29 +40,77 @@ func (a *App) runSkillPrint(args []string) error {
 
 func (a *App) runSkillInstall(args []string) error {
 	if a.Global.Help {
-		fmt.Fprintln(a.Stdout, "Usage: aota skill install [--target agents|claude|codex|cursor] [--dir <path>] [--force]")
+		fmt.Fprintln(a.Stdout, "Usage: aota skill install [--target auto|agents|claude|codex|cursor|all] [--dir <path>] [--force]")
 		return nil
 	}
 	fsFlags := flag.NewFlagSet("skill install", flag.ContinueOnError)
-	target, dir, force := fsFlags.String("target", "agents", ""), fsFlags.String("dir", "", ""), fsFlags.Bool("force", false, "")
+	target, dir, force := fsFlags.String("target", "auto", ""), fsFlags.String("dir", "", ""), fsFlags.Bool("force", false, "")
 	if _, err := parseFlagsInterspersed(fsFlags, args); err != nil {
 		return err
 	}
-	destDir := strings.TrimSpace(*dir)
-	if destDir == "" {
-		home, err := os.UserHomeDir()
+	destDirs, err := resolveSkillInstallDirs(*target, *dir)
+	if err != nil {
+		return err
+	}
+	if !*force {
+		for _, destDir := range destDirs {
+			if _, err := os.Stat(filepath.Join(destDir, "SKILL.md")); err == nil {
+				return &UsageError{Code: "ALREADY_EXISTS", Message: fmt.Sprintf("skill already installed at %s (pass --force to overwrite)", destDir)}
+			}
+		}
+	}
+	var written []string
+	for _, destDir := range destDirs {
+		files, err := writeEmbeddedSkill(destDir)
 		if err != nil {
-			return fmt.Errorf("resolve home directory: %w", err)
+			return fmt.Errorf("install skill to %s: %w", destDir, err)
 		}
-		sub, ok := map[string]string{"agents": ".agents", "claude": ".claude", "codex": ".codex", "cursor": ".cursor"}[strings.ToLower(strings.TrimSpace(*target))]
-		if !ok {
-			return &UsageError{Code: "INVALID_TARGET", Message: fmt.Sprintf("unknown --target %q", *target)}
+		written = append(written, files...)
+	}
+	payload := map[string]any{"installed_dir": destDirs[0], "installed_dirs": destDirs, "files": written}
+	return a.emit(payload, "Installed AOTA skill to %s (%d files)\n", strings.Join(destDirs, ", "), len(written))
+}
+
+func resolveSkillInstallDirs(target, dir string) ([]string, error) {
+	if destDir := strings.TrimSpace(dir); destDir != "" {
+		return []string{destDir}, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, fmt.Errorf("resolve home directory: %w", err)
+	}
+	targetMap := map[string]string{
+		"agents": ".agents",
+		"claude": ".claude",
+		"codex":  ".codex",
+		"cursor": ".cursor",
+	}
+	t := strings.ToLower(strings.TrimSpace(target))
+	if t == "" || t == "auto" {
+		dirs := []string{filepath.Join(home, ".agents", "skills", "aota")}
+		for _, sub := range []string{".claude", ".codex", ".cursor"} {
+			if st, err := os.Stat(filepath.Join(home, sub)); err == nil && st.IsDir() {
+				dirs = append(dirs, filepath.Join(home, sub, "skills", "aota"))
+			}
 		}
-		destDir = filepath.Join(home, sub, "skills", "aota")
+		return dirs, nil
 	}
-	if _, err := os.Stat(filepath.Join(destDir, "SKILL.md")); err == nil && !*force {
-		return &UsageError{Code: "ALREADY_EXISTS", Message: fmt.Sprintf("skill already installed at %s (pass --force to overwrite)", destDir)}
+	if t == "all" {
+		return []string{
+			filepath.Join(home, ".agents", "skills", "aota"),
+			filepath.Join(home, ".claude", "skills", "aota"),
+			filepath.Join(home, ".codex", "skills", "aota"),
+			filepath.Join(home, ".cursor", "skills", "aota"),
+		}, nil
 	}
+	sub, ok := targetMap[t]
+	if !ok {
+		return nil, &UsageError{Code: "INVALID_TARGET", Message: fmt.Sprintf("unknown --target %q", target)}
+	}
+	return []string{filepath.Join(home, sub, "skills", "aota")}, nil
+}
+
+func writeEmbeddedSkill(destDir string) ([]string, error) {
 	var written []string
 	err := fs.WalkDir(skills.FS, "aota", func(p string, d fs.DirEntry, wErr error) error {
 		if wErr != nil {
@@ -86,8 +134,5 @@ func (a *App) runSkillInstall(args []string) error {
 		written = append(written, out)
 		return nil
 	})
-	if err != nil {
-		return fmt.Errorf("install skill: %w", err)
-	}
-	return a.emit(map[string]any{"installed_dir": destDir, "files": written}, "Installed AOTA skill to %s (%d files)\n", destDir, len(written))
+	return written, err
 }

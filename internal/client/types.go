@@ -106,6 +106,7 @@ type Release struct {
 	Changelog           string               `json:"changelog,omitempty"`
 	FileExt             string               `json:"file_ext,omitempty"`
 	FileName            string               `json:"file_name,omitempty"`
+	SHA256              string               `json:"sha256,omitempty"`
 	LANOnly             bool                 `json:"lan_only,omitempty"`
 	ProvisioningProfile *ProvisioningProfile `json:"provisioning_profile,omitempty"`
 }
@@ -162,6 +163,17 @@ type VariantStatsData struct {
 	Product  ProductSummary `json:"product"`
 	Variant  Variant        `json:"variant"`
 	Releases []Release      `json:"releases"`
+}
+
+type ResignReleaseResult struct {
+	ReleaseID string `json:"release_id"`
+	VariantID string `json:"variant_id"`
+	ProductID string `json:"product_id"`
+	Version   string `json:"version"`
+	Build     int64  `json:"build"`
+	Status    string `json:"status"`
+	Via       string `json:"via"`
+	SHA256    string `json:"sha256"`
 }
 
 type UploadRequest struct {
@@ -288,4 +300,21 @@ type SystemSettingsUpdate struct {
 	AppleIssuerID    string   `json:"apple_issuer_id,omitempty"`
 	ApplePrivateKey  string   `json:"apple_private_key,omitempty"`
 	AppleTeamID      string   `json:"apple_team_id,omitempty"`
+}
+
+type WebhookConfig struct {
+	Configured bool   `json:"configured"`
+	Kind       string `json:"kind,omitempty"`
+	Host       string `json:"host,omitempty"`
+	SecretSet  bool   `json:"secret_set"`
+}
+
+type WebhookInput struct {
+	Kind   string `json:"kind"`
+	URL    string `json:"url,omitempty"`
+	Secret string `json:"secret,omitempty"`
+}
+
+type WebhookTestResult struct {
+	Sent bool `json:"sent"`
 }

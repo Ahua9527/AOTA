@@ -1,168 +1,278 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react'
+import { useTranslation } from 'react-i18next'
 import { Field, Modal, useFeedback } from '../components/Feedback'
-import { createIOSCertificate, deleteSigningSecret, disableVariantSigning, getVariantSigning, listSigningSecrets, putSigningSecret, saveVariantSigning } from '../lib/api'
-import { formatDateTime, joinClasses, platformLabel } from '../lib/format'
+import { Icon } from '../components/Icon'
+import { SpecularCard, StatusPill } from '../components/Primitives'
+import {
+  createIOSCertificate, deleteSigningSecret, disableVariantSigning, getVariantSigning,
+  listSigningSecrets, putSigningSecret, saveVariantSigning,
+} from '../lib/api'
+import { formatDateTime, platformLabel } from '../lib/format'
 import type { AdminVariant, SigningSecret } from '../types'
 
 const IOS_P12 = 'ios-distribution.p12', IOS_PASSWORD = 'ios-distribution.password', IOS_PEM = 'ios-distribution.pem'
 const MAC_P12 = 'developer-id.p12', MAC_PASSWORD = 'developer-id.password'
-const KEY_HELP = '签名材料加密保存在数据库里，服务器需要先设置 AOTA_SECRET_KEY：用 openssl rand -base64 32 生成一个值，加到容器的环境变量后重启 AOTA。设置之前无法上传签名材料。'
-const IDENTITIES = {
-  ios: { title: 'iOS 分发证书', p12: IOS_P12, password: IOS_PASSWORD, hint: '用于把 iOS 安装包重签为 Ad Hoc，全团队共用一个。从钥匙串导出 Apple Distribution 证书（含私钥）为 .p12。' },
-  macos: { title: 'macOS Developer ID 证书', p12: MAC_P12, password: MAC_PASSWORD, hint: '用于 macOS 签名与公证。从钥匙串导出 Developer ID Application 证书（含私钥）为 .p12；公证还会用到「系统设置」里的 Apple Developer API 密钥。' },
-}
-type IdentityKind = keyof typeof IDENTITIES
 
+type IdentityKind = 'ios' | 'macos'
 type Secrets = Map<string, SigningSecret>
 const secretsIn = (items: SigningSecret[], scope: string): Secrets => new Map(items.filter((s) => s.scope === scope).map((s) => [s.name, s]))
-const updatedAt = (s?: SigningSecret) => (s ? `更新于 ${formatDateTime(s.updated_at)}` : '')
 const hasIOSIdentity = (team: Secrets) => team.has(IOS_PEM) || (team.has(IOS_P12) && team.has(IOS_PASSWORD))
 const hasMacIdentity = (team: Secrets) => team.has(MAC_P12) && team.has(MAC_PASSWORD)
-/** Platforms AOTA can sign on the server. */
+
 export const canSignPlatform = (platform: string) => platform === 'ios' || platform === 'android' || platform === 'macos'
 
 function useSigningSecrets() {
+  const { t } = useTranslation()
   const [items, setItems] = useState<SigningSecret[] | null>(null)
   const [keyOK, setKeyOK] = useState(true)
   const [error, setError] = useState('')
   const load = useCallback(async () => {
-    try { const r = await listSigningSecrets(); setItems(r.items || []); setKeyOK(r.secret_key_configured); setError('') }
-    catch (e) { setError(e instanceof Error ? e.message : '加载失败') }
-  }, [])
+    try {
+      const r = await listSigningSecrets()
+      setItems(r.items || [])
+      setKeyOK(r.secret_key_configured)
+      setError('')
+    } catch (e) {
+      setError(e instanceof Error ? e.message : t('common.loadFailed'))
+    }
+  }, [t])
   useEffect(() => { void load() }, [load])
   return { items, keyOK, error, load }
 }
 
 export function SigningPanel() {
+  const { t } = useTranslation()
   const { notify, confirm } = useFeedback()
   const { items, keyOK, error, load } = useSigningSecrets()
   const [uploading, setUploading] = useState<IdentityKind | null>(null)
   const [busy, setBusy] = useState(false)
-  if (!items) return error ? <p className="form-error">{error}</p> : <p className="empty-line">正在加载签名身份…</p>
+
+  const identities: Record<IdentityKind, { title: string; badge: string; p12: string; password: string; hint: string }> = {
+    ios: {
+      title: t('signing.iosTitle'),
+      badge: t('signing.iosBadge'),
+      p12: IOS_P12,
+      password: IOS_PASSWORD,
+      hint: t('signing.iosHint'),
+    },
+    macos: {
+      title: t('signing.macTitle'),
+      badge: t('signing.macBadge'),
+      p12: MAC_P12,
+      password: MAC_PASSWORD,
+      hint: t('signing.macHint'),
+    },
+  }
+
+  if (!items) {
+    return error ? <p className="form-error">{error}</p> : <div className="bento-2"><div className="skeleton-card" /><div className="skeleton-card" /></div>
+  }
   const team = secretsIn(items, 'team')
+  const updatedAt = (s?: SigningSecret) => (s ? t('signing.updatedAt', { time: formatDateTime(s.updated_at) }) : '')
 
   async function run(fn: () => Promise<void>) {
     setBusy(true)
-    try { await fn() } catch (e) { notify(e instanceof Error ? e.message : '操作失败', 'danger') } finally { setBusy(false); await load() }
-  }
-  async function requestCertificate() {
-    if (!await confirm({ title: '向 Apple 申请证书', message: 'AOTA 会用「系统设置」里的 Apple Developer API 密钥申请一张 Apple Distribution 证书，私钥只保存在 AOTA。每个团队的证书名额有限，申请会占用一个。', confirmText: '申请证书' })) return
-    await run(async () => { const r = await createIOSCertificate(); notify(`证书已申请，有效期至 ${formatDateTime(r.expires_at)}`, 'success') })
-  }
-  async function remove(kind: IdentityKind) {
-    const message = kind === 'ios'
-      ? '删除后，iOS 安装包无法在服务器上重签，直到重新添加证书。证书本身不会在 Apple 吊销，不再使用时请到 Apple 开发者网站手动吊销。'
-      : '删除后，macOS 安装包无法在服务器上签名和公证，直到重新添加证书。'
-    if (!await confirm({ title: `删除${IDENTITIES[kind].title}`, message, confirmText: '删除', danger: true })) return
-    const names = kind === 'ios' ? [IOS_P12, IOS_PASSWORD, IOS_PEM] : [MAC_P12, MAC_PASSWORD]
-    await run(async () => { for (const n of names.filter((n) => team.has(n))) await deleteSigningSecret('team', n); notify('证书已删除', 'success') })
+    try { await fn() }
+    catch (e) { notify(e instanceof Error ? e.message : t('common.actionFailed'), 'danger') }
+    finally { setBusy(false); await load() }
   }
 
-  const iosState = team.has(IOS_PEM) ? { text: '由 AOTA 向 Apple 申请', on: true, at: team.get(IOS_PEM) }
-    : team.has(IOS_P12) ? { text: team.has(IOS_PASSWORD) ? '已上传 .p12' : '已上传 .p12，缺少证书密码', on: team.has(IOS_PASSWORD), at: team.get(IOS_P12) }
-    : { text: '未配置', on: false, at: undefined }
-  const macState = team.has(MAC_P12) ? { text: team.has(MAC_PASSWORD) ? '已上传 .p12' : '已上传 .p12，缺少证书密码', on: team.has(MAC_PASSWORD), at: team.get(MAC_P12) }
-    : { text: '未配置', on: false, at: undefined }
+  async function requestCertificate() {
+    if (!await confirm({
+      title: t('signing.reqCertTitle'),
+      message: t('signing.reqCertMsg'),
+      confirmText: t('signing.reqCertConfirm'),
+    })) return
+    await run(async () => {
+      const r = await createIOSCertificate()
+      notify(t('signing.reqCertDone', { time: formatDateTime(r.expires_at) }), 'success')
+    })
+  }
+
+  async function remove(kind: IdentityKind) {
+    const message = kind === 'ios' ? t('signing.delCertIosMsg') : t('signing.delCertMacMsg')
+    if (!await confirm({ title: t('signing.delCertTitle', { title: identities[kind].title }), message, confirmText: t('signing.deleteCertBtn'), danger: true })) return
+    const names = kind === 'ios' ? [IOS_P12, IOS_PASSWORD, IOS_PEM] : [MAC_P12, MAC_PASSWORD]
+    await run(async () => {
+      for (const n of names.filter((x) => team.has(x))) await deleteSigningSecret('team', n)
+      notify(t('signing.delCertDone'), 'success')
+    })
+  }
+
+  const iosState = team.has(IOS_PEM)
+    ? { text: t('signing.stateAppleManaged'), tone: 'ready' as const, at: team.get(IOS_PEM) }
+    : team.has(IOS_P12)
+      ? { text: team.has(IOS_PASSWORD) ? t('signing.stateP12Ready') : t('signing.stateP12MissingPw'), tone: team.has(IOS_PASSWORD) ? 'ready' as const : 'warn' as const, at: team.get(IOS_P12) }
+      : { text: t('signing.stateUnconfigured'), tone: 'muted' as const, at: undefined }
+
+  const macState = team.has(MAC_P12)
+    ? { text: team.has(MAC_PASSWORD) ? t('signing.stateP12Ready') : t('signing.stateP12MissingPw'), tone: team.has(MAC_PASSWORD) ? 'ready' as const : 'warn' as const, at: team.get(MAC_P12) }
+    : { text: t('signing.stateUnconfigured'), tone: 'muted' as const, at: undefined }
+
   const cards: [IdentityKind, typeof iosState][] = [['ios', iosState], ['macos', macState]]
 
   return (
-    <>
-      {!keyOK ? <p className="warn-box">{KEY_HELP}</p> : null}
-      <p className="hint-line">这里是全团队共用的证书。每个平台是否签名、Android 密钥库等，在产品页对应平台的「签名」里设置。</p>
-      <div className="settings-grid">
-        {cards.map(([kind, st]) => {
+    <div className="page-stack">
+      {!keyOK ? (
+        <div className="callout callout--warn" role="alert">
+          <Icon name="alert" size={16} />
+          <span>{t('signing.keyHelp')}</span>
+        </div>
+      ) : null}
+
+      <div className="callout callout--info">
+        <Icon name="shield" size={15} />
+        <span>{t('signing.teamBanner')}</span>
+      </div>
+
+      <div className="bento-2">
+        {cards.map(([kind, st], idx) => {
           const configured = kind === 'ios' ? team.has(IOS_P12) || team.has(IOS_PEM) : team.has(MAC_P12) || team.has(MAC_PASSWORD)
+          const meta = identities[kind]
           return (
-            <section className="settings-sec" key={kind}>
-              <h2 className="sec-title">{IDENTITIES[kind].title}</h2>
-              <p className="secret-state">
-                <span className={joinClasses('state-text', st.on ? 'state-text--on' : configured ? 'state-text--wait' : 'state-text--off')}>{st.text}</span>
-                {st.at ? <span className="device-date">{updatedAt(st.at)}</span> : null}
-              </p>
-              <p className="hint-line">{IDENTITIES[kind].hint}</p>
-              <div className="row-actions">
-                {configured ? <button type="button" className="btn btn--soft text-danger" disabled={busy} onClick={() => void remove(kind)}>删除</button> : (
+            <SpecularCard as="section" className="panel-card stagger-item" style={{ '--i': idx } as React.CSSProperties} key={kind}>
+              <div className="panel-head">
+                <div>
+                  <span className="mini-tag">{meta.badge}</span>
+                  <h2 className="panel-title" style={{ marginTop: 8 }}>{meta.title}</h2>
+                </div>
+                <StatusPill tone={st.tone} label={st.text} beacon={st.tone === 'ready'} />
+              </div>
+
+              <p className="panel-desc">{meta.hint}</p>
+              {st.at ? <p className="hint-line tabular">{updatedAt(st.at)}</p> : null}
+
+              <div className="row-actions" style={{ marginTop: 'auto', paddingTop: 8 }}>
+                {configured ? (
+                  <button type="button" className="btn btn--soft btn--sm btn--danger-text" disabled={busy} onClick={() => void remove(kind)}>
+                    <Icon name="trash" size={14} />
+                    <span>{t('signing.deleteCertBtn')}</span>
+                  </button>
+                ) : (
                   <>
-                    <button type="button" className="btn btn--soft" disabled={busy || !keyOK} onClick={() => setUploading(kind)}>上传 .p12</button>
-                    {kind === 'ios' ? <button type="button" className="btn btn--soft" disabled={busy || !keyOK} onClick={() => void requestCertificate()}>向 Apple 申请证书</button> : null}
+                    <button type="button" className="btn btn--primary btn--sm cta-sheen" disabled={busy || !keyOK} onClick={() => setUploading(kind)}>
+                      <Icon name="upload" size={14} />
+                      <span>{t('signing.uploadP12Btn')}</span>
+                    </button>
+                    {kind === 'ios' ? (
+                      <button type="button" className="btn btn--soft btn--sm" disabled={busy || !keyOK} onClick={() => void requestCertificate()}>
+                        <Icon name="sparkles" size={14} />
+                        <span>{t('signing.requestAppleBtn')}</span>
+                      </button>
+                    ) : null}
                   </>
                 )}
               </div>
-            </section>
+            </SpecularCard>
           )
         })}
       </div>
-      {uploading ? <UploadIdentityModal kind={uploading} onClose={() => setUploading(null)} onSaved={async () => { setUploading(null); await load() }} /> : null}
-    </>
+
+      {uploading ? (
+        <UploadIdentityModal
+          meta={identities[uploading]}
+          onClose={() => setUploading(null)}
+          onSaved={async () => { setUploading(null); await load() }}
+        />
+      ) : null}
+    </div>
   )
 }
 
-function UploadIdentityModal({ kind, onClose, onSaved }: { kind: IdentityKind; onClose: () => void; onSaved: () => Promise<void> }) {
+function UploadIdentityModal({
+  meta, onClose, onSaved,
+}: {
+  meta: { title: string; p12: string; password: string; hint: string }
+  onClose: () => void
+  onSaved: () => Promise<void>
+}) {
+  const { t } = useTranslation()
   const { notify } = useFeedback()
-  const id = IDENTITIES[kind]
   const [file, setFile] = useState<File | null>(null)
   const [password, setPassword] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+
   async function submit(e: FormEvent) {
     e.preventDefault()
-    if (!file) { setError('请选择 .p12 文件'); return }
-    if (!password) { setError('请填写证书密码'); return }
+    if (!file) { setError(t('signing.errSelectP12')); return }
+    if (!password) { setError(t('signing.errEnterPassword')); return }
     setBusy(true); setError('')
     try {
-      await putSigningSecret('team', id.p12, file)
-      await putSigningSecret('team', id.password, password)
-      notify('证书已保存', 'success'); await onSaved()
-    } catch (err) { setError(err instanceof Error ? err.message : '保存失败') } finally { setBusy(false) }
+      await putSigningSecret('team', meta.p12, file)
+      await putSigningSecret('team', meta.password, password)
+      notify(t('signing.certSaved'), 'success')
+      await onSaved()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t('common.saveFailed'))
+    } finally {
+      setBusy(false)
+    }
   }
+
   return (
-    <Modal title={`上传${id.title}`} onClose={() => { if (!busy) onClose() }}>
+    <Modal title={t('signing.uploadModalTitle')} subtitle={meta.hint} onClose={() => { if (!busy) onClose() }}>
       <form className="form-stack" onSubmit={submit}>
-        <p className="hint-line">{id.hint}</p>
-        <Field label="证书文件 (.p12)"><input className="input input--file" type="file" accept=".p12,.pfx" onChange={(e) => setFile(e.target.files?.[0] || null)} disabled={busy} /></Field>
-        <Field label="证书密码"><input className="input" type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="导出 .p12 时设置的密码" autoComplete="new-password" disabled={busy} /></Field>
+        <Field label={t('signing.p12FileLabel')}>
+          <input className="input input--file" type="file" accept=".p12,.pfx" onChange={(e) => setFile(e.target.files?.[0] || null)} disabled={busy} />
+        </Field>
+        <Field label={t('signing.p12PasswordLabel')}>
+          <input className="input" type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder={t('signing.p12PasswordPlaceholder')} autoComplete="new-password" disabled={busy} />
+        </Field>
         {error ? <p className="form-error" role="alert">{error}</p> : null}
         <div className="modal-actions">
-          <button type="button" className="btn btn--soft" disabled={busy} onClick={onClose}>取消</button>
-          <button type="submit" className="btn btn--primary" disabled={busy}>{busy ? '正在保存…' : '保存'}</button>
+          <button type="button" className="btn btn--soft" disabled={busy} onClick={onClose}>{t('common.cancel')}</button>
+          <button type="submit" className="btn btn--primary cta-sheen" disabled={busy}>{busy ? t('common.saving') : t('signing.encryptSave')}</button>
         </div>
       </form>
     </Modal>
   )
 }
 
-/** Per-variant signing: turns automatic signing on or off and holds the variant's own materials. */
-export function SigningModal({ variant, onClose, onChanged }: { variant: AdminVariant; onClose: () => void; onChanged: (enabled: boolean) => void }) {
+export function SigningModal({
+  variant, onClose, onChanged,
+}: {
+  variant: AdminVariant
+  onClose: () => void
+  onChanged: (enabled: boolean) => void
+}) {
+  const { t } = useTranslation()
   const { notify, confirm } = useFeedback()
   const { items, keyOK, error: loadError } = useSigningSecrets()
   const [enabled, setEnabled] = useState<boolean | null>(null)
+  const [isDefault, setIsDefault] = useState(false)
   const [f, setF] = useState({ identifier: variant.identifier || '', keyAlias: '', storePassword: '', keyPassword: '' })
   const [keystore, setKeystore] = useState<File | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+
   useEffect(() => {
-    getVariantSigning(variant.id).then((r) => {
-      setEnabled(r.enabled)
-      const p = r.policy
-      if (p) setF((c) => ({ ...c, identifier: p.identifier || c.identifier, keyAlias: p.key_alias || '' }))
-    }).catch((e: unknown) => setError(e instanceof Error ? e.message : '加载失败'))
-  }, [variant.id])
+    getVariantSigning(variant.id)
+      .then((r) => {
+        setEnabled(r.enabled)
+        setIsDefault(Boolean(r.default))
+        const p = r.policy
+        if (p) setF((c) => ({ ...c, identifier: p.identifier || c.identifier, keyAlias: p.key_alias || '' }))
+      })
+      .catch((e: unknown) => setError(e instanceof Error ? e.message : t('common.loadFailed')))
+  }, [variant.id, t])
 
   const platform = variant.platform
   const team = secretsIn(items || [], 'team')
   const own = secretsIn(items || [], variant.id)
   const profiles = [...own.values()].filter((s) => s.name.startsWith('profiles/'))
-  const stored = (name: string) => (own.has(name) ? `已配置 · ${updatedAt(own.get(name))}` : '未配置')
+  const updatedAt = (s?: SigningSecret) => (s ? t('signing.updatedAt', { time: formatDateTime(s.updated_at) }) : '')
+  const stored = (name: string) => (own.has(name) ? t('signing.configuredAt', { time: updatedAt(own.get(name)) }) : t('signing.stateUnconfigured'))
 
   async function save(e: FormEvent) {
     e.preventDefault()
     const identifier = platform === 'macos' ? '' : f.identifier.trim(), keyAlias = f.keyAlias.trim()
-    const missing = platform !== 'macos' && !identifier ? (platform === 'ios' ? '请填写 Bundle ID' : '请填写包名')
+    const missing = platform !== 'macos' && !identifier ? (platform === 'ios' ? t('signing.errBundleId') : t('signing.errPackageName'))
       : platform !== 'android' ? ''
-      : !keyAlias ? '请填写密钥别名'
-      : !keystore && !own.has('android.keystore') ? '请上传 keystore 文件'
-      : !f.storePassword && !own.has('store-password') ? '请填写 keystore 密码'
-      : !f.keyPassword && !own.has('key-password') ? '请填写密钥密码' : ''
+      : !keyAlias ? t('signing.errKeyAlias')
+      : !keystore && !own.has('android.keystore') ? t('signing.errKeystoreFile')
+      : !f.storePassword && !own.has('store-password') ? t('signing.errStorePassword')
+      : !f.keyPassword && !own.has('key-password') ? t('signing.errKeyPassword') : ''
     if (missing) { setError(missing); return }
     setBusy(true); setError('')
     try {
@@ -172,71 +282,117 @@ export function SigningModal({ variant, onClose, onChanged }: { variant: AdminVa
         if (f.keyPassword) await putSigningSecret(variant.id, 'key-password', f.keyPassword)
       }
       await saveVariantSigning(variant.id, { identifier, key_alias: platform === 'android' ? keyAlias : '' })
-      notify(enabled ? '签名设置已保存' : '签名已开启', 'success'); onChanged(true); onClose()
-    } catch (err) { setError(err instanceof Error ? err.message : '保存失败') } finally { setBusy(false) }
+      notify(enabled ? t('signing.signingSaved') : t('signing.signingEnabled'), 'success')
+      onChanged(true)
+      onClose()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t('common.saveFailed'))
+    } finally {
+      setBusy(false)
+    }
   }
+
   async function disable() {
-    if (!await confirm({ title: '关闭签名', message: '关闭后，之后上传的安装包不再自动签名。已保存的密钥和描述文件会保留，重新开启即可继续使用。', confirmText: '关闭签名', danger: true })) return
+    if (!await confirm({
+      title: t('signing.disableTitle'),
+      message: t('signing.disableMsg'),
+      confirmText: t('signing.disableConfirm'),
+      danger: true,
+    })) return
     setBusy(true); setError('')
-    try { await disableVariantSigning(variant.id); notify('签名已关闭', 'success'); onChanged(false); onClose() }
-    catch (err) { setError(err instanceof Error ? err.message : '操作失败') } finally { setBusy(false) }
+    try {
+      await disableVariantSigning(variant.id)
+      notify(t('signing.signingDisabled'), 'success')
+      onChanged(false)
+      onClose()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t('common.actionFailed'))
+    } finally {
+      setBusy(false)
+    }
   }
 
   const loading = enabled === null || !items
+
   return (
-    <Modal title={`${platformLabel(platform)} 签名`} size="wide" onClose={() => { if (!busy) onClose() }}>
-      {loading ? (error || loadError ? <p className="form-error" role="alert">{error || loadError}</p> : <p className="empty-line">正在加载…</p>) : (
+    <Modal title={t('signing.variantModalTitle', { platform: platformLabel(platform) })} size="wide" onClose={() => { if (!busy) onClose() }}>
+      {loading ? (
+        error || loadError ? <p className="form-error" role="alert">{error || loadError}</p> : <p className="hint-line">{t('signing.loadingStatus')}</p>
+      ) : (
         <form className="form-stack" onSubmit={save}>
-          <p className="secret-state">
-            <span className={joinClasses('state-text', enabled ? 'state-text--on' : 'state-text--off')}>{enabled ? '已开启' : '未开启'}</span>
-            <span className="hint-line">开启后，之后上传的安装包会在服务器上自动签名；已发布的版本不受影响。</span>
-          </p>
-          {!keyOK ? <p className="warn-box">{KEY_HELP}</p> : null}
+          <div className="signing-status-banner">
+            <StatusPill tone={enabled ? 'ready' : 'muted'} label={enabled ? (isDefault ? t('signing.statusDefaultOn') : t('signing.statusOn')) : t('signing.statusOff')} beacon={Boolean(enabled)} />
+            <span className="hint-line">
+              {isDefault ? t('signing.defaultOnDesc') : t('signing.manualDesc')}
+            </span>
+          </div>
+
+          {!keyOK ? <div className="callout callout--warn"><Icon name="alert" size={15} /><span>{t('signing.keyHelp')}</span></div> : null}
+
           {platform === 'ios' ? (
             <>
-              <Field label="Bundle ID"><input className="input" value={f.identifier} onChange={(e) => setF({ ...f, identifier: e.target.value })} placeholder="com.example.app" disabled={busy} /></Field>
-              <p className="hint-line">AOTA 会用团队的 iOS 分发证书把安装包重签为 Ad Hoc，并通过 Apple Developer API 自动生成描述文件，包含所有已在 Apple 登记的设备。</p>
-              {!hasIOSIdentity(team) ? <p className="warn-line">还没有可用的团队 iOS 分发证书，签名会失败。请先到 <a href="#/signing">设备与设置 → 签名</a> 添加。</p> : null}
+              <Field label={t('signing.bundleIdLabel')}>
+                <input className="input input--mono" value={f.identifier} onChange={(e) => setF({ ...f, identifier: e.target.value })} placeholder="com.example.app" disabled={busy} />
+              </Field>
+              <p className="hint-line">{t('signing.iosBundleHint')}</p>
+              {!hasIOSIdentity(team) ? (
+                <div className="callout callout--warn">
+                  <Icon name="alert" size={15} />
+                  <span>{t('signing.iosNoCertPrefix')}<a href="#/signing">{t('signing.iosNoCertLink')}</a>{t('signing.iosNoCertSuffix')}</span>
+                </div>
+              ) : null}
               <div className="secret-list">
-                <span className="field-label">已生成的描述文件</span>
-                {profiles.length === 0 ? <p className="hint-line">还没有，首次签名时会自动生成。</p> : profiles.map((s) => (
-                  <p className="secret-row" key={s.name}><span>{s.name.replace(/^profiles\//, '')}</span><span className="device-date">{updatedAt(s)}</span></p>
-                ))}
+                <span className="drawer-label">{t('signing.generatedProfiles')}</span>
+                {profiles.length === 0 ? (
+                  <p className="hint-line">{t('signing.noProfilesYet')}</p>
+                ) : (
+                  <div className="compact-list">
+                    {profiles.map((s) => (
+                      <div className="compact-row" key={s.name}>
+                        <code className="compact-row-title">{s.name.replace(/^profiles\//, '')}</code>
+                        <span className="compact-row-sub">{updatedAt(s)}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             </>
           ) : platform === 'android' ? (
             <>
               <div className="field-row">
-                <Field label="包名"><input className="input" value={f.identifier} onChange={(e) => setF({ ...f, identifier: e.target.value })} placeholder="com.example.app" disabled={busy} /></Field>
-                <Field label="密钥别名"><input className="input" value={f.keyAlias} onChange={(e) => setF({ ...f, keyAlias: e.target.value })} placeholder="release" disabled={busy} /></Field>
+                <Field label={t('signing.androidPackageLabel')}><input className="input input--mono" value={f.identifier} onChange={(e) => setF({ ...f, identifier: e.target.value })} placeholder="com.example.app" disabled={busy} /></Field>
+                <Field label={t('signing.androidKeyAliasLabel')}><input className="input input--mono" value={f.keyAlias} onChange={(e) => setF({ ...f, keyAlias: e.target.value })} placeholder="release" disabled={busy} /></Field>
               </div>
-              <Field label="Keystore 文件">
+              <Field label={t('signing.androidKeystoreLabel')} hint={`${stored('android.keystore')}${own.has('android.keystore') ? t('signing.androidKeystoreReplace') : ''}`}>
                 <input className="input input--file" type="file" onChange={(e) => setKeystore(e.target.files?.[0] || null)} disabled={busy || !keyOK} />
-                <span className="hint-line">{stored('android.keystore')}{own.has('android.keystore') ? '，重新选择会替换' : ''}</span>
               </Field>
               <div className="field-row">
-                <Field label="Keystore 密码">
-                  <input className="input" type="password" value={f.storePassword} onChange={(e) => setF({ ...f, storePassword: e.target.value })} placeholder={own.has('store-password') ? '已配置，留空保持不变' : 'Keystore 密码'} autoComplete="new-password" disabled={busy || !keyOK} />
-                  <span className="hint-line">{stored('store-password')}</span>
+                <Field label={t('signing.androidStorePwLabel')} hint={stored('store-password')}>
+                  <input className="input" type="password" value={f.storePassword} onChange={(e) => setF({ ...f, storePassword: e.target.value })} placeholder={own.has('store-password') ? t('signing.configuredKeep') : t('signing.androidStorePwLabel')} autoComplete="new-password" disabled={busy || !keyOK} />
                 </Field>
-                <Field label="密钥密码">
-                  <input className="input" type="password" value={f.keyPassword} onChange={(e) => setF({ ...f, keyPassword: e.target.value })} placeholder={own.has('key-password') ? '已配置，留空保持不变' : '密钥密码'} autoComplete="new-password" disabled={busy || !keyOK} />
-                  <span className="hint-line">{stored('key-password')}</span>
+                <Field label={t('signing.androidKeyPwLabel')} hint={stored('key-password')}>
+                  <input className="input" type="password" value={f.keyPassword} onChange={(e) => setF({ ...f, keyPassword: e.target.value })} placeholder={own.has('key-password') ? t('signing.configuredKeep') : t('signing.androidKeyPwLabel')} autoComplete="new-password" disabled={busy || !keyOK} />
                 </Field>
               </div>
-              <p className="hint-line">只接受未签名的 APK，已签名的安装包会被拒绝。请妥善保留 keystore 的备份：换了密钥，已安装的用户就无法直接升级。</p>
+              <p className="hint-line">{t('signing.androidHint')}</p>
             </>
           ) : (
             <>
-              <p className="hint-line">开启后，AOTA 会用团队的 Developer ID 证书签名，再用「系统设置」里的 Apple Developer API 密钥提交 Apple 公证。</p>
-              {!hasMacIdentity(team) ? <p className="warn-line">还没有可用的团队 Developer ID 证书，签名会失败。请先到 <a href="#/signing">设备与设置 → 签名</a> 添加。</p> : null}
+              <p className="hint-line">{t('signing.macModalHint')}</p>
+              {!hasMacIdentity(team) ? (
+                <div className="callout callout--warn">
+                  <Icon name="alert" size={15} />
+                  <span>{t('signing.macNoCertPrefix')}<a href="#/signing">{t('signing.iosNoCertLink')}</a>{t('signing.iosNoCertSuffix')}</span>
+                </div>
+              ) : null}
             </>
           )}
+
           {error ? <p className="form-error" role="alert">{error}</p> : null}
           <div className="modal-actions">
-            {enabled ? <button type="button" className="btn btn--soft text-danger" disabled={busy} onClick={() => void disable()}>关闭签名</button> : null}
-            <button type="button" className="btn btn--soft" disabled={busy} onClick={onClose}>取消</button>
-            <button type="submit" className="btn btn--primary" disabled={busy || !keyOK}>{busy ? '正在保存…' : enabled ? '保存' : '保存并开启'}</button>
+            {enabled ? <button type="button" className="btn btn--soft btn--danger-text" disabled={busy} onClick={() => void disable()}>{t('signing.disableConfirm')}</button> : null}
+            <button type="button" className="btn btn--soft" disabled={busy} onClick={onClose}>{t('common.cancel')}</button>
+            <button type="submit" className="btn btn--primary cta-sheen" disabled={busy || !keyOK}>{busy ? t('common.saving') : enabled ? t('signing.saveSettingsBtn') : t('signing.saveAndEnableBtn')}</button>
           </div>
         </form>
       )}

@@ -142,12 +142,41 @@ type mcpListEventsInput struct {
 }
 
 type mcpListDevicesInput struct {
-	VariantID string `json:"variant_id,omitempty" jsonschema:"Only devices bound to this iOS variant"`
-	Query     string `json:"q,omitempty" jsonschema:"Substring of the UDID, device name, model, or OS version"`
-	From      string `json:"from,omitempty" jsonschema:"Bound on or after YYYY-MM-DD"`
-	To        string `json:"to,omitempty" jsonschema:"Bound on or before YYYY-MM-DD"`
-	Limit     int    `json:"limit,omitempty" jsonschema:"Page size, 1-200 (default 50)"`
-	Offset    int    `json:"offset,omitempty"`
+	VariantID    string `json:"variant_id,omitempty" jsonschema:"Only devices bound to this iOS variant"`
+	Query        string `json:"q,omitempty" jsonschema:"Substring of the UDID, device name, model, or OS version"`
+	From         string `json:"from,omitempty" jsonschema:"Bound on or after YYYY-MM-DD"`
+	To           string `json:"to,omitempty" jsonschema:"Bound on or before YYYY-MM-DD"`
+	Limit        int    `json:"limit,omitempty" jsonschema:"Page size, 1-200 (default 50)"`
+	Offset       int    `json:"offset,omitempty"`
+	Unregistered bool   `json:"unregistered,omitempty" jsonschema:"Only devices awaiting Apple Developer registration"`
+}
+
+type mcpEmptyInput struct{}
+
+type mcpSetProductWebhookInput struct {
+	Product string `json:"product" jsonschema:"Product ID or slug"`
+	Kind    string `json:"kind" jsonschema:"Notification channel kind: dingtalk or json"`
+	URL     string `json:"url,omitempty" jsonschema:"Webhook endpoint URL (http or https). Required on first setup; omit to keep the stored URL on update"`
+	Secret  string `json:"secret,omitempty" jsonschema:"Optional DingTalk signing secret (SEC...) or JSON HMAC secret. Omit to keep the stored secret on update"`
+}
+
+type mcpDeleteProductWebhookInput struct {
+	Product string `json:"product" jsonschema:"Product ID or slug"`
+	Confirm string `json:"confirm" jsonschema:"Repeat the product's exact ID (prd_...) as returned by aota_inspect_product, only after the user explicitly asked to remove the webhook"`
+}
+
+type mcpSetAdminWebhookInput struct {
+	Kind   string `json:"kind" jsonschema:"Notification channel kind: dingtalk or json"`
+	URL    string `json:"url,omitempty" jsonschema:"Webhook endpoint URL (http or https). Required on first setup; omit to keep the stored URL on update"`
+	Secret string `json:"secret,omitempty" jsonschema:"Optional DingTalk signing secret (SEC...) or JSON HMAC secret. Omit to keep the stored secret on update"`
+}
+
+type mcpDeleteAdminWebhookInput struct {
+	Confirm string `json:"confirm" jsonschema:"Must exactly equal \"admin-webhook\", only after the user explicitly asked to remove the global admin notification webhook"`
+}
+
+type mcpWebhookTestOutput struct {
+	Sent bool `json:"sent"`
 }
 
 const mcpInstructions = `AOTA distributes app builds. Find products with aota_list_products, then read one with aota_inspect_product.
@@ -157,6 +186,13 @@ When the build host can reach the office cache, the CLI publishes through it: th
 lan_only true, office networks can install it, and it becomes public by itself when the cache finishes uploading it
 to S3. Do not upload such a release again.
 Publishing, unpublishing, and deleting change what testers see; do them only when the user asks.
+Notification webhooks (DingTalk robot or generic JSON) can be configured and tested per product with
+aota_get_product_webhook, aota_set_product_webhook, aota_test_product_webhook, and aota_delete_product_webhook,
+and (with an admin token) globally for pending iOS UDID alerts with aota_get_admin_webhook, aota_set_admin_webhook,
+aota_test_admin_webhook, and aota_delete_admin_webhook. Webhook URLs and secrets are write-only and redacted to host/secret_set.
+For UDID intake, poll aota_list_events with type "device.pending" and a recent from/to window, then call
+aota_list_devices with unregistered=true to retrieve the pending records. This is the supported read-only
+discovery path for an agent such as Muse Bot; the server does not assume a vendor-specific push channel.
 Read the aota://skill resource for the complete operating rules.`
 
 const releaseWorkflowPrompt = `Publish a new build of the AOTA product %q%s.
@@ -190,14 +226,23 @@ func NewMCPServer(db *gorm.DB, cfg *config.Config, principal *middleware.Princip
 	mcp.AddTool(srv, &mcp.Tool{Name: "aota_update_product", Description: "Change a product's name, slug, description, or release retention. Omitted fields are kept.", Annotations: &mcp.ToolAnnotations{IdempotentHint: true}}, t.updateProduct)
 	mcp.AddTool(srv, &mcp.Tool{Name: "aota_update_variant", Description: "Change a variant's display name, minimum OS, visibility, or sort order. Omitted fields are kept.", Annotations: &mcp.ToolAnnotations{IdempotentHint: true}}, t.updateVariant)
 	mcp.AddTool(srv, &mcp.Tool{Name: "aota_update_release", Description: "Change a release's changelog, channel, or minimum OS. Omitted fields are kept; an empty string clears a field.", Annotations: &mcp.ToolAnnotations{IdempotentHint: true}}, t.updateRelease)
+	mcp.AddTool(srv, &mcp.Tool{Name: "aota_resign_release", Description: "Manually queue an iOS release for re-signing with the latest Ad Hoc provisioning profile (including newly registered devices). Uses the office cache for S3 builds unless no_lan_cache is true.", Annotations: &mcp.ToolAnnotations{IdempotentHint: true}}, t.resignRelease)
 	mcp.AddTool(srv, &mcp.Tool{Name: "aota_publish_product", Description: "Make the product's install page public; it lists published variants that have at least one release. Fails when no such variant exists. Call only after the user authorizes it.", Annotations: &mcp.ToolAnnotations{IdempotentHint: true}}, t.publish)
 	mcp.AddTool(srv, &mcp.Tool{Name: "aota_unpublish_product", Description: "Hide the product's install page from the public. Releases are kept.", Annotations: &mcp.ToolAnnotations{IdempotentHint: true}}, t.unpublish)
 	mcp.AddTool(srv, &mcp.Tool{Name: "aota_delete_product", Description: "Permanently delete a product with all variants, releases, and stored files. Irreversible: call only when the user explicitly asked, and pass the product ID again as confirm.", Annotations: destructive}, t.deleteProduct)
 	mcp.AddTool(srv, &mcp.Tool{Name: "aota_delete_variant", Description: "Permanently delete a variant with all its releases and stored files. Irreversible: call only when the user explicitly asked, and pass the variant ID again as confirm.", Annotations: destructive}, t.deleteVariant)
 	mcp.AddTool(srv, &mcp.Tool{Name: "aota_delete_release", Description: "Permanently delete one release and its stored file. Irreversible: call only when the user explicitly asked, and pass the release ID again as confirm.", Annotations: destructive}, t.deleteRelease)
+	mcp.AddTool(srv, &mcp.Tool{Name: "aota_get_product_webhook", Description: "Inspect a product's notification webhook status (DingTalk or JSON). URL tokens and secrets are never returned; only configured, kind, host, and secret_set.", Annotations: readOnly}, t.getProductWebhook)
+	mcp.AddTool(srv, &mcp.Tool{Name: "aota_set_product_webhook", Description: "Configure or update a product's DingTalk or JSON notification webhook for release announcements and tester iOS device notices. Omitting url or secret keeps the stored value.", Annotations: &mcp.ToolAnnotations{IdempotentHint: true}}, t.setProductWebhook)
+	mcp.AddTool(srv, &mcp.Tool{Name: "aota_test_product_webhook", Description: "Send a test notification to the product's configured webhook using the newest release of each published variant without moving the announcement cursor."}, t.testProductWebhook)
+	mcp.AddTool(srv, &mcp.Tool{Name: "aota_delete_product_webhook", Description: "Remove a product's notification webhook and its stored credentials. Call only when the user explicitly asked, and pass the product ID (prd_...) as confirm.", Annotations: destructive}, t.deleteProductWebhook)
 	if principal.Admin {
 		mcp.AddTool(srv, &mcp.Tool{Name: "aota_list_events", Description: "List distribution events (views, downloads, installs), newest first. Results include client IP and user agent.", Annotations: readOnly}, t.listEvents)
 		mcp.AddTool(srv, &mcp.Tool{Name: "aota_list_devices", Description: "List iOS devices that bound a UDID, newest first, with Apple registration status.", Annotations: readOnly}, t.listDevices)
+		mcp.AddTool(srv, &mcp.Tool{Name: "aota_get_admin_webhook", Description: "Inspect the global admin notification webhook used for pending iOS UDID registration alerts (DingTalk or JSON). URL tokens and secrets are redacted.", Annotations: readOnly}, t.getAdminWebhook)
+		mcp.AddTool(srv, &mcp.Tool{Name: "aota_set_admin_webhook", Description: "Configure or update the global admin DingTalk or JSON webhook for pending iOS UDID registration alerts. Omitting url or secret keeps the stored value.", Annotations: &mcp.ToolAnnotations{IdempotentHint: true}}, t.setAdminWebhook)
+		mcp.AddTool(srv, &mcp.Tool{Name: "aota_test_admin_webhook", Description: "Send a test pending-device alert to the configured global admin notification webhook."}, t.testAdminWebhook)
+		mcp.AddTool(srv, &mcp.Tool{Name: "aota_delete_admin_webhook", Description: "Remove the global admin notification webhook and its stored credentials. Call only when the user explicitly asked, and pass \"admin-webhook\" as confirm.", Annotations: destructive}, t.deleteAdminWebhook)
 	}
 	srv.AddResource(&mcp.Resource{URI: "aota://skill", Name: "aota-skill", Title: "AOTA Agent Skill", Description: "Operating rules for AOTA agents (SKILL.md)", MIMEType: "text/markdown"},
 		func(context.Context, *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
@@ -388,6 +433,28 @@ func (t *mcpProductTools) updateRelease(ctx context.Context, _ *mcp.CallToolRequ
 	return nil, releaseOutput(r), nil
 }
 
+type mcpResignReleaseInput struct {
+	Release    string `json:"release" jsonschema:"Release ID (rel_...) of the iOS build to re-sign"`
+	NoLANCache bool   `json:"no_lan_cache,omitempty" jsonschema:"Set true to re-sign directly on the server instead of queuing on the office LAN cache"`
+}
+
+func (t *mcpProductTools) resignRelease(ctx context.Context, _ *mcp.CallToolRequest, in mcpResignReleaseInput) (*mcp.CallToolResult, ManualResignResult, error) {
+	db := t.db.WithContext(ctx)
+	r, err := t.release(db, in.Release)
+	if err != nil {
+		return nil, ManualResignResult{}, err
+	}
+	v, err := t.variant(db, r.VariantID)
+	if err != nil {
+		return nil, ManualResignResult{}, err
+	}
+	res, err := triggerManualIOSResign(t.db, t.cfg, r, v, in.NoLANCache)
+	if err != nil {
+		return nil, ManualResignResult{}, err
+	}
+	return nil, res, nil
+}
+
 func (t *mcpProductTools) publish(ctx context.Context, _ *mcp.CallToolRequest, in mcpProductInput) (*mcp.CallToolResult, mcpProductReceipt, error) {
 	db := t.db.WithContext(ctx)
 	p, err := t.product(db, in.Product)
@@ -492,11 +559,99 @@ func (t *mcpProductTools) listDevices(ctx context.Context, _ *mcp.CallToolReques
 	if err != nil {
 		return nil, mcpListOutput{}, err
 	}
-	items, total, err := listIOSDevices(t.db.WithContext(ctx), deviceFilter{VariantID: in.VariantID, Query: in.Query, From: in.From, To: in.To}, limit, offset)
+	items, total, err := listIOSDevices(t.db.WithContext(ctx), deviceFilter{VariantID: in.VariantID, Query: in.Query, From: in.From, To: in.To, Unregistered: in.Unregistered}, limit, offset)
 	if err != nil {
 		return nil, mcpListOutput{}, err
 	}
 	return nil, mcpListOutput{Items: items, Total: total}, nil
+}
+
+func (t *mcpProductTools) getProductWebhook(ctx context.Context, _ *mcp.CallToolRequest, in mcpProductInput) (*mcp.CallToolResult, productWebhookView, error) {
+	db := t.db.WithContext(ctx)
+	p, err := t.product(db, in.Product)
+	if err != nil {
+		return nil, productWebhookView{}, err
+	}
+	view, err := getProductWebhook(db, p.ID)
+	if err != nil {
+		return nil, productWebhookView{}, err
+	}
+	return nil, view, nil
+}
+
+func (t *mcpProductTools) setProductWebhook(ctx context.Context, _ *mcp.CallToolRequest, in mcpSetProductWebhookInput) (*mcp.CallToolResult, productWebhookView, error) {
+	db := t.db.WithContext(ctx)
+	p, err := t.product(db, in.Product)
+	if err != nil {
+		return nil, productWebhookView{}, err
+	}
+	view, err := putProductWebhook(db, p.ID, in.Kind, in.URL, in.Secret)
+	if err != nil {
+		return nil, productWebhookView{}, err
+	}
+	return nil, view, nil
+}
+
+func (t *mcpProductTools) testProductWebhook(ctx context.Context, _ *mcp.CallToolRequest, in mcpProductInput) (*mcp.CallToolResult, mcpWebhookTestOutput, error) {
+	db := t.db.WithContext(ctx)
+	p, err := t.product(db, in.Product)
+	if err != nil {
+		return nil, mcpWebhookTestOutput{}, err
+	}
+	if err := testProductWebhook(ctx, db, t.cfg, p); err != nil {
+		return nil, mcpWebhookTestOutput{}, err
+	}
+	return nil, mcpWebhookTestOutput{Sent: true}, nil
+}
+
+func (t *mcpProductTools) deleteProductWebhook(ctx context.Context, _ *mcp.CallToolRequest, in mcpDeleteProductWebhookInput) (*mcp.CallToolResult, productWebhookView, error) {
+	db := t.db.WithContext(ctx)
+	p, err := t.product(db, in.Product)
+	if err != nil {
+		return nil, productWebhookView{}, err
+	}
+	if err := checkConfirm(p.ID, in.Confirm); err != nil {
+		return nil, productWebhookView{}, err
+	}
+	view, err := deleteProductWebhook(db, p.ID)
+	if err != nil {
+		return nil, productWebhookView{}, err
+	}
+	return nil, view, nil
+}
+
+func (t *mcpProductTools) getAdminWebhook(ctx context.Context, _ *mcp.CallToolRequest, _ mcpEmptyInput) (*mcp.CallToolResult, productWebhookView, error) {
+	view, err := getAdminWebhook(t.db.WithContext(ctx))
+	if err != nil {
+		return nil, productWebhookView{}, err
+	}
+	return nil, view, nil
+}
+
+func (t *mcpProductTools) setAdminWebhook(ctx context.Context, _ *mcp.CallToolRequest, in mcpSetAdminWebhookInput) (*mcp.CallToolResult, productWebhookView, error) {
+	view, err := putAdminWebhook(t.db.WithContext(ctx), in.Kind, in.URL, in.Secret)
+	if err != nil {
+		return nil, productWebhookView{}, err
+	}
+	return nil, view, nil
+}
+
+func (t *mcpProductTools) testAdminWebhook(ctx context.Context, _ *mcp.CallToolRequest, _ mcpEmptyInput) (*mcp.CallToolResult, mcpWebhookTestOutput, error) {
+	if err := testAdminWebhook(ctx, t.db.WithContext(ctx), t.cfg); err != nil {
+		return nil, mcpWebhookTestOutput{}, err
+	}
+	return nil, mcpWebhookTestOutput{Sent: true}, nil
+}
+
+func (t *mcpProductTools) deleteAdminWebhook(ctx context.Context, _ *mcp.CallToolRequest, in mcpDeleteAdminWebhookInput) (*mcp.CallToolResult, productWebhookView, error) {
+	if strings.TrimSpace(in.Confirm) != "admin-webhook" {
+		return nil, productWebhookView{}, errors.New(`confirm must exactly equal "admin-webhook"; ask the user before deleting`)
+	}
+	view, err := deleteAdminWebhook(t.db.WithContext(ctx))
+	if err != nil {
+		return nil, productWebhookView{}, err
+	}
+	return nil, view, nil
 }
 
 // product finds a product the caller may access. Inaccessible products are
