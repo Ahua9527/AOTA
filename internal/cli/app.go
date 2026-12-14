@@ -74,6 +74,7 @@ func (a *App) Run(ctx context.Context, rawArgs []string) int {
 		"variant": a.runVariant, "variants": a.runVariant, "release": a.runRelease, "releases": a.runRelease,
 		"device": a.runDevice, "devices": a.runDevice, "event": a.runEvent, "events": a.runEvent,
 		"settings": a.runSettings, "token": a.runToken, "tokens": a.runToken,
+		"webhook": a.runWebhook, "webhooks": a.runWebhook,
 		"skill":  func(_ context.Context, s []string) error { return a.runSkill(s) },
 		"update": a.runUpdate, "upgrade": a.runUpdate,
 	}
@@ -148,6 +149,7 @@ var subcmdValueFlags = map[string]bool{
 	"--s3-access-key": true, "--s3-secret-key": true, "--s3-public-url": true,
 	"--products": true, "--apple-key-id": true, "--apple-issuer-id": true, "--apple-team-id": true, "--apple-private-key-file": true,
 	"--idempotency-key": true, "--token-file": true, "--timeout": true, "--skill-target": true, "--skill-dir": true, "--repo": true,
+	"--webhook-url": true, "--webhook-url-file": true, "--secret": true, "--secret-file": true,
 }
 
 func (a *App) extractGlobalFlags(args []string) ([]string, error) {
@@ -287,7 +289,7 @@ func (a *App) printRootHelp() {
 	fmt.Fprint(a.Stdout, `aota - Agent-first multi-platform app distribution CLI
 Usage: aota <command> [subcommand] [flags]
 
-Commands: auth, doctor, product, variant, release, device, event, settings, token, skill, update, schema, version
+Commands: auth, doctor, product, variant, release, device, event, settings, token, webhook, skill, update, schema, version
 Global Flags: --json/-j, --server/--url, --token, --upload-server, --profile, --config, --quiet/-q, --help/-h
 Exit Codes: 0 OK, 1 general, 2 usage, 3 auth, 4 not found, 5 server/network, 6 partial
 `)

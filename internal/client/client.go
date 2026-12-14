@@ -589,3 +589,29 @@ func (c *Client) GetSettings(ctx context.Context) (*SystemSettings, error) {
 func (c *Client) UpdateSettings(ctx context.Context, in SystemSettingsUpdate) (*SystemSettings, error) {
 	return doReq[SystemSettings](c, ctx, http.MethodPut, "/admin/api/settings", nil, in)
 }
+
+func (c *Client) GetProductWebhook(ctx context.Context, productIDOrSlug string) (*WebhookConfig, error) {
+	return doReq[WebhookConfig](c, ctx, http.MethodGet, "/admin/api/products/"+url.PathEscape(productIDOrSlug)+"/webhook", nil, nil)
+}
+func (c *Client) SetProductWebhook(ctx context.Context, productIDOrSlug string, in WebhookInput) (*WebhookConfig, error) {
+	return doReq[WebhookConfig](c, ctx, http.MethodPut, "/admin/api/products/"+url.PathEscape(productIDOrSlug)+"/webhook", nil, in)
+}
+func (c *Client) DeleteProductWebhook(ctx context.Context, productIDOrSlug string) (*WebhookConfig, error) {
+	return doReq[WebhookConfig](c, ctx, http.MethodDelete, "/admin/api/products/"+url.PathEscape(productIDOrSlug)+"/webhook", nil, nil)
+}
+func (c *Client) TestProductWebhook(ctx context.Context, productIDOrSlug string) (*WebhookTestResult, error) {
+	return doReq[WebhookTestResult](c, ctx, http.MethodPost, "/admin/api/products/"+url.PathEscape(productIDOrSlug)+"/webhook/test", nil, nil)
+}
+
+func (c *Client) GetAdminWebhook(ctx context.Context) (*WebhookConfig, error) {
+	return doReq[WebhookConfig](c, ctx, http.MethodGet, "/admin/api/admin-webhook", nil, nil)
+}
+func (c *Client) SetAdminWebhook(ctx context.Context, in WebhookInput) (*WebhookConfig, error) {
+	return doReq[WebhookConfig](c, ctx, http.MethodPut, "/admin/api/admin-webhook", nil, in)
+}
+func (c *Client) DeleteAdminWebhook(ctx context.Context) (*WebhookConfig, error) {
+	return doReq[WebhookConfig](c, ctx, http.MethodDelete, "/admin/api/admin-webhook", nil, nil)
+}
+func (c *Client) TestAdminWebhook(ctx context.Context) (*WebhookTestResult, error) {
+	return doReq[WebhookTestResult](c, ctx, http.MethodPost, "/admin/api/admin-webhook/test", nil, nil)
+}
