@@ -17,15 +17,19 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"github.com/Ahua9527/AOTA/internal/config"
 	"github.com/Ahua9527/AOTA/internal/store"
 )
 
 const (
-	pendingDeviceCookie    = "aota_udid_pending"
-	registeredDeviceCookie = "aota_udid_device"
-	deviceRegistrationTTL  = 365 * 24 * time.Hour
+	pendingDeviceCookie       = "aota_udid_pending"
+	registeredDeviceCookie    = "aota_udid_device"
+	udidClaimParam            = "udid_claim"
+	deviceRegistrationTTL     = 365 * 24 * time.Hour
+	deviceSessionRefreshAfter = 30 * 24 * time.Hour
+	deviceClaimTTL            = 5 * time.Minute
 )
 
 var (
@@ -42,8 +46,85 @@ func deviceTokenHash(token string) string {
 }
 
 func setDeviceCookie(c *gin.Context, name, value string, age time.Duration) {
-	c.SetSameSite(http.SameSiteLaxMode)
-	c.SetCookie(name, value, int(age.Seconds()), "/", "", requestScheme(c.Request) == "https", true)
+	maxAge := int(age.Seconds())
+	expires := time.Now().Add(age).UTC()
+	if age <= 0 {
+		maxAge = -1
+		expires = time.Unix(1, 0).UTC()
+	}
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     name,
+		Value:    value,
+		Path:     "/",
+		Expires:  expires,
+		MaxAge:   maxAge,
+		Secure:   requestScheme(c.Request) == "https",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func saveDeviceSession(db *gorm.DB, tokenHash, deviceID string, createdAt, expiresAt time.Time) error {
+	sess := store.DeviceSession{
+		TokenHash: tokenHash,
+		DeviceID:  deviceID,
+		CreatedAt: createdAt,
+		ExpiresAt: expiresAt,
+	}
+	return db.Clauses(clause.OnConflict{DoNothing: true}).Create(&sess).Error
+}
+
+// ConsumeUDIDClaim exchanges the single-use udid_claim parameter from the iOS
+// Profile Service 301 redirect for a site-wide persistent aota_udid_device
+// cookie on a top-level browser navigation, then redirects to the clean URL
+// without udid_claim.
+func ConsumeUDIDClaim(db *gorm.DB) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		claim := c.Query(udidClaimParam)
+		if claim == "" {
+			c.Next()
+			return
+		}
+		c.Header("Cache-Control", "no-store")
+		c.Header("Referrer-Policy", "no-referrer")
+		if len(claim) == 64 {
+			now, qdb := time.Now(), db.WithContext(c.Request.Context())
+			var sessionToken string
+			err := qdb.Transaction(func(tx *gorm.DB) error {
+				var reg store.UDIDNonce
+				err := tx.Where("claim_token_hash = ? AND used = ? AND claim_used = ? AND claim_expires_at > ?", deviceTokenHash(claim), true, false, now).
+					Where("device_id IN (?)", tx.Model(&store.IOSDevice{}).Select("id")).
+					Take(&reg).Error
+				if err != nil {
+					return err
+				}
+				res := tx.Model(&store.UDIDNonce{}).
+					Where("nonce = ? AND claim_used = ?", reg.Nonce, false).
+					Update("claim_used", true)
+				if res.Error != nil || res.RowsAffected == 0 {
+					return res.Error
+				}
+				tok := randHexN(32)
+				if err := saveDeviceSession(tx, deviceTokenHash(tok), reg.DeviceID, now, now.Add(deviceRegistrationTTL)); err != nil {
+					return err
+				}
+				sessionToken = tok
+				return nil
+			})
+			if err == nil && sessionToken != "" {
+				setDeviceCookie(c, registeredDeviceCookie, sessionToken, deviceRegistrationTTL)
+				setDeviceCookie(c, pendingDeviceCookie, "", -time.Second)
+			}
+		}
+		q := c.Request.URL.Query()
+		q.Del(udidClaimParam)
+		target := "/" + strings.TrimLeft(c.Request.URL.Path, "/")
+		if encoded := q.Encode(); encoded != "" {
+			target += "?" + encoded
+		}
+		c.Redirect(http.StatusFound, target)
+		c.Abort()
+	}
 }
 
 func UDIDStatus(db *gorm.DB) gin.HandlerFunc {
@@ -51,44 +132,82 @@ func UDIDStatus(db *gorm.DB) gin.HandlerFunc {
 		c.Header("Cache-Control", "no-store")
 		qdb := db.WithContext(c.Request.Context())
 		variantID, appID := c.Query("variant"), c.Query("app")
-		var reg store.UDIDNonce
-		bound, now := false, time.Now()
-		for _, name := range []string{pendingDeviceCookie, registeredDeviceCookie} {
-			token, _ := c.Cookie(name)
-			if len(token) != 64 {
-				continue
-			}
-			q := qdb.Where("browser_token_hash = ? AND used = ? AND created_at > ?", deviceTokenHash(token), true, now.Add(-deviceRegistrationTTL)).
-				Where("device_id IN (?)", qdb.Model(&store.IOSDevice{}).Select("id"))
-			if name == pendingDeviceCookie {
-				q = q.Where("expires_at > ?", now)
-			}
-			err := q.Take(&reg).Error
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				continue
-			}
-			if err != nil {
+		deviceID, bound, now := "", false, time.Now()
+
+		if token, _ := c.Cookie(pendingDeviceCookie); len(token) == 64 {
+			var reg store.UDIDNonce
+			err := qdb.Where("browser_token_hash = ? AND used = ? AND created_at > ? AND expires_at > ?", deviceTokenHash(token), true, now.Add(-deviceRegistrationTTL), now).
+				Where("device_id IN (?)", qdb.Model(&store.IOSDevice{}).Select("id")).
+				Take(&reg).Error
+			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 				errJSON(c, http.StatusInternalServerError, "DB", "device lookup failed")
 				return
 			}
-			bound = true
-			if name == pendingDeviceCookie {
-				setDeviceCookie(c, registeredDeviceCookie, token, time.Until(reg.CreatedAt.Add(deviceRegistrationTTL)))
+			if err == nil {
+				bound, deviceID = true, reg.DeviceID
+				exp := reg.CreatedAt.Add(deviceRegistrationTTL)
+				if err := saveDeviceSession(qdb, deviceTokenHash(token), reg.DeviceID, reg.CreatedAt, exp); err != nil {
+					errJSON(c, http.StatusInternalServerError, "DB", "device session save failed")
+					return
+				}
+				setDeviceCookie(c, registeredDeviceCookie, token, time.Until(exp))
 				setDeviceCookie(c, pendingDeviceCookie, "", -time.Second)
 			}
-			break
 		}
+
+		if !bound {
+			if token, _ := c.Cookie(registeredDeviceCookie); len(token) == 64 {
+				hash := deviceTokenHash(token)
+				var sess store.DeviceSession
+				err := qdb.Where("token_hash = ? AND expires_at > ?", hash, now).
+					Where("device_id IN (?)", qdb.Model(&store.IOSDevice{}).Select("id")).
+					Take(&sess).Error
+				if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+					errJSON(c, http.StatusInternalServerError, "DB", "device lookup failed")
+					return
+				}
+				if err == nil {
+					bound, deviceID = true, sess.DeviceID
+					if sess.ExpiresAt.Before(now.Add(deviceRegistrationTTL - deviceSessionRefreshAfter)) {
+						nextExp := now.Add(deviceRegistrationTTL)
+						if qdb.Model(&store.DeviceSession{}).Where("token_hash = ?", hash).Update("expires_at", nextExp).Error == nil {
+							setDeviceCookie(c, registeredDeviceCookie, token, deviceRegistrationTTL)
+						}
+					}
+				} else {
+					// Backfill persistent cookies created before DeviceSession existed so
+					// they survive future deletions of the original product or variant.
+					var reg store.UDIDNonce
+					err := qdb.Where("browser_token_hash = ? AND used = ? AND created_at > ?", hash, true, now.Add(-deviceRegistrationTTL)).
+						Where("device_id IN (?)", qdb.Model(&store.IOSDevice{}).Select("id")).
+						Take(&reg).Error
+					if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+						errJSON(c, http.StatusInternalServerError, "DB", "device lookup failed")
+						return
+					}
+					if err == nil {
+						bound, deviceID = true, reg.DeviceID
+						exp := reg.CreatedAt.Add(deviceRegistrationTTL)
+						if exp.Before(now.Add(deviceRegistrationTTL - deviceSessionRefreshAfter)) {
+							exp = now.Add(deviceRegistrationTTL)
+							setDeviceCookie(c, registeredDeviceCookie, token, deviceRegistrationTTL)
+						}
+						_ = saveDeviceSession(qdb, hash, reg.DeviceID, reg.CreatedAt, exp)
+					}
+				}
+			}
+		}
+
 		if nonce := c.Query("nonce"); !bound && nonce != "" {
+			var reg store.UDIDNonce
 			err := qdb.Where("nonce = ? AND used = ? AND expires_at > ? AND (browser_token_hash = '' OR browser_token_hash IS NULL)", nonce, true, now).Take(&reg).Error
 			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 				errJSON(c, http.StatusInternalServerError, "DB", "device lookup failed")
 				return
 			}
-			bound = err == nil && (variantID == "" || reg.VariantID == variantID) && (appID == "" || reg.AppID == appID)
-		}
-		deviceID := ""
-		if bound {
-			deviceID = reg.DeviceID
+			if err == nil && (variantID == "" || reg.VariantID == variantID) && (appID == "" || reg.AppID == appID) {
+				bound, deviceID = true, reg.DeviceID
+			}
 		}
 		elig, err := releaseEligibility(qdb, variantID, c.Query("release"), deviceID)
 		if err != nil {
@@ -254,6 +373,7 @@ func UDIDCallback(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			c.String(http.StatusInternalServerError, "registration lookup failed")
 			return
 		}
+		var claimToken string
 		if !reg.Used {
 			body, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, 64<<10))
 			if err != nil {
@@ -279,7 +399,7 @@ func UDIDCallback(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 					return res.Error
 				}
 				var dev store.IOSDevice
-				err := tx.Where("ud_id = ?", info.UDID).Take(&dev).Error
+				err := tx.Where("LOWER(ud_id) = LOWER(?)", info.UDID).Take(&dev).Error
 				if errors.Is(err, gorm.ErrRecordNotFound) {
 					dev = store.IOSDevice{ID: "dev_" + randHexN(8), UDID: info.UDID, DeviceName: info.DeviceName, Model: info.Product, OSVersion: info.Version, VerifiedAt: &now, LastIP: c.ClientIP()}
 					if err := tx.Create(&dev).Error; err != nil {
@@ -312,14 +432,14 @@ func UDIDCallback(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 					}
 				}
 				if reg.VariantID != "" || reg.AppID != "" {
-					q := tx.Where("ud_id = ?", info.UDID)
+					q := tx.Where("LOWER(ud_id) = LOWER(?)", info.UDID)
 					if reg.VariantID != "" {
 						q = q.Where("variant_id = ?", reg.VariantID)
 					} else {
 						q = q.Where("app_id = ?", reg.AppID)
 					}
 					var b store.DeviceAppBinding
-					res := q.Attrs(store.DeviceAppBinding{ID: "bind_" + randHexN(8), UDID: info.UDID, DeviceID: dev.ID, AppID: reg.AppID, VariantID: reg.VariantID}).FirstOrCreate(&b)
+					res := q.Attrs(store.DeviceAppBinding{ID: "bind_" + randHexN(8), UDID: dev.UDID, DeviceID: dev.ID, AppID: reg.AppID, VariantID: reg.VariantID}).FirstOrCreate(&b)
 					if res.Error != nil {
 						return res.Error
 					}
@@ -331,7 +451,18 @@ func UDIDCallback(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 						}
 					}
 				}
-				return tx.Model(&reg).Update("device_id", dev.ID).Error
+				tok := randHexN(32)
+				claimExp := now.Add(deviceClaimTTL)
+				if err := tx.Model(&reg).Updates(map[string]any{
+					"device_id":        dev.ID,
+					"claim_token_hash": deviceTokenHash(tok),
+					"claim_expires_at": claimExp,
+					"claim_used":       false,
+				}).Error; err != nil {
+					return err
+				}
+				claimToken = tok
+				return nil
 			})
 			if err != nil {
 				c.String(http.StatusInternalServerError, "could not save device registration")
@@ -342,7 +473,7 @@ func UDIDCallback(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			}
 		}
 		primary := resolvePublicDomains(c, qdb, cfg).Primary
-		c.Header("Location", buildUDIDRedirectURL(qdb, primary, reg.VariantID, reg.AppID, reg.ReleaseID))
+		c.Header("Location", buildUDIDRedirectURL(qdb, primary, reg.VariantID, reg.AppID, reg.ReleaseID, claimToken))
 		c.Status(http.StatusMovedPermanently)
 		c.Writer.WriteHeaderNow()
 	}
@@ -365,18 +496,25 @@ func loadVariantContextByLegacyAppID(db *gorm.DB, appID string) (releaseVariantC
 	return releaseVariantContext{Variant: v, Product: p}, db.Where("id = ?", v.ProductID).First(&p).Error
 }
 
-func buildUDIDRedirectURL(db *gorm.DB, primary, variantID, appID, releaseID string) string {
+func buildUDIDRedirectURL(db *gorm.DB, primary, variantID, appID, releaseID, claimToken string) string {
 	if variantID != "" {
 		if ctx, err := loadVariantProductContext(db, variantID); err == nil {
 			q := url.Values{"udid_bound": {"1"}, "variant": {variantID}}
 			if releaseID != "" {
 				q.Set("r", releaseID)
 			}
+			if claimToken != "" {
+				q.Set(udidClaimParam, claimToken)
+			}
 			return primary + "/products/" + productPathKey(ctx.Product) + "?" + q.Encode()
 		}
 	}
 	if appID != "" {
-		return primary + "/apps/" + appID + "?udid_bound=1"
+		q := url.Values{"udid_bound": {"1"}}
+		if claimToken != "" {
+			q.Set(udidClaimParam, claimToken)
+		}
+		return primary + "/apps/" + appID + "?" + q.Encode()
 	}
 	return primary + "/?udid_bound=1"
 }

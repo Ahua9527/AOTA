@@ -58,7 +58,7 @@ func AutoMigrate(db *gorm.DB) error {
 	if err := db.AutoMigrate(
 		&Product{}, &Variant{}, &App{}, &Release{}, &AuthToken{},
 		&Event{}, &IOSDevice{}, &DeviceAppBinding{}, &SystemSettings{},
-		&UDIDNonce{}, &ProvisioningProfile{}, &AccessToken{}, &AccessTokenProduct{},
+		&UDIDNonce{}, &DeviceSession{}, &ProvisioningProfile{}, &AccessToken{}, &AccessTokenProduct{},
 		&SigningPolicy{}, &SigningSecret{}, &ProductWebhook{}, &AdminWebhook{}, &ShareLink{}, &ServerKey{}, &UploadSession{}, &UploadReceipt{}, &ObjectCleanup{},
 	); err != nil {
 		return err

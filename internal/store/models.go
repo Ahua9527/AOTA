@@ -245,16 +245,29 @@ type SystemSettings struct {
 }
 
 type UDIDNonce struct {
-	Nonce            string    `gorm:"primaryKey;size:64"`
-	AppID            string    `gorm:"size:64;index"`
-	VariantID        string    `gorm:"size:64;index" json:"variant_id"`
-	ReleaseID        string    `gorm:"size:64" json:"-"`
-	DeviceName       string    `gorm:"size:128" json:"-"` // typed on the install page; iOS no longer sends DEVICE_NAME
-	DeviceID         string    `gorm:"size:64;index" json:"-"`
-	BrowserTokenHash string    `gorm:"size:64;index;index:idx_nonces_token_used,priority:1" json:"-"`
-	CreatedAt        time.Time `gorm:"index:idx_nonces_token_used,priority:3,sort:desc" json:"created_at"`
-	ExpiresAt        time.Time `gorm:"index" json:"expires_at"`
-	Used             bool      `gorm:"default:false;index;index:idx_nonces_token_used,priority:2" json:"used"`
+	Nonce            string     `gorm:"primaryKey;size:64"`
+	AppID            string     `gorm:"size:64;index"`
+	VariantID        string     `gorm:"size:64;index" json:"variant_id"`
+	ReleaseID        string     `gorm:"size:64" json:"-"`
+	DeviceName       string     `gorm:"size:128" json:"-"` // typed on the install page; iOS no longer sends DEVICE_NAME
+	DeviceID         string     `gorm:"size:64;index" json:"-"`
+	BrowserTokenHash string     `gorm:"size:64;index;index:idx_nonces_token_used,priority:1" json:"-"`
+	ClaimTokenHash   string     `gorm:"size:64;index" json:"-"`
+	ClaimExpiresAt   *time.Time `json:"-"`
+	ClaimUsed        bool       `gorm:"default:false" json:"-"`
+	CreatedAt        time.Time  `gorm:"index:idx_nonces_token_used,priority:3,sort:desc" json:"created_at"`
+	ExpiresAt        time.Time  `gorm:"index" json:"expires_at"`
+	Used             bool       `gorm:"default:false;index;index:idx_nonces_token_used,priority:2" json:"used"`
+}
+
+// DeviceSession persists a site-wide browser-to-iOS-device cookie binding
+// independently of any product or variant, so deleting an earlier product or
+// variant never revokes a registered phone's browser cookie.
+type DeviceSession struct {
+	TokenHash string `gorm:"primaryKey;size:64"`
+	DeviceID  string `gorm:"index;size:64"`
+	CreatedAt time.Time
+	ExpiresAt time.Time `gorm:"index"`
 }
 
 type ProvisioningProfile struct {

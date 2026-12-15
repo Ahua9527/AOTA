@@ -18,7 +18,7 @@ type Phase = 'unbound' | 'profile' | 'waiting' | 'ready' | 'done'
 
 function buildUrl(overrides: Record<string, string | null> = {}, full = false): string {
   const url = new URL(window.location.href)
-  url.searchParams.delete('udid_bound'); url.searchParams.delete('variant')
+  url.searchParams.delete('udid_bound'); url.searchParams.delete('variant'); url.searchParams.delete('udid_claim')
   for (const [k, v] of Object.entries(overrides)) { if (!v) url.searchParams.delete(k); else url.searchParams.set(k, v) }
   return full ? url.toString() : `${url.pathname}${url.search}`
 }
@@ -111,6 +111,7 @@ export function MobilePage({
   const [probingLAN, setProbingLAN] = useState(false)
   const [usedLAN, setUsedLAN] = useState(false)
   const [officeOnly, setOfficeOnly] = useState(false)
+  const [skippedReg, setSkippedReg] = useState(false)
   const [deviceName, setDeviceName] = useState('')
   const label = deviceName.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '')
   const validLabel = label !== '' && [...label].length <= 128 && !/\p{Cc}/u.test(label)
@@ -125,6 +126,7 @@ export function MobilePage({
     setProbingLAN(false)
     setUsedLAN(false)
     setOfficeOnly(false)
+    setSkippedReg(false)
   }
   const progress = progressFor === build
 
@@ -139,11 +141,11 @@ export function MobilePage({
   useEffect(() => () => lanProbe.current?.abort(), [build])
 
   useEffect(() => {
-    if (!needsReg || expired || webview || phase === 'done' || udid.checking) return
+    if (!needsReg || skippedReg || expired || webview || phase === 'done' || udid.checking) return
     if (udid.eligibility === 'unavailable') setPhase('waiting')
     else if (udid.bound) setPhase('ready')
     else if (phase !== 'profile') setPhase('unbound')
-  }, [needsReg, expired, webview, udid.bound, udid.eligibility, udid.checking, phase])
+  }, [needsReg, skippedReg, expired, webview, udid.bound, udid.eligibility, udid.checking, phase])
 
   useEffect(() => {
     if (!needsReg || expired || webview || (phase !== 'profile' && phase !== 'waiting')) return
@@ -416,6 +418,23 @@ export function MobilePage({
       else if (phase === 'ready' && canInstall) void startDownload()
     }
 
+    function startDirectInstall() {
+      setSkippedReg(true)
+      setPhase('ready')
+      void startDownload()
+    }
+
+    function backToEnroll() {
+      lanProbe.current?.abort()
+      lanProbe.current = null
+      setProbingLAN(false)
+      setPreparedLAN(null)
+      setOfficeOnly(false)
+      setUsedLAN(false)
+      setSkippedReg(false)
+      setPhase('unbound')
+    }
+
     body = (
       <>
         <header className="m-top">
@@ -483,19 +502,32 @@ export function MobilePage({
               <span>{ctaLabel}</span>
             </button>
 
-            {usedLAN && isDone && !release.uploading ? (
-              <button type="button" className="sub-action" onClick={() => (isAndroid ? downloadAndroid() : installIOS())}>
-                {t('mobile.switchPublicRedownload')}
+            {isIOS && phase === 'unbound' && !checkingReg && canInstall ? (
+              <button type="button" className="sub-action" onClick={startDirectInstall}>
+                {t('mobile.alreadyRegisteredInstall')}
               </button>
-            ) : subLabel ? (
-              <button
-                type="button"
-                className="sub-action"
-                onClick={isAndroid ? () => setStarted(false) : () => (phase === 'done' ? setPhase('ready') : startProfile())}
-              >
-                {subLabel}
-              </button>
-            ) : null}
+            ) : (
+              <div className="sub-action-row">
+                {usedLAN && isDone && !release.uploading ? (
+                  <button type="button" className="sub-action" onClick={() => (isAndroid ? downloadAndroid() : installIOS())}>
+                    {t('mobile.switchPublicRedownload')}
+                  </button>
+                ) : subLabel ? (
+                  <button
+                    type="button"
+                    className="sub-action"
+                    onClick={isAndroid ? () => setStarted(false) : () => (phase === 'done' ? setPhase('ready') : startProfile())}
+                  >
+                    {subLabel}
+                  </button>
+                ) : null}
+                {isIOS && skippedReg && (phase === 'ready' || phase === 'done') ? (
+                  <button type="button" className="sub-action" onClick={backToEnroll}>
+                    {t('mobile.cannotInstallEnroll')}
+                  </button>
+                ) : null}
+              </div>
+            )}
           </div>
         </section>
 

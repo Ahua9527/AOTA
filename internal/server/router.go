@@ -75,7 +75,7 @@ func RegisterRoutes(g *gin.Engine, db *gorm.DB, cfg *config.Config) {
 	}
 
 	g.GET("/apps/:appID", handlers.LegacyAppRedirect(db))
-	g.GET("/products/:productID", spaOrProxy(cfg.Server.DevProxyFront, web.Front(), true))
+	g.GET("/products/:productID", handlers.ConsumeUDIDClaim(db), spaOrProxy(cfg.Server.DevProxyFront, web.Front(), true))
 	g.GET("/api/apps/:appID", handlers.AppDetailJSON(db, cfg))
 	g.GET("/api/products/:productID", handlers.ProductDetailJSON(db, cfg))
 	g.GET("/api/products/slug/:slug", handlers.ProductDetailJSON(db, cfg))

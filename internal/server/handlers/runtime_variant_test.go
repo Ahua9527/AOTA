@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -340,4 +341,236 @@ func TestUDIDStatusScopesUsedNonceToVariant(t *testing.T) {
 
 	assertStatus(variant.ID, true)
 	assertStatus(otherVariant.ID, false)
+}
+
+func TestUDIDClaimPersistsAcrossContainersAndProductDeletion(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db := openRuntimeTestDB(t)
+	cfg := config.Default()
+	cfg.Server.PrimaryDomain = "https://ota.example.com"
+	product, variant, release := seedRuntimeVariantFixture(t, db, "ios")
+	secondProduct := store.Product{ID: "prd_runtime_second_claim", Slug: "second-claim", Name: "Second Claim", Published: true}
+	secondVariant := store.Variant{ID: "var_runtime_second_claim", ProductID: secondProduct.ID, Platform: "ios", Identifier: "com.example.second.claim", InstallerType: "ipa", Published: true}
+	secondRelease := store.Release{ID: "rel_runtime_second_claim", VariantID: secondVariant.ID, Version: "2.0.0", Build: 1, StoragePath: release.StoragePath, FileExt: ".ipa"}
+	for _, rec := range []any{&secondProduct, &secondVariant, &secondRelease} {
+		if err := db.Create(rec).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, profile := range []store.ProvisioningProfile{
+		{ID: "prof_claim_1", ReleaseID: release.ID, ProfileType: "ad-hoc", ProvisionedDevices: `["ABC-123"]`, ExpirationDate: time.Now().Add(24 * time.Hour)},
+		{ID: "prof_claim_2", ReleaseID: secondRelease.ID, ProfileType: "ad-hoc", ProvisionedDevices: `["ABC-123"]`, ExpirationDate: time.Now().Add(24 * time.Hour)},
+	} {
+		if err := db.Create(&profile).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	r := gin.New()
+	r.GET("/udid/profile.mobileconfig", UDIDProfile(db, cfg))
+	r.POST("/udid/callback", UDIDCallback(db, cfg))
+	r.GET("/udid/status", UDIDStatus(db))
+	r.GET("/products/:productID", ConsumeUDIDClaim(db), func(c *gin.Context) { c.String(http.StatusOK, "spa") })
+
+	doReq := func(method, target, body string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, strings.NewReader(body))
+		req.Header.Set("X-Forwarded-Proto", "https")
+		for _, ck := range cookies {
+			req.AddCookie(ck)
+		}
+		rr := httptest.NewRecorder()
+		r.ServeHTTP(rr, req)
+		return rr
+	}
+
+	// 1. Start enrollment (cookie left in an isolated container and NOT sent to Safari).
+	rr := doReq(http.MethodGet, "/udid/profile.mobileconfig?variant="+variant.ID+"&release="+release.ID+"&name=My%20iPhone", "")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("profile status=%d", rr.Code)
+	}
+	var reg store.UDIDNonce
+	if err := db.Where("variant_id = ?", variant.ID).Take(&reg).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. iOS Settings posts UDID to /udid/callback -> 301 carries a single-use udid_claim.
+	body := `<?xml version="1.0"?><plist><dict><key>UDID</key><string>ABC-123</string><key>PRODUCT</key><string>iPhone17,1</string><key>VERSION</key><string>18.2</string></dict></plist>`
+	cb := doReq(http.MethodPost, "/udid/callback?nonce="+reg.Nonce, body)
+	if cb.Code != http.StatusMovedPermanently {
+		t.Fatalf("callback status=%d", cb.Code)
+	}
+	loc, err := url.Parse(cb.Header().Get("Location"))
+	if err != nil {
+		t.Fatalf("parse location: %v", err)
+	}
+	claim := loc.Query().Get(udidClaimParam)
+	if len(claim) != 64 || claim == reg.Nonce {
+		t.Fatalf("expected independent 64-hex udid_claim in redirect, got %q", claim)
+	}
+
+	// 3. Replaying /udid/callback MUST NOT emit udid_claim.
+	replay := doReq(http.MethodPost, "/udid/callback?nonce="+reg.Nonce, body)
+	if replay.Code != http.StatusMovedPermanently {
+		t.Fatalf("replay status=%d", replay.Code)
+	}
+	if rloc, err := url.Parse(replay.Header().Get("Location")); err != nil || rloc.Query().Get(udidClaimParam) != "" {
+		t.Fatalf("replayed callback must not emit udid_claim: %s", replay.Header().Get("Location"))
+	}
+
+	// 4. Safari opens the 301 URL with NO prior cookies -> receives lasting aota_udid_device cookie and strips udid_claim.
+	claimRR := doReq(http.MethodGet, loc.RequestURI(), "")
+	if claimRR.Code != http.StatusFound {
+		t.Fatalf("claim status=%d, want 302", claimRR.Code)
+	}
+	cleanLoc, err := url.Parse(claimRR.Header().Get("Location"))
+	if err != nil || cleanLoc.Path != "/products/"+product.Slug || cleanLoc.Query().Get(udidClaimParam) != "" || cleanLoc.Query().Get("r") != release.ID {
+		t.Fatalf("unexpected clean redirect: %q", claimRR.Header().Get("Location"))
+	}
+	if claimRR.Header().Get("Referrer-Policy") != "no-referrer" || claimRR.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("missing privacy headers on claim redirect: %v", claimRR.Header())
+	}
+	var deviceCookie *http.Cookie
+	for _, ck := range claimRR.Result().Cookies() {
+		if ck.Name == registeredDeviceCookie {
+			deviceCookie = ck
+		}
+	}
+	if deviceCookie == nil || len(deviceCookie.Value) != 64 || !deviceCookie.HttpOnly || !deviceCookie.Secure || deviceCookie.MaxAge < 364*86400 || deviceCookie.Expires.IsZero() {
+		t.Fatalf("expected lasting site cookie with Max-Age and Expires, got %+v", deviceCookie)
+	}
+
+	// 5. Reusing udid_claim a second time MUST NOT issue a cookie.
+	reuseRR := doReq(http.MethodGet, loc.RequestURI(), "")
+	if reuseRR.Code != http.StatusFound || len(reuseRR.Result().Cookies()) != 0 {
+		t.Fatalf("reused claim must not issue cookies: status=%d cookies=%v", reuseRR.Code, reuseRR.Result().Cookies())
+	}
+
+	// 6. New product recognizes the phone via aota_udid_device.
+	st1 := doReq(http.MethodGet, "/udid/status?variant="+secondVariant.ID+"&release="+secondRelease.ID, "", deviceCookie)
+	if st1.Code != http.StatusOK || !strings.Contains(st1.Body.String(), `"bound":true`) || !strings.Contains(st1.Body.String(), `"eligibility":"eligible"`) {
+		t.Fatalf("second product status before delete: %d %s", st1.Code, st1.Body.String())
+	}
+
+	// 7. Deleting the original product deletes its udid_nonces, yet DeviceSession keeps aota_udid_device valid.
+	if err := deleteProductCascade(db, product); err != nil {
+		t.Fatalf("delete original product: %v", err)
+	}
+	var nonceCount int64
+	db.Model(&store.UDIDNonce{}).Where("variant_id = ?", variant.ID).Count(&nonceCount)
+	if nonceCount != 0 {
+		t.Fatalf("expected original variant nonces deleted, got %d", nonceCount)
+	}
+	st2 := doReq(http.MethodGet, "/udid/status?variant="+secondVariant.ID+"&release="+secondRelease.ID, "", deviceCookie)
+	if st2.Code != http.StatusOK || !strings.Contains(st2.Body.String(), `"bound":true`) || !strings.Contains(st2.Body.String(), `"eligibility":"eligible"`) {
+		t.Fatalf("second product status after deleting original product: %d %s", st2.Code, st2.Body.String())
+	}
+}
+
+func TestUDIDLegacyCookieBackfillsSessionAndRenews(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db := openRuntimeTestDB(t)
+	product, variant, release := seedRuntimeVariantFixture(t, db, "ios")
+	secondProduct := store.Product{ID: "prd_legacy_second", Slug: "legacy-second", Name: "Legacy Second", Published: true}
+	secondVariant := store.Variant{ID: "var_legacy_second", ProductID: secondProduct.ID, Platform: "ios", Identifier: "com.example.legacy.second", InstallerType: "ipa", Published: true}
+	secondRelease := store.Release{ID: "rel_legacy_second", VariantID: secondVariant.ID, Version: "1.0.0", Build: 1, StoragePath: release.StoragePath, FileExt: ".ipa"}
+	dev := store.IOSDevice{ID: "dev_legacy", UDID: "00008140-LEGACY0001", DeviceName: "Legacy Phone", AppleRegistered: true}
+	token := strings.Repeat("a", 64)
+	oldTime := time.Now().Add(-60 * 24 * time.Hour)
+	legacyNonce := store.UDIDNonce{
+		Nonce:            "nonce_legacy",
+		VariantID:        variant.ID,
+		DeviceID:         dev.ID,
+		BrowserTokenHash: deviceTokenHash(token),
+		Used:             true,
+		CreatedAt:        oldTime,
+		ExpiresAt:        oldTime.Add(10 * time.Minute),
+	}
+	for _, rec := range []any{
+		&secondProduct, &secondVariant, &secondRelease, &dev, &legacyNonce,
+		&store.ProvisioningProfile{ID: "prof_legacy_2", ReleaseID: secondRelease.ID, ProfileType: "ad-hoc", ProvisionedDevices: `["00008140-LEGACY0001"]`, ExpirationDate: time.Now().Add(24 * time.Hour)},
+	} {
+		if err := db.Create(rec).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	r := gin.New()
+	r.GET("/udid/status", UDIDStatus(db))
+	req := httptest.NewRequest(http.MethodGet, "/udid/status?variant="+secondVariant.ID+"&release="+secondRelease.ID, nil)
+	req.Header.Set("X-Forwarded-Proto", "https")
+	req.AddCookie(&http.Cookie{Name: registeredDeviceCookie, Value: token})
+	rr := httptest.NewRecorder()
+	r.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"bound":true`) || !strings.Contains(rr.Body.String(), `"eligibility":"eligible"`) {
+		t.Fatalf("legacy status: %d %s", rr.Code, rr.Body.String())
+	}
+	// Backfilled cookie (>30 days old) must be refreshed and persisted in device_sessions.
+	if cookies := rr.Result().Cookies(); len(cookies) != 1 || cookies[0].Name != registeredDeviceCookie || cookies[0].MaxAge < 364*86400 {
+		t.Fatalf("expected refreshed cookie on backfill, got %v", cookies)
+	}
+	var sess store.DeviceSession
+	if err := db.Where("token_hash = ?", deviceTokenHash(token)).Take(&sess).Error; err != nil || sess.DeviceID != dev.ID {
+		t.Fatalf("expected backfilled device session: %v %+v", err, sess)
+	}
+
+	// Deleting the original product must not invalidate the backfilled session.
+	if err := deleteProductCascade(db, product); err != nil {
+		t.Fatal(err)
+	}
+	// Backdate session expiry past refresh threshold to exercise sliding renewal.
+	if err := db.Model(&store.DeviceSession{}).Where("token_hash = ?", sess.TokenHash).Update("expires_at", time.Now().Add(300*24*time.Hour)).Error; err != nil {
+		t.Fatal(err)
+	}
+	req2 := httptest.NewRequest(http.MethodGet, "/udid/status?variant="+secondVariant.ID+"&release="+secondRelease.ID, nil)
+	req2.Header.Set("X-Forwarded-Proto", "https")
+	req2.AddCookie(&http.Cookie{Name: registeredDeviceCookie, Value: token})
+	rr2 := httptest.NewRecorder()
+	r.ServeHTTP(rr2, req2)
+	if rr2.Code != http.StatusOK || !strings.Contains(rr2.Body.String(), `"bound":true`) || !strings.Contains(rr2.Body.String(), `"eligibility":"eligible"`) {
+		t.Fatalf("status after delete: %d %s", rr2.Code, rr2.Body.String())
+	}
+	if cookies := rr2.Result().Cookies(); len(cookies) != 1 || cookies[0].Name != registeredDeviceCookie || cookies[0].MaxAge < 364*86400 {
+		t.Fatalf("expected sliding cookie refresh, got %v", cookies)
+	}
+}
+
+func TestUDIDCallbackMatchesCaseInsensitiveExistingDevice(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db := openRuntimeTestDB(t)
+	cfg := config.Default()
+	cfg.Server.PrimaryDomain = "https://ota.example.com"
+	_, variant, release := seedRuntimeVariantFixture(t, db, "ios")
+	existing := store.IOSDevice{ID: "dev_lower", UDID: "00008140-001122334455aabb", DeviceName: "Manual Phone", AppleRegistered: true, AppleDeviceID: "APPLE123"}
+	if err := db.Create(&existing).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	r := gin.New()
+	r.GET("/udid/profile.mobileconfig", UDIDProfile(db, cfg))
+	r.POST("/udid/callback", UDIDCallback(db, cfg))
+
+	rr := httptest.NewRecorder()
+	r.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/udid/profile.mobileconfig?variant="+variant.ID+"&release="+release.ID+"&name=NewName", nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("profile status=%d", rr.Code)
+	}
+	var reg store.UDIDNonce
+	if err := db.Where("variant_id = ?", variant.ID).Take(&reg).Error; err != nil {
+		t.Fatal(err)
+	}
+	body := `<plist><dict><key>UDID</key><string>00008140-001122334455AABB</string><key>PRODUCT</key><string>iPhone17,1</string><key>VERSION</key><string>18.2</string></dict></plist>`
+	cb := httptest.NewRecorder()
+	r.ServeHTTP(cb, httptest.NewRequest(http.MethodPost, "/udid/callback?nonce="+reg.Nonce, strings.NewReader(body)))
+	if cb.Code != http.StatusMovedPermanently {
+		t.Fatalf("callback status=%d", cb.Code)
+	}
+	var count int64
+	db.Model(&store.IOSDevice{}).Count(&count)
+	if count != 1 {
+		t.Fatalf("expected 1 device (case-insensitive match), got %d", count)
+	}
+	var updated store.IOSDevice
+	if err := db.First(&updated, "id = ?", existing.ID).Error; err != nil || !updated.AppleRegistered || updated.DeviceName != "Manual Phone" {
+		t.Fatalf("existing device altered unexpectedly: %+v %v", updated, err)
+	}
 }

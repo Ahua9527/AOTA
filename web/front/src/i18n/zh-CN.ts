@@ -137,6 +137,8 @@ const zhCN = {
     redownload: '重新下载安装包',
     redownloadProfile: '重新下载描述文件',
     retryInstall: '重新发起安装',
+    alreadyRegisteredInstall: '已登记过此设备？直接安装',
+    cannotInstallEnroll: '无法安装？登记此设备',
     switchPublicRedownload: '切换至公网线路重新下载',
     latestPill: '最新 v{{version}} →',
     shareAria: '分享与二维码',

@@ -137,6 +137,8 @@ const en = {
     redownload: 'Download package again',
     redownloadProfile: 'Download profile again',
     retryInstall: 'Retry installation',
+    alreadyRegisteredInstall: 'Already registered? Install directly',
+    cannotInstallEnroll: 'Can’t install? Register device',
     switchPublicRedownload: 'Download via public route instead',
     latestPill: 'Latest v{{version}} →',
     shareAria: 'Share and QR code',
