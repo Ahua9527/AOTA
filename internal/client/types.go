@@ -3,6 +3,8 @@ package client
 import (
 	"encoding/json"
 	"time"
+
+	"github.com/Ahua9527/AOTA/internal/issuereport"
 )
 
 type apiEnvelope struct {
@@ -317,4 +319,21 @@ type WebhookInput struct {
 
 type WebhookTestResult struct {
 	Sent bool `json:"sent"`
+}
+
+type DetectedIssueItem struct {
+	Issue             issuereport.Record `json:"issue"`
+	GitHubRepo        string             `json:"github_repo"`
+	GitHubNewIssueURL string             `json:"github_new_issue_url"`
+}
+
+type DetectedIssueListData struct {
+	Items      []DetectedIssueItem `json:"items"`
+	Total      int64               `json:"total"`
+	GitHubRepo string              `json:"github_repo"`
+}
+
+type DetectedIssueDetail struct {
+	Issue issuereport.Record `json:"issue"`
+	Draft issuereport.Draft  `json:"draft"`
 }

@@ -161,6 +161,9 @@ func RegisterRoutes(g *gin.Engine, db *gorm.DB, cfg *config.Config) {
 	member.POST("/uploads/:uploadID/complete", handlers.CompleteDirectUpload(db, cfg))
 	member.GET("/uploads/:uploadID", handlers.GetDirectUpload(db, cfg))
 	member.GET("/upload-receipts", handlers.GetUploadReceipt(db, cfg))
+	member.GET("/detected-issues", handlers.AdminListDetectedIssues(db, cfg))
+	member.GET("/detected-issues/:issueID", handlers.AdminGetDetectedIssue(db, cfg))
+	member.POST("/detected-issues/:issueID/status", handlers.AdminUpdateDetectedIssueStatus(db, cfg))
 
 	// Configured admin tokens only.
 	admin := g.Group("/admin")

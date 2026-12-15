@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Ahua9527/AOTA/internal/client"
+	"github.com/Ahua9527/AOTA/internal/issuereport"
 )
 
 type ReleaseManifest struct {
@@ -113,6 +115,10 @@ func (a *App) runReleaseResign(ctx context.Context, args []string) error {
 	if err != nil || timeout <= 0 {
 		return &UsageError{Code: "INVALID_FLAGS", Message: "invalid --timeout duration (example: 2m, 90s)"}
 	}
+	a.beginIssueWatch(issuereport.OperationResign)
+	a.noteIssueContext("release_id", releaseID)
+	a.noteIssueContext("variant_id", vID)
+	a.noteIssueContext("product", pRef)
 	c, _, err := a.newClient(true)
 	if err != nil {
 		return err
@@ -337,6 +343,9 @@ func (a *App) runReleaseParse(ctx context.Context, args []string) error {
 	detected := DetectArtifact(pos[0])
 	out := map[string]any{"file": pos[0], "size_bytes": st.Size(), "detected": detected}
 	if ext := DetectFileExt(pos[0]); !*localOnly && (ext == ".ipa" || ext == ".apk") {
+		a.beginIssueWatch(issuereport.OperationUpload)
+		a.noteIssueContext("file_ext", ext)
+		a.noteIssueContext("stage", "parse")
 		c, _, err := a.newClient(true)
 		if err != nil {
 			return err
@@ -428,6 +437,14 @@ func (a *App) runReleaseUpload(ctx context.Context, args []string) error {
 	if targetVID == "" && prodRef == "" {
 		return &UsageError{Code: "MISSING_TARGET", Message: "specify either --variant <variant-id> or --product <id|slug>"}
 	}
+	a.beginIssueWatch(issuereport.OperationUpload)
+	a.noteIssueContext("product", prodRef)
+	a.noteIssueContext("variant_id", targetVID)
+	a.noteIssueContext("platform", spec.Platform)
+	a.noteIssueContext("arch", spec.Arch)
+	a.noteIssueContext("installer_type", spec.InstallerType)
+	a.noteIssueContext("file_ext", DetectFileExt(pos[0]))
+	a.noteIssueContext("version", spec.Version)
 	c, conf, err := a.newClient(true)
 	if err != nil {
 		return err
@@ -470,6 +487,13 @@ func (a *App) runReleaseUpload(ctx context.Context, args []string) error {
 		} else {
 			targetVID, variantCreated = v.ID, true
 		}
+		if a.issueCtx != nil {
+			a.issueCtx.ProductID = detail.Product.ID
+		}
+	}
+	if a.issueCtx != nil && targetVID != "" {
+		a.issueCtx.VariantID = targetVID
+		a.noteIssueContext("variant_id", targetVID)
 	}
 	if meta.dryRun {
 		return a.outputUploadDryRun(spec, prodRef, "existing", targetVID)
@@ -660,6 +684,9 @@ func (a *App) runReleasePublish(ctx context.Context, args []string) error {
 	if effProd == "" {
 		return &UsageError{Code: "MISSING_PRODUCT", Message: "--product <id|slug> is required"}
 	}
+	a.beginIssueWatch(issuereport.OperationPublish)
+	a.noteIssueContext("product", effProd)
+	a.noteIssueContext("version", effVer)
 	sharedNotes, err := loadChangelog(effNotes, effNotesFile)
 	if err != nil {
 		return err
@@ -929,6 +956,41 @@ func (a *App) runReleasePublish(ctx context.Context, args []string) error {
 	}
 	pageURL := res.Server + "/products/" + product.Slug
 	summary := map[string]any{"product": product, "product_created": productCreated, "product_published": product.Published, "page_url": pageURL, "total": len(results), "succeeded": succeeded, "failed": failed, "results": results}
+	var retErr error
+	if failed > 0 && succeeded > 0 {
+		retErr = &PartialError{Code: "PARTIAL_PUBLISH", Message: fmt.Sprintf("%d of %d artifacts failed to upload", failed, len(results))}
+	} else if failed > 0 {
+		retErr = &client.APIError{StatusCode: 500, Code: "PUBLISH_FAILED", Message: fmt.Sprintf("all %d artifacts failed to upload", failed)}
+	} else {
+		retErr = publishErr
+	}
+	if retErr != nil {
+		if a.issueCtx != nil {
+			a.issueCtx.ProductID = product.ID
+		}
+		a.noteIssueContext("uploaded", fmt.Sprintf("%d/%d", succeeded, len(results)))
+		var failedItems []string
+		for _, r := range results {
+			if !r.Success && r.Error != "" {
+				failedItems = append(failedItems, fmt.Sprintf("%s/%s (%s): %s", r.Platform, valueOrDash(r.Arch), valueOrDash(r.InstallerType), r.Error))
+			}
+		}
+		if len(failedItems) > 0 {
+			a.noteIssueContext("failed_items", strings.Join(failedItems, "; "))
+		}
+		code, statusCode, exitCode := "ERROR", 0, client.ExitGeneral
+		var apiErr *client.APIError
+		var partialErr *PartialError
+		switch {
+		case errors.As(retErr, &partialErr):
+			code, exitCode = firstNonEmpty(partialErr.Code, "PARTIAL_FAILURE"), client.ExitPartial
+		case errors.As(retErr, &apiErr):
+			code, statusCode, exitCode = apiErr.Code, apiErr.StatusCode, apiErr.ExitCode()
+		}
+		if fb := a.detectAndRecordCLIIssue(code, retErr.Error(), statusCode, exitCode, false); fb != nil {
+			summary["issue_report"] = fb
+		}
+	}
 	if a.Global.JSON {
 		a.writeJSONResult(failed == 0 && publishErr == nil, summary)
 	} else {
@@ -949,13 +1011,7 @@ func (a *App) runReleasePublish(ctx context.Context, args []string) error {
 			fmt.Fprintln(a.Stdout, "\n"+lanOnlyNote)
 		}
 	}
-	if failed > 0 && succeeded > 0 {
-		return &PartialError{Code: "PARTIAL_PUBLISH", Message: fmt.Sprintf("%d of %d artifacts failed to upload", failed, len(results))}
-	}
-	if failed > 0 {
-		return &client.APIError{StatusCode: 500, Code: "PUBLISH_FAILED", Message: fmt.Sprintf("all %d artifacts failed to upload", failed)}
-	}
-	return publishErr
+	return retErr
 }
 
 func applySharedReleaseDefaults(s *ArtifactSpec, version string, build int64, channel, minOS, changelog string) {

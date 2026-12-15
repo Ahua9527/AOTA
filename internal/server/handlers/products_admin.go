@@ -17,6 +17,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 
+	"github.com/Ahua9527/AOTA/internal/issuereport"
 	s3client "github.com/Ahua9527/AOTA/internal/s3"
 	"github.com/Ahua9527/AOTA/internal/server/middleware"
 	"github.com/Ahua9527/AOTA/internal/store"
@@ -331,6 +332,14 @@ func AdminCreateProduct(db *gorm.DB) gin.HandlerFunc {
 		}
 		p, err := createAdminProduct(db, input, input.Published == nil || *input.Published, middleware.PrincipalFrom(c).TokenID)
 		if err != nil {
+			recordServerDetectedIssue(db, nil, detectedIssueInput{
+				Source:       "api",
+				Operation:    issuereport.OperationProductCreate,
+				Code:         "DB",
+				Message:      err.Error(),
+				StatusCode:   http.StatusInternalServerError,
+				OwnerTokenID: middleware.PrincipalFrom(c).TokenID,
+			})
 			errJSON(c, http.StatusInternalServerError, "DB", err.Error())
 			return
 		}
@@ -413,6 +422,22 @@ func AdminUpdateProduct(db *gorm.DB) gin.HandlerFunc {
 			return
 		}
 		if err := updateProductFields(db, &p, input); err != nil {
+			var ie inputError
+			if !errors.As(err, &ie) {
+				op := issuereport.OperationProductCreate
+				if input.Published != nil {
+					op = issuereport.OperationPublish
+				}
+				recordServerDetectedIssue(db, nil, detectedIssueInput{
+					Source:       "api",
+					Operation:    op,
+					Code:         "DB",
+					Message:      err.Error(),
+					StatusCode:   http.StatusInternalServerError,
+					ProductID:    p.ID,
+					OwnerTokenID: middleware.PrincipalFrom(c).TokenID,
+				})
+			}
 			writeInputOrDBError(c, err)
 			return
 		}
@@ -439,6 +464,16 @@ func AdminCreateVariant(db *gorm.DB) gin.HandlerFunc {
 			return e
 		})
 		if err != nil {
+			recordServerDetectedIssue(db, nil, detectedIssueInput{
+				Source:       "api",
+				Operation:    issuereport.OperationVariantCreate,
+				Code:         "DB",
+				Message:      err.Error(),
+				StatusCode:   http.StatusInternalServerError,
+				ProductID:    p.ID,
+				OwnerTokenID: middleware.PrincipalFrom(c).TokenID,
+				Context:      map[string]string{"platform": strings.ToLower(strings.TrimSpace(input.Platform))},
+			})
 			errJSON(c, http.StatusInternalServerError, "DB", err.Error())
 			return
 		}

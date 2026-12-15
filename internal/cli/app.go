@@ -29,6 +29,12 @@ type App struct {
 	// Test hooks for `aota update` (nil in production).
 	updateExecPath    string
 	updateSkillRunner func(ctx context.Context, exePath, target, dir string) ([]string, error)
+
+	// Automatic issue detection state and test hooks for `aota issue`.
+	rawArgs            []string
+	issueCtx           *cliIssueContext
+	issueGitHubAPIBase string
+	issueGHRunner      func(ctx context.Context, args []string, stdin string) (string, error)
 }
 
 type UsageError struct{ Code, Message string }
@@ -48,6 +54,8 @@ func Execute(version, commit string) int {
 }
 
 func (a *App) Run(ctx context.Context, rawArgs []string) int {
+	a.rawArgs = append([]string(nil), rawArgs...)
+	a.issueCtx = nil
 	rest, err := a.extractGlobalFlags(rawArgs)
 	if err != nil {
 		return a.handleError(err)
@@ -75,6 +83,7 @@ func (a *App) Run(ctx context.Context, rawArgs []string) int {
 		"device": a.runDevice, "devices": a.runDevice, "event": a.runEvent, "events": a.runEvent,
 		"settings": a.runSettings, "token": a.runToken, "tokens": a.runToken,
 		"webhook": a.runWebhook, "webhooks": a.runWebhook,
+		"issue": a.runIssue, "issues": a.runIssue,
 		"skill":  func(_ context.Context, s []string) error { return a.runSkill(s) },
 		"update": a.runUpdate, "upgrade": a.runUpdate,
 	}
@@ -150,6 +159,8 @@ var subcmdValueFlags = map[string]bool{
 	"--products": true, "--apple-key-id": true, "--apple-issuer-id": true, "--apple-team-id": true, "--apple-private-key-file": true,
 	"--idempotency-key": true, "--token-file": true, "--timeout": true, "--skill-target": true, "--skill-dir": true, "--repo": true,
 	"--webhook-url": true, "--webhook-url-file": true, "--secret": true, "--secret-file": true,
+	"--status": true, "--title": true, "--note": true, "--labels": true, "--method": true,
+	"--github-token-file": true, "--operation": true, "--summary": true, "--details": true,
 }
 
 func (a *App) extractGlobalFlags(args []string) ([]string, error) {
@@ -263,7 +274,7 @@ func (a *App) writeJSONResult(ok bool, data any) {
 }
 
 func (a *App) handleError(err error) int {
-	code, exitCode, msg := "ERROR", client.ExitGeneral, err.Error()
+	code, exitCode, msg, statusCode, isUsage := "ERROR", client.ExitGeneral, err.Error(), 0, false
 	var apiErr *client.APIError
 	var usageErr *UsageError
 	var partialErr *PartialError
@@ -271,14 +282,23 @@ func (a *App) handleError(err error) int {
 	case errors.As(err, &partialErr):
 		code, exitCode, msg = firstNonEmpty(partialErr.Code, "PARTIAL_FAILURE"), client.ExitPartial, partialErr.Message
 	case errors.As(err, &usageErr):
-		code, exitCode, msg = firstNonEmpty(usageErr.Code, "INVALID_USAGE"), client.ExitUsage, usageErr.Message
+		code, exitCode, msg, isUsage = firstNonEmpty(usageErr.Code, "INVALID_USAGE"), client.ExitUsage, usageErr.Message, true
 	case errors.As(err, &apiErr):
-		code, exitCode, msg = apiErr.Code, apiErr.ExitCode(), apiErr.Message
+		code, exitCode, msg, statusCode = apiErr.Code, apiErr.ExitCode(), apiErr.Message, apiErr.StatusCode
 	}
+	fb := a.detectAndRecordCLIIssue(code, msg, statusCode, exitCode, isUsage)
 	if a.Global.JSON {
-		writeIndentedJSON(a.Stderr, map[string]any{"ok": false, "error": map[string]any{"code": code, "message": msg, "exit_code": exitCode}})
+		env := map[string]any{"ok": false, "error": map[string]any{"code": code, "message": msg, "exit_code": exitCode}}
+		if fb != nil {
+			env["issue_report"] = fb
+		}
+		writeIndentedJSON(a.Stderr, env)
 	} else {
 		fmt.Fprintf(a.Stderr, "Error [%s]: %s\n", code, msg)
+		if fb != nil {
+			fmt.Fprintf(a.Stderr, "\n[AOTA Issue Detected: %s]\nAsk the user if they want to report this sanitized issue to GitHub (%s):\n  Preview: %s\n  Report:  %s\n",
+				fb.IssueID, fb.GitHubRepo, fb.PreviewCommand, fb.ReportCommand)
+		}
 	}
 	return exitCode
 }
@@ -289,7 +309,7 @@ func (a *App) printRootHelp() {
 	fmt.Fprint(a.Stdout, `aota - Agent-first multi-platform app distribution CLI
 Usage: aota <command> [subcommand] [flags]
 
-Commands: auth, doctor, product, variant, release, device, event, settings, token, webhook, skill, update, schema, version
+Commands: auth, doctor, product, variant, release, device, event, settings, token, webhook, issue, skill, update, schema, version
 Global Flags: --json/-j, --server/--url, --token, --upload-server, --profile, --config, --quiet/-q, --help/-h
 Exit Codes: 0 OK, 1 general, 2 usage, 3 auth, 4 not found, 5 server/network, 6 partial
 `)
