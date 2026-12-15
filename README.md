@@ -48,7 +48,7 @@
 | Area | Upstream Fenfa | AOTA |
 | :--- | :--- | :--- |
 | **Publishing** | Web upload with upload tokens | Standalone `aota` CLI (`aota release publish --json`), direct multipart S3 uploads, crash-safe idempotent upload receipts (`--idempotency-key`), and LAN-first publishing through the office cache |
-| **AI Agents & Automation** | — | One-shot Agent onboarding (`install.sh` / `install.ps1` + Skill), remote Streamable HTTP MCP (`/mcp` with `aota_*` tools and `aota://skill`), and machine-readable `aota schema` |
+| **AI Agents & Automation** | — | One-shot Agent onboarding (`install.sh` / `install.ps1` + Skill), remote Streamable HTTP MCP (`/mcp` with `aota_*` tools and `aota://skill`), automatic upload/publish/product issue detection with user-confirmed GitHub issue reporting (`aota issue` / `aota_report_issue`), and machine-readable `aota schema` |
 | **Access & Permissions** | Global admin and upload tokens | Admin tokens plus per-person tokens (`ffp_...`) scoped to assigned/created products across Web, CLI, REST, and MCP, plus password-protected and expiring share-link install pages |
 | **Signing & Auto iOS Re-signing** | Manual signing before upload | Server-side iOS Ad Hoc signing, Android APK signing, macOS signing & Apple notarization, plus automatic background iOS re-signing whenever new test devices are registered with Apple |
 | **Office LAN Acceleration** | Direct download or S3/R2 | Shared office LAN cache (`aota-server cache`) with instant office installs (`lan_only: true`), automatic office-IP split routing, private S3 fallback, and cache-offloaded iOS re-signing |

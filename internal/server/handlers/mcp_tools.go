@@ -14,6 +14,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/Ahua9527/AOTA/internal/config"
+	"github.com/Ahua9527/AOTA/internal/issuereport"
 	"github.com/Ahua9527/AOTA/internal/server/middleware"
 	"github.com/Ahua9527/AOTA/internal/store"
 	"github.com/Ahua9527/AOTA/skills"
@@ -83,8 +84,10 @@ type mcpInspectVariant struct {
 }
 
 type mcpInspectOutput struct {
-	Product  mcpProductReceipt   `json:"product"`
-	Variants []mcpInspectVariant `json:"variants"`
+	Product         mcpProductReceipt      `json:"product"`
+	Variants        []mcpInspectVariant    `json:"variants"`
+	DetectedIssues  []mcpDetectedIssueItem `json:"detected_issues,omitempty"`
+	IssueReportHint string                 `json:"issue_report_hint,omitempty"`
 }
 
 type mcpListProductsInput struct {
@@ -193,6 +196,11 @@ aota_test_admin_webhook, and aota_delete_admin_webhook. Webhook URLs and secrets
 For UDID intake, poll aota_list_events with type "device.pending" and a recent from/to window, then call
 aota_list_devices with unregistered=true to retrieve the pending records. This is the supported read-only
 discovery path for an agent such as Muse Bot; the server does not assume a vendor-specific push channel.
+Automatic issue detection: when product creation, variant setup, upload, publishing, or re-signing hits an
+operational problem, AOTA attaches sanitized issue feedback ([AOTA_DETECTED_ISSUE] or detected_issues on
+aota_inspect_product) and records it for aota_list_detected_issues / aota_prepare_issue_report. Explain the
+problem to the user and ask whether they want to report it to GitHub Issues. Never call aota_report_issue or
+"aota issue report --yes" without explicit user approval; if the user declines, call aota_dismiss_detected_issue.
 Read the aota://skill resource for the complete operating rules.`
 
 const releaseWorkflowPrompt = `Publish a new build of the AOTA product %q%s.
@@ -204,6 +212,8 @@ const releaseWorkflowPrompt = `Publish a new build of the AOTA product %q%s.
 4. Call aota_inspect_product and confirm every variant has the expected version and build.
    A release with lan_only true is still uploading from the office cache; tell the user that only office networks
    can download it for now, and do not upload it again.
+   If any step returns an auto-detected issue ([AOTA_DETECTED_ISSUE], CLI issue_report, or detected_issues), explain
+   the failure and ask the user whether they want to report it to GitHub Issues before submitting.
 5. Ask the user before calling aota_publish_product; report the page URL it returns.`
 
 // mcpCreateMu serializes find-or-create so concurrent calls cannot create
@@ -236,6 +246,7 @@ func NewMCPServer(db *gorm.DB, cfg *config.Config, principal *middleware.Princip
 	mcp.AddTool(srv, &mcp.Tool{Name: "aota_set_product_webhook", Description: "Configure or update a product's DingTalk or JSON notification webhook for release announcements and tester iOS device notices. Omitting url or secret keeps the stored value.", Annotations: &mcp.ToolAnnotations{IdempotentHint: true}}, t.setProductWebhook)
 	mcp.AddTool(srv, &mcp.Tool{Name: "aota_test_product_webhook", Description: "Send a test notification to the product's configured webhook using the newest release of each published variant without moving the announcement cursor."}, t.testProductWebhook)
 	mcp.AddTool(srv, &mcp.Tool{Name: "aota_delete_product_webhook", Description: "Remove a product's notification webhook and its stored credentials. Call only when the user explicitly asked, and pass the product ID (prd_...) as confirm.", Annotations: destructive}, t.deleteProductWebhook)
+	t.registerIssueTools(srv, readOnly)
 	if principal.Admin {
 		mcp.AddTool(srv, &mcp.Tool{Name: "aota_list_events", Description: "List distribution events (views, downloads, installs), newest first. Results include client IP and user agent.", Annotations: readOnly}, t.listEvents)
 		mcp.AddTool(srv, &mcp.Tool{Name: "aota_list_devices", Description: "List iOS devices that bound a UDID, newest first, with Apple registration status.", Annotations: readOnly}, t.listDevices)
@@ -376,6 +387,20 @@ func (t *mcpProductTools) inspect(ctx context.Context, _ *mcp.CallToolRequest, i
 			item.Releases = append(item.Releases, rel)
 		}
 		out.Variants = append(out.Variants, item)
+	}
+	if openIssues, _, listErr := listDetectedIssuesForPrincipal(db, t.cfg, t.principal, detectedIssueFilter{
+		ProductID: p.ID,
+		Status:    issuereport.StatusOpen,
+		Limit:     10,
+	}); listErr == nil && len(openIssues) > 0 {
+		out.DetectedIssues = make([]mcpDetectedIssueItem, 0, len(openIssues))
+		for _, rec := range openIssues {
+			out.DetectedIssues = append(out.DetectedIssues, t.detectedIssueItem(rec))
+		}
+		out.IssueReportHint = fmt.Sprintf(
+			"Detected %d open issue(s) for this product (for example a failed upload, signing, or publish error). Explain the issue(s) to the user and ask whether they want to report them to GitHub (%s) via aota_report_issue / `aota issue report` / github_new_issue_url, or dismiss via aota_dismiss_detected_issue. Never report without explicit user approval.",
+			len(openIssues), t.cfg.GetGitHubIssueRepo(),
+		)
 	}
 	return nil, out, nil
 }

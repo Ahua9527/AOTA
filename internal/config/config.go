@@ -31,6 +31,12 @@ type Config struct {
 		// SecretKey encrypts signing material in the database. It is read
 		// only from AOTA_SECRET_KEY so it never lands in config files or /data.
 		SecretKey []byte `json:"-"`
+		// GitHubIssueRepo is the target GitHub repository ("owner/repo") for
+		// auto-detected issue reports (default: "Ahua9527/AOTA").
+		GitHubIssueRepo string `json:"-"`
+		// GitHubToken is an optional GitHub PAT read only from AOTA_GITHUB_TOKEN
+		// so MCP aota_report_issue can create issues directly after user approval.
+		GitHubToken string `json:"-"`
 	} `json:"server"`
 	Auth struct {
 		AdminTokens []string `json:"admin_tokens"`
@@ -113,6 +119,8 @@ func applyEnv(c *Config) error {
 		{"AOTA_ORGANIZATION", &c.Server.Organization},
 		{"AOTA_BUNDLE_ID_PREFIX", &c.Server.BundleIDPrefix},
 		{"AOTA_LAN_CACHE_ORIGIN", &c.Server.LANCache.Origin},
+		{"AOTA_GITHUB_ISSUE_REPO", &c.Server.GitHubIssueRepo},
+		{"AOTA_GITHUB_TOKEN", &c.Server.GitHubToken},
 	} {
 		if v := strings.TrimSpace(os.Getenv(pair.key)); v != "" {
 			*pair.dst = v
@@ -227,4 +235,11 @@ func (c *Config) GetBundleIDPrefix() string {
 		return c.Server.BundleIDPrefix
 	}
 	return "com.aota.profile"
+}
+
+func (c *Config) GetGitHubIssueRepo() string {
+	if r := strings.Trim(strings.TrimSpace(c.Server.GitHubIssueRepo), "/"); r != "" {
+		return r
+	}
+	return "Ahua9527/AOTA"
 }

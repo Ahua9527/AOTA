@@ -334,3 +334,30 @@ type SigningSecret struct {
 	Ciphertext []byte    `json:"-"`
 	UpdatedAt  time.Time `json:"updated_at"`
 }
+
+// DetectedIssue records a sanitized operational failure discovered during
+// product creation, variant setup, upload, publication, or re-signing so Agents
+// can surface it and ask the user whether to report it to GitHub Issues.
+type DetectedIssue struct {
+	ID             string    `gorm:"primaryKey;size:64" json:"id"`
+	Fingerprint    string    `gorm:"index;size:64" json:"fingerprint"`
+	Source         string    `gorm:"size:16;index" json:"source"`
+	Operation      string    `gorm:"size:32;index" json:"operation"`
+	Category       string    `gorm:"size:32" json:"category"`
+	Severity       string    `gorm:"size:16" json:"severity"`
+	ErrorCode      string    `gorm:"size:64" json:"error_code"`
+	ErrorMessage   string    `gorm:"type:text" json:"error_message"`
+	Summary        string    `gorm:"size:255" json:"summary"`
+	SuggestedTitle string    `gorm:"size:255" json:"suggested_title"`
+	Labels         string    `gorm:"size:255" json:"labels"`
+	ProductID      string    `gorm:"size:64;index" json:"product_id"`
+	VariantID      string    `gorm:"size:64;index" json:"variant_id"`
+	ReleaseID      string    `gorm:"size:64" json:"release_id"`
+	OwnerTokenID   string    `gorm:"size:64;index" json:"-"`
+	ContextJSON    string    `gorm:"type:text" json:"context_json"`
+	Occurrences    int       `gorm:"default:1" json:"occurrences"`
+	Status         string    `gorm:"size:16;index;default:open" json:"status"`
+	ReportedURL    string    `gorm:"size:512" json:"reported_url"`
+	FirstSeenAt    time.Time `json:"first_seen_at"`
+	LastSeenAt     time.Time `gorm:"index" json:"last_seen_at"`
+}

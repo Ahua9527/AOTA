@@ -51,7 +51,7 @@ type uploadParams struct {
 	Receipt *store.UploadReceipt
 }
 
-func parseUploadFormTarget(c *gin.Context, db *gorm.DB) (uploadTarget, *multipart.FileHeader, string, bool) {
+func parseUploadFormTarget(c *gin.Context, db *gorm.DB, cfg *config.Config) (uploadTarget, *multipart.FileHeader, string, bool) {
 	vid := strings.TrimSpace(c.PostForm("variant_id"))
 	if vid == "" {
 		errJSON(c, http.StatusBadRequest, "BAD_REQUEST", "missing variant_id")
@@ -73,6 +73,10 @@ func parseUploadFormTarget(c *gin.Context, db *gorm.DB) (uploadTarget, *multipar
 	}
 	ext := detectFileExt(file.Filename)
 	if !isAllowedVariantFileExt(target.Variant.Platform, ext) {
+		recordUploadFailureIssue(c, db, cfg, http.StatusBadRequest, "BAD_REQUEST", "file extension mismatch", target.Product.ID, target.Variant.ID, "", map[string]string{
+			"platform": target.Variant.Platform,
+			"file_ext": ext,
+		})
 		errJSON(c, http.StatusBadRequest, "BAD_REQUEST", "file extension mismatch")
 		return uploadTarget{}, nil, "", false
 	}
@@ -151,7 +155,7 @@ func smartUploadFilename(original, version, ext string) string {
 
 func Upload(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		target, file, _, ok := parseUploadFormTarget(c, db)
+		target, file, _, ok := parseUploadFormTarget(c, db, cfg)
 		if !ok {
 			return
 		}
@@ -168,7 +172,7 @@ func Upload(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 
 func SmartUpload(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		target, file, ext, ok := parseUploadFormTarget(c, db)
+		target, file, ext, ok := parseUploadFormTarget(c, db, cfg)
 		if !ok {
 			return
 		}
@@ -179,6 +183,7 @@ func SmartUpload(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 		}
 		origTmp, err := os.CreateTemp("", "smart-orig-*"+ext)
 		if err != nil {
+			recordUploadFailureIssue(c, db, cfg, http.StatusInternalServerError, "IO", err.Error(), target.Product.ID, target.Variant.ID, "", map[string]string{"platform": target.Variant.Platform, "file_ext": ext, "smart_upload": "true"})
 			errJSON(c, http.StatusInternalServerError, "IO", err.Error())
 			return
 		}
@@ -187,6 +192,7 @@ func SmartUpload(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 		src, err := file.Open()
 		if err != nil {
 			origTmp.Close()
+			recordUploadFailureIssue(c, db, cfg, http.StatusBadRequest, "BAD_FILE", err.Error(), target.Product.ID, target.Variant.ID, "", map[string]string{"platform": target.Variant.Platform, "file_ext": ext, "smart_upload": "true"})
 			errJSON(c, http.StatusBadRequest, "BAD_FILE", err.Error())
 			return
 		}
@@ -196,12 +202,14 @@ func SmartUpload(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			copyErr = cerr
 		}
 		if copyErr != nil {
+			recordUploadFailureIssue(c, db, cfg, http.StatusInternalServerError, "IO", copyErr.Error(), target.Product.ID, target.Variant.ID, "", map[string]string{"platform": target.Variant.Platform, "file_ext": ext, "smart_upload": "true"})
 			errJSON(c, http.StatusInternalServerError, "IO", copyErr.Error())
 			return
 		}
 
 		parsed, err := parsePackage(ext, origPath, file.Filename, file.Size)
 		if err != nil {
+			recordUploadFailureIssue(c, db, cfg, http.StatusBadRequest, "PARSE_ERROR", err.Error(), target.Product.ID, target.Variant.ID, "", map[string]string{"platform": target.Variant.Platform, "file_ext": ext, "smart_upload": "true"})
 			errJSON(c, http.StatusBadRequest, "PARSE_ERROR", err.Error())
 			return
 		}
@@ -329,6 +337,11 @@ func doUpload(c *gin.Context, db *gorm.DB, cfg *config.Config, file *multipart.F
 		return
 	}
 	if fail != nil {
+		recordUploadFailureIssue(c, db, cfg, fail.Status, fail.Code, fail.Message, p.ProductID, p.VariantID, release.ID, map[string]string{
+			"platform": p.Platform,
+			"file_ext": ext,
+			"version":  p.Version,
+		})
 		errJSON(c, fail.Status, fail.Code, fail.Message)
 		return
 	}

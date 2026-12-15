@@ -615,3 +615,25 @@ func (c *Client) DeleteAdminWebhook(ctx context.Context) (*WebhookConfig, error)
 func (c *Client) TestAdminWebhook(ctx context.Context) (*WebhookTestResult, error) {
 	return doReq[WebhookTestResult](c, ctx, http.MethodPost, "/admin/api/admin-webhook/test", nil, nil)
 }
+
+type ListDetectedIssuesOptions struct {
+	Product, Operation, Status string
+	Limit                      int
+}
+
+func (c *Client) ListDetectedIssues(ctx context.Context, o ListDetectedIssuesOptions) (*DetectedIssueListData, error) {
+	return doReq[DetectedIssueListData](c, ctx, http.MethodGet, "/admin/api/detected-issues",
+		buildQuery("product", o.Product, "operation", o.Operation, "status", o.Status, "limit", intStr(o.Limit)), nil)
+}
+
+func (c *Client) GetDetectedIssue(ctx context.Context, issueID string) (*DetectedIssueDetail, error) {
+	return doReq[DetectedIssueDetail](c, ctx, http.MethodGet, "/admin/api/detected-issues/"+url.PathEscape(issueID), nil, nil)
+}
+
+func (c *Client) UpdateDetectedIssueStatus(ctx context.Context, issueID, status, reportedURL string) (*DetectedIssueDetail, error) {
+	body := map[string]any{"status": status}
+	if strings.TrimSpace(reportedURL) != "" {
+		body["reported_url"] = strings.TrimSpace(reportedURL)
+	}
+	return doReq[DetectedIssueDetail](c, ctx, http.MethodPost, "/admin/api/detected-issues/"+url.PathEscape(issueID)+"/status", nil, body)
+}

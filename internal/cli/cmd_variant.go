@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/Ahua9527/AOTA/internal/client"
+	"github.com/Ahua9527/AOTA/internal/issuereport"
 )
 
 func (a *App) runVariant(ctx context.Context, args []string) error {
@@ -106,6 +107,11 @@ func (a *App) runVariantCreate(ctx context.Context, args []string, idempotent bo
 	if in.Platform = NormalizePlatform(rawPlat); in.Platform == "" {
 		return &UsageError{Code: "INVALID_PLATFORM", Message: "--platform must be one of: ios, android, macos, windows, linux"}
 	}
+	a.beginIssueWatch(issuereport.OperationVariantCreate)
+	a.noteIssueContext("product", pos[0])
+	a.noteIssueContext("platform", in.Platform)
+	a.noteIssueContext("arch", in.Arch)
+	a.noteIssueContext("installer_type", in.InstallerType)
 	c, _, err := a.newClient(true)
 	if err != nil {
 		return err

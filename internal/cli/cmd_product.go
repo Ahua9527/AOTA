@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/Ahua9527/AOTA/internal/client"
+	"github.com/Ahua9527/AOTA/internal/issuereport"
 )
 
 func (a *App) confirmDelete(args []string, name, usage string, del func(*client.Client, string) error) error {
@@ -143,6 +144,8 @@ func (a *App) runProductCreate(ctx context.Context, args []string) error {
 	if strings.TrimSpace(*name) == "" {
 		return &UsageError{Code: "MISSING_NAME", Message: "--name is required"}
 	}
+	a.beginIssueWatch(issuereport.OperationProductCreate)
+	a.noteIssueContext("product_slug", strings.TrimSpace(*slug))
 	c, res, err := a.newClient(true)
 	if err != nil {
 		return err
@@ -194,6 +197,10 @@ func (a *App) runProductUpdate(ctx context.Context, args []string) error {
 	if in.Name == "" && in.Slug == "" && in.Description == nil && in.Published == nil {
 		return &UsageError{Code: "NO_UPDATES", Message: "specify at least one field to update (--name, --slug, --description, --published)"}
 	}
+	if published.set && published.value {
+		a.beginIssueWatch(issuereport.OperationPublish)
+		a.noteIssueContext("product", pos[0])
+	}
 	c, res, err := a.newClient(true)
 	if err != nil {
 		return err
@@ -220,6 +227,10 @@ func (a *App) runProductSetPublished(ctx context.Context, args []string, publish
 	}
 	if len(pos) != 1 {
 		return &UsageError{Code: "INVALID_ARGS", Message: fmt.Sprintf("usage: aota product %s <id|slug>", verb)}
+	}
+	if published {
+		a.beginIssueWatch(issuereport.OperationPublish)
+		a.noteIssueContext("product", pos[0])
 	}
 	c, res, err := a.newClient(true)
 	if err != nil {

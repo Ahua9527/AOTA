@@ -19,6 +19,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/Ahua9527/AOTA/internal/config"
+	"github.com/Ahua9527/AOTA/internal/issuereport"
 	s3client "github.com/Ahua9527/AOTA/internal/s3"
 	"github.com/Ahua9527/AOTA/internal/server/middleware"
 	"github.com/Ahua9527/AOTA/internal/store"
@@ -303,6 +304,19 @@ func recordResign(db *gorm.DB, cfg *config.Config, rel store.Release, err error)
 	if err != nil {
 		log.Printf("[resign] release %s: %v", rel.ID, err)
 		ev.Type, ev.Extra = "resign_failed", err.Error()
+		var v store.Variant
+		_ = db.Select("product_id").Where("id = ?", rel.VariantID).First(&v).Error
+		recordServerDetectedIssue(db, cfg, detectedIssueInput{
+			Source:     "api",
+			Operation:  issuereport.OperationResign,
+			Code:       "SIGNING_FAILED",
+			Message:    err.Error(),
+			StatusCode: http.StatusUnprocessableEntity,
+			ProductID:  v.ProductID,
+			VariantID:  rel.VariantID,
+			ReleaseID:  rel.ID,
+			Context:    map[string]string{"version": rel.Version},
+		})
 	}
 	_ = db.Create(&ev).Error
 	if devs := takeResignNotifyDevices(rel.ID); err == nil && len(devs) > 0 {
