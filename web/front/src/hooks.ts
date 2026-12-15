@@ -65,8 +65,8 @@ export function useUdidStatus(variantID: string, releaseID: string) {
   useEffect(() => {
     if (variantID) {
       const url = new URL(window.location.href)
-      if (url.searchParams.get('udid_bound') === '1') {
-        url.searchParams.delete('udid_bound'); url.searchParams.delete('variant')
+      if (url.searchParams.get('udid_bound') === '1' || url.searchParams.has('udid_claim')) {
+        url.searchParams.delete('udid_bound'); url.searchParams.delete('variant'); url.searchParams.delete('udid_claim')
         window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`)
       }
     }

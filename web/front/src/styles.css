@@ -475,6 +475,13 @@ select:focus, select:focus-visible { outline: none; }
 .cta--done, .cta--done:hover { background: var(--ready); color: #ffffff; box-shadow: 0 10px 24px -8px rgba(19, 128, 75, 0.35); opacity: 1 !important; cursor: default; }
 .cta--wide { width: 100%; }
 
+.sub-action-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 2px 8px;
+}
+.sub-action-row:empty { display: none; }
 .sub-action {
   min-height: 32px;
   padding: 0 12px;
@@ -1073,6 +1080,7 @@ select:focus, select:focus-visible { outline: none; }
   .m-page--tablet .m-hero { align-items: flex-start; text-align: left; padding-block: 18px; overflow-y: auto; }
   .m-page--tablet .m-meta-row { justify-content: flex-start; }
   .m-page--tablet .m-action-area { align-items: flex-start; max-width: 300px; }
+  .m-page--tablet .sub-action-row { justify-content: flex-start; }
   .m-page--tablet .stepper { margin-inline: 0; }
   .m-page--tablet .m-foot { justify-content: flex-start; }
   .sheet--vaul { max-width: 480px; border-radius: 26px 26px 0 0; padding: 14px 24px calc(26px + env(safe-area-inset-bottom)); }
