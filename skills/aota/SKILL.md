@@ -89,7 +89,7 @@ Always inspect live schemas instead of guessing flags or payloads:
 
 - **Verify active credentials before operating**: Run `aota auth status --json` or `aota doctor --json`.
 - **Personal token (`ffp_...`)**: Sees and fully controls only its assigned products and products it creates (unassigned products return `not found`). Works across MCP, CLI, REST API, and `/admin`.
-- **Admin token**: Required for system settings, global admin UDID notification webhook (`webhook * --admin`, `aota_*_admin_webhook`), bound iOS devices (`device *`, `aota_list_devices`), distribution events (`event *`, `aota_list_events`), install telemetry & traces (`telemetry funnel|issues|trace`), Apple Developer registration, and personal token management (`token *`). Never print a secret returned by `aota token create` except once to the person it belongs to.
+- **Admin token**: Required for system settings, global admin UDID notification webhook (`webhook * --admin`, `aota_*_admin_webhook`), bound iOS devices (`device *`, `aota_list_devices`), distribution events (`event *`, `aota_list_events`), install telemetry & traces (`telemetry funnel|issues|delivery|trace`), Apple Developer registration, and personal token management (`token *`). Never print a secret returned by `aota token create` except once to the person it belongs to.
 
 To discover new UDID submissions, poll `aota_list_events` with `type: "device.pending"` and then read the matching pending records with `aota_list_devices` and `unregistered: true`. The CLI equivalent is `aota device list --unregistered`. This polling contract works with Muse Bot without depending on a vendor-specific push channel.
 

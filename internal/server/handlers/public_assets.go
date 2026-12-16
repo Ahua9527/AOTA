@@ -182,8 +182,16 @@ func Download(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 		if devID == "" && sid != "" {
 			devID = resolveDeviceIDBySession(db, sid)
 		}
+		settings, _ := getCachedSettings(db)
+		availSources := availableDownloadSources(cfg, settings, rel)
+		storageState := releaseStorageState(cfg, rel)
 		recordDownload := func(channel string) {
-			extra := encodeExtraJSON(map[string]any{"channel": channel, "sha256": rel.SHA256})
+			extra := encodeExtraJSON(map[string]any{
+				"channel":           channel,
+				"available_sources": availSources,
+				"storage_state":     storageState,
+				"sha256":            rel.SHA256,
+			})
 			_ = db.Transaction(func(tx *gorm.DB) error {
 				// Raw SQL on purpose: it skips the cache-invalidation callbacks, so a
 				// download does not flush every cached page. Cached download counts
@@ -199,11 +207,14 @@ func Download(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			recordTelemetryEvent(db, store.Event{
 				Type: "download.failed", ProductID: productID, AppID: rel.AppID, VariantID: rel.VariantID, ReleaseID: rel.ID,
 				SessionID: sid, DeviceID: devID, Status: "failed", ErrorCode: code, IP: c.ClientIP(), UA: c.Request.UserAgent(),
+				Extra: encodeExtraJSON(map[string]any{
+					"available_sources": availSources,
+					"storage_state":     storageState,
+				}),
 			})
 		}
 		probe := cfg.Server.LANCache.Origin != "" && c.Query("lan") == "probe"
 		if strings.HasPrefix(rel.StoragePath, "s3://") {
-			settings, _ := getCachedSettings(db)
 			if cfg.Server.PrivateS3 {
 				downloadPrivateS3(c, cfg, rel, settings, filename, recordDownload, recordDownloadFailure)
 				return

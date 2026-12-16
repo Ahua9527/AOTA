@@ -76,6 +76,7 @@ func (p *lanPublisher) call(c *gin.Context, path string, body, out any, failStat
 
 func (p *lanPublisher) upload(smart bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		startedAt := time.Now()
 		if c.GetHeader("X-Auth-Token") == "" {
 			errJSON(c, http.StatusUnauthorized, "UNAUTHORIZED", "missing token")
 			return
@@ -85,6 +86,7 @@ func (p *lanPublisher) upload(smart bool) gin.HandlerFunc {
 			errJSON(c, http.StatusBadRequest, "BAD_REQUEST", "missing app_file")
 			return
 		}
+		transferMs := time.Since(startedAt).Milliseconds()
 		ctx := c.Request.Context()
 		request, ok := p.request(c, smart, file)
 		if !ok {
@@ -150,11 +152,16 @@ func (p *lanPublisher) upload(smart bool) gin.HandlerFunc {
 			errJSON(c, http.StatusInternalServerError, "IO", err.Error())
 			return
 		}
+		durMs := time.Since(startedAt).Milliseconds()
+		if durMs <= 0 {
+			durMs = 1
+		}
 		commit := lanPublishCommit{
 			VariantID: params.VariantID, FileName: name, Identifier: params.Identifier, Version: params.Version,
 			Build: params.Build, Channel: params.Channel, MinOS: params.MinOS, Changelog: params.Changelog,
 			SHA256: sha, Size: size, Notarized: notarized, Icon: extractUploadIcon(ctx, params, path, ext),
-			ClientIP: c.ClientIP(), UserAgent: c.Request.UserAgent(), Request: request,
+			ClientIP: c.ClientIP(), UserAgent: c.Request.UserAgent(), Smart: smart,
+			DurationMs: durMs, TransferMs: transferMs, Request: request,
 		}
 		if params.Platform == "ios" {
 			commit.Profile, commit.DeviceFamily = readEmbeddedProfile(path), readIPADeviceFamily(path)

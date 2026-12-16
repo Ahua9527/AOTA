@@ -175,7 +175,7 @@ func RegisterRoutes(g *gin.Engine, db *gorm.DB, cfg *config.Config) {
 	admin.POST("/api/tokens/:tokenID/rotate", handlers.AdminRotateAccessToken(db, cfg))
 	admin.GET("/api/tokens/:tokenID/secret", handlers.AdminGetAccessTokenSecret(db, cfg))
 	admin.GET("/api/events", handlers.AdminListEvents(db))
-	admin.GET("/api/telemetry/summary", handlers.AdminTelemetrySummary(db))
+	admin.GET("/api/telemetry/summary", handlers.AdminTelemetrySummary(db, cfg))
 	admin.GET("/api/telemetry/trace", handlers.AdminTelemetryTrace(db))
 	admin.GET("/api/ios_devices", handlers.AdminListIOSDevices(db))
 	admin.PATCH("/api/ios_devices/:id", handlers.AdminRenameIOSDevice(db))

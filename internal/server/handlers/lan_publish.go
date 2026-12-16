@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -66,6 +67,9 @@ type lanPublishCommit struct {
 	Icon         []byte `json:"icon,omitempty"`
 	ClientIP     string `json:"client_ip"`
 	UserAgent    string `json:"user_agent"`
+	Smart        bool   `json:"smart,omitempty"`
+	DurationMs   int64  `json:"duration_ms,omitempty"`
+	TransferMs   int64  `json:"transfer_ms,omitempty"`
 	// Request is what the uploader sent the cache, when it sent a request key.
 	Request *uploadRequest `json:"request,omitempty"`
 }
@@ -206,6 +210,7 @@ func LANPublishProfile(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 // cache must then not queue its own file.
 func LANPublishCommit(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		commitStartedAt := time.Now()
 		var in lanPublishCommit
 		if c.ShouldBindJSON(&in) != nil || !lancache.ValidDigest(in.SHA256) || in.Size <= 0 {
 			errJSON(c, http.StatusBadRequest, "BAD_REQUEST", "invalid release")
@@ -235,6 +240,22 @@ func LANPublishCommit(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 		if !validateRasterIcon(icon) {
 			icon = nil
 		}
+		settings, _ := getCachedSettings(db)
+		p.UploadChannel = "lan_cache"
+		p.UploadSource = detectUploadSourceFromUA(in.UserAgent)
+		if in.Smart {
+			p.UploadMode = "smart"
+		} else {
+			p.UploadMode = "plain"
+		}
+		p.StorageTarget = "lan_cache"
+		p.S3Bucket = settings.S3Bucket
+		p.DownloadSources = availableDownloadSources(cfg, settings, release)
+		if in.DurationMs > 0 {
+			p.UploadStartedAt = commitStartedAt
+			p.UploadDurationMs = in.DurationMs
+		}
+		p.TransferMs = in.TransferMs
 		if err := recordRelease(db, p, &release, profile, icon, in.ClientIP, in.UserAgent, nil); err != nil {
 			if errors.Is(err, errReceiptTaken) && answerReplay(c, db, cfg, p) {
 				return
@@ -407,6 +428,38 @@ func LANCacheUploadComplete(db *gorm.DB) gin.HandlerFunc {
 			}
 			errJSON(c, http.StatusGone, "NOT_PENDING", "the release was deleted")
 			return
+		}
+		if res.RowsAffected > 0 {
+			var syncMs int64
+			if !rel.CreatedAt.IsZero() {
+				if d := time.Since(rel.CreatedAt).Milliseconds(); d > 0 {
+					syncMs = d
+				}
+			}
+			extra := map[string]any{
+				"upload_channel":   "lan_cache",
+				"storage_target":   "s3",
+				"storage_state":    "s3_and_lan_cache",
+				"size_bytes":       rel.SizeBytes,
+				"download_sources": []string{"lan_cache", "s3"},
+			}
+			if syncSpeed := computeSpeedBps(rel.SizeBytes, syncMs); syncSpeed > 0 {
+				extra["s3_sync_speed_bps"] = syncSpeed
+			}
+			if settings.S3Bucket != "" {
+				extra["s3_bucket"] = settings.S3Bucket
+			}
+			recordTelemetryEvent(db, store.Event{
+				Type:       "upload.s3_synced",
+				AppID:      rel.AppID,
+				VariantID:  rel.VariantID,
+				ReleaseID:  rel.ID,
+				Status:     "ok",
+				DurationMs: syncMs,
+				IP:         c.ClientIP(),
+				UA:         c.Request.UserAgent(),
+				Extra:      encodeExtraJSON(extra),
+			})
 		}
 		okJSON(c, http.StatusOK, gin.H{"release_id": rel.ID})
 	}

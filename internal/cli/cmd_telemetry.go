@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -12,10 +13,14 @@ import (
 )
 
 func (a *App) runTelemetry(ctx context.Context, args []string) error {
-	return a.dispatch(args, "telemetry", "aota telemetry <funnel|issues|trace> [flags]", map[string]func([]string) error{
-		"funnel": func(r []string) error { return a.runTelemetryFunnel(ctx, r) },
-		"issues": func(r []string) error { return a.runTelemetryIssues(ctx, r) },
-		"trace":  func(r []string) error { return a.runTelemetryTrace(ctx, r) },
+	delivery := func(r []string) error { return a.runTelemetryDelivery(ctx, r) }
+	return a.dispatch(args, "telemetry", "aota telemetry <funnel|issues|delivery|trace> [flags]", map[string]func([]string) error{
+		"funnel":   func(r []string) error { return a.runTelemetryFunnel(ctx, r) },
+		"issues":   func(r []string) error { return a.runTelemetryIssues(ctx, r) },
+		"delivery": delivery,
+		"channels": delivery,
+		"storage":  delivery,
+		"trace":    func(r []string) error { return a.runTelemetryTrace(ctx, r) },
 	})
 }
 
@@ -40,6 +45,50 @@ func parseTelemetrySummaryFlags(name string, args []string) (client.TelemetrySum
 		From:      strings.TrimSpace(*from),
 		To:        strings.TrimSpace(*to),
 	}, nil
+}
+
+func formatTelemetryBytes(n int64) string {
+	if n <= 0 {
+		return "-"
+	}
+	const (
+		kb = 1024.0
+		mb = 1024.0 * kb
+		gb = 1024.0 * mb
+	)
+	v := float64(n)
+	switch {
+	case v >= gb:
+		return fmt.Sprintf("%.2f GB", v/gb)
+	case v >= mb:
+		return fmt.Sprintf("%.1f MB", v/mb)
+	case v >= kb:
+		return fmt.Sprintf("%.1f KB", v/kb)
+	default:
+		return fmt.Sprintf("%d B", n)
+	}
+}
+
+func formatTelemetrySpeedBps(bps int64) string {
+	if bps <= 0 {
+		return "-"
+	}
+	const (
+		kb = 1024.0
+		mb = 1024.0 * kb
+		gb = 1024.0 * mb
+	)
+	v := float64(bps)
+	switch {
+	case v >= gb:
+		return fmt.Sprintf("%.2f GB/s", v/gb)
+	case v >= mb:
+		return fmt.Sprintf("%.1f MB/s", v/mb)
+	case v >= kb:
+		return fmt.Sprintf("%.1f KB/s", v/kb)
+	default:
+		return fmt.Sprintf("%d B/s", bps)
+	}
 }
 
 func formatTelemetryDurationMs(ms int64) string {
@@ -134,6 +183,198 @@ func (a *App) runTelemetryFunnel(ctx context.Context, args []string) error {
 	if len(data.Blockers) > 0 || len(data.Failures) > 0 || data.Feedback.Total > 0 {
 		fmt.Fprintf(a.Stdout, "\nDiagnostics: %d blocker types, %d failure types, %d user feedback reports (run `aota telemetry issues` for details)\n",
 			len(data.Blockers), len(data.Failures), data.Feedback.Total)
+	}
+	if data.Delivery.Uploads.Total > 0 || data.Delivery.Downloads.Total > 0 || len(data.Delivery.Config.DefaultDownloadSources) > 0 {
+		fmt.Fprintf(a.Stdout, "Delivery: %d uploads, %d downloads, default download sources=[%s] (run `aota telemetry delivery` for details)\n",
+			data.Delivery.Uploads.Total, data.Delivery.Downloads.Total, strings.Join(data.Delivery.Config.DefaultDownloadSources, ", "))
+	}
+	return nil
+}
+
+func (a *App) runTelemetryDelivery(ctx context.Context, args []string) error {
+	if a.Global.Help {
+		fmt.Fprintln(a.Stdout, "Usage: aota telemetry delivery [--product <id|slug>] [--variant <id>] [--release <id>] [--platform <p>] [--days <n|all>] [--from YYYY-MM-DD] [--to YYYY-MM-DD]")
+		return nil
+	}
+	opts, err := parseTelemetrySummaryFlags("telemetry delivery", args)
+	if err != nil {
+		return err
+	}
+	c, _, err := a.newClient(true)
+	if err != nil {
+		return err
+	}
+	data, err := c.TelemetrySummary(ctx, opts)
+	if err != nil {
+		return err
+	}
+	if a.Global.JSON {
+		a.writeJSON(map[string]any{
+			"window":   data.Window,
+			"delivery": data.Delivery,
+		})
+		return nil
+	}
+
+	cfg := data.Delivery.Config
+	storageMode := cfg.StorageType
+	if storageMode == "s3" {
+		if cfg.PrivateS3 {
+			storageMode = "s3 (private)"
+		} else {
+			storageMode = "s3 (public)"
+		}
+		if cfg.S3Bucket != "" {
+			storageMode += " bucket=" + cfg.S3Bucket
+		}
+	}
+	lanDesc := "disabled"
+	if cfg.LANCacheEnabled {
+		lanDesc = fmt.Sprintf("enabled (%s, %d office CIDR(s))", cfg.LANCacheOrigin, cfg.OfficeNetworksCount)
+	}
+	defaultSrcs := "-"
+	if len(cfg.DefaultDownloadSources) > 0 {
+		defaultSrcs = strings.Join(cfg.DefaultDownloadSources, ", ")
+	}
+	fmt.Fprintf(a.Stdout, "Storage Topology: %s\nLAN Cache: %s\nDefault Download Sources: %s\n\n", storageMode, lanDesc, defaultSrcs)
+
+	printChannelBuckets := func(title string, total int, items []client.TelemetryBucket, showSessions bool) {
+		if len(items) == 0 {
+			return
+		}
+		fmt.Fprintf(a.Stdout, "%s:\n", title)
+		tw := a.newTabWriter()
+		if showSessions {
+			fmt.Fprintln(tw, "CHANNEL\tCOUNT\tSHARE\tSESSIONS")
+		} else {
+			fmt.Fprintln(tw, "CHANNEL\tCOUNT\tSHARE")
+		}
+		for _, b := range items {
+			share := 0.0
+			if total > 0 {
+				share = float64(b.Count) * 100.0 / float64(total)
+			}
+			if showSessions {
+				fmt.Fprintf(tw, "%s\t%d\t%.1f%%\t%d\n", b.Code, b.Count, share, b.Sessions)
+			} else {
+				fmt.Fprintf(tw, "%s\t%d\t%.1f%%\n", b.Code, b.Count, share)
+			}
+		}
+		_ = tw.Flush()
+		fmt.Fprintln(a.Stdout)
+	}
+
+	up := data.Delivery.Uploads
+	dl := data.Delivery.Downloads
+	if up.Total == 0 && dl.Total == 0 {
+		fmt.Fprintln(a.Stdout, "No uploads or downloads recorded in this window.")
+		return nil
+	}
+	if up.Total > 0 {
+		fmt.Fprintf(a.Stdout, "Uploads: %d total", up.Total)
+		if up.S3Synced > 0 || up.LANOnlyPending > 0 {
+			fmt.Fprintf(a.Stdout, " (%d synced to S3, %d LAN-only pending)", up.S3Synced, up.LANOnlyPending)
+		}
+		if up.Duration.Samples > 0 {
+			fmt.Fprintf(a.Stdout, " · duration median=%s p90=%s",
+				formatTelemetryDurationMs(up.Duration.MedianMs), formatTelemetryDurationMs(up.Duration.P90Ms))
+		}
+		if up.Speed.Samples > 0 {
+			fmt.Fprintf(a.Stdout, " · speed median=%s avg=%s",
+				formatTelemetrySpeedBps(up.Speed.MedianBps), formatTelemetrySpeedBps(up.Speed.AvgBps))
+		}
+		if up.S3SyncLatency.Samples > 0 {
+			fmt.Fprintf(a.Stdout, " · S3 sync median=%s", formatTelemetryDurationMs(up.S3SyncLatency.MedianMs))
+			if up.S3SyncSpeed.Samples > 0 {
+				fmt.Fprintf(a.Stdout, " (%s)", formatTelemetrySpeedBps(up.S3SyncSpeed.MedianBps))
+			}
+		}
+		fmt.Fprintln(a.Stdout)
+		fmt.Fprintln(a.Stdout)
+		if len(up.ByChannel) > 0 {
+			perfByChan := make(map[string]client.TelemetryChannelPerf, len(up.ByChannelPerf))
+			for _, p := range up.ByChannelPerf {
+				perfByChan[p.Code] = p
+			}
+			fmt.Fprintln(a.Stdout, "Upload Channels:")
+			tw := a.newTabWriter()
+			fmt.Fprintln(tw, "CHANNEL\tCOUNT\tSHARE\tMEDIAN DUR\tMEDIAN SPEED")
+			for _, b := range up.ByChannel {
+				share := 0.0
+				if up.Total > 0 {
+					share = float64(b.Count) * 100.0 / float64(up.Total)
+				}
+				p := perfByChan[b.Code]
+				fmt.Fprintf(tw, "%s\t%d\t%.1f%%\t%s\t%s\n",
+					b.Code, b.Count, share,
+					formatTelemetryDurationMs(p.Duration.MedianMs),
+					formatTelemetrySpeedBps(p.Speed.MedianBps))
+			}
+			_ = tw.Flush()
+			fmt.Fprintln(a.Stdout)
+		}
+		printChannelBuckets("Upload Clients", up.Total, up.BySource, false)
+		printChannelBuckets("Initial Storage Destination", up.Total, up.ByStorageTarget, false)
+		printChannelBuckets("Current Storage State", up.Total, up.ByCurrentStorage, false)
+	}
+	if dl.Total > 0 {
+		printChannelBuckets(fmt.Sprintf("Actual Download Channels (%d total)", dl.Total), dl.Total, dl.ByChannel, true)
+	}
+	if len(up.Recent) > 0 {
+		fmt.Fprintln(a.Stdout, "Recent Uploads & Download Availability:")
+		tw := a.newTabWriter()
+		fmt.Fprintln(tw, "TIME\tAPP / VERSION\tSIZE\tDUR / SPEED\tUPLOAD VIA\tSTORED IN\tDOWNLOADABLE FROM\tDOWNLOADS")
+		for _, r := range up.Recent {
+			label := firstNonEmpty(r.ProductName, r.ProductID, r.ReleaseID)
+			if r.Version != "" {
+				if r.Build > 0 {
+					label += fmt.Sprintf(" %s(%d)", r.Version, r.Build)
+				} else {
+					label += " " + r.Version
+				}
+			}
+			perfStr := "-"
+			if r.DurationMs > 0 {
+				perfStr = formatTelemetryDurationMs(r.DurationMs)
+				if r.SpeedBps > 0 {
+					perfStr += " (" + formatTelemetrySpeedBps(r.SpeedBps) + ")"
+				}
+			}
+			via := r.UploadChannel
+			if r.UploadSource != "" {
+				via += " (" + r.UploadSource + ")"
+			}
+			stored := r.StorageState
+			if r.S3Synced && r.S3SyncMs > 0 {
+				stored += " (synced " + formatTelemetryDurationMs(r.S3SyncMs)
+				if r.S3SyncSpeedBps > 0 {
+					stored += ", " + formatTelemetrySpeedBps(r.S3SyncSpeedBps)
+				}
+				stored += ")"
+			}
+			avail := "-"
+			if r.Deleted {
+				avail = "deleted"
+			} else if len(r.DownloadSources) > 0 {
+				avail = strings.Join(r.DownloadSources, ", ")
+			}
+			dlDesc := fmt.Sprintf("%d", r.DownloadsTotal)
+			if len(r.DownloadsByChannel) > 0 {
+				keys := make([]string, 0, len(r.DownloadsByChannel))
+				for k := range r.DownloadsByChannel {
+					keys = append(keys, k)
+				}
+				sort.Strings(keys)
+				parts := make([]string, 0, len(keys))
+				for _, k := range keys {
+					parts = append(parts, fmt.Sprintf("%s:%d", k, r.DownloadsByChannel[k]))
+				}
+				dlDesc += " (" + strings.Join(parts, ", ") + ")"
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+				r.Ts.Format("2006-01-02 15:04"), label, formatTelemetryBytes(r.SizeBytes), perfStr, via, stored, avail, dlDesc)
+		}
+		_ = tw.Flush()
 	}
 	return nil
 }
@@ -280,9 +521,25 @@ func summarizeTraceExtra(raw, releaseLabel string) string {
 	if raw != "" && raw[0] == '{' {
 		var m map[string]any
 		if json.Unmarshal([]byte(raw), &m) == nil {
-			for _, k := range []string{"note", "error", "channel", "reason", "phase", "mode", "model"} {
+			for _, k := range []string{"note", "error", "channel", "upload_channel", "upload_source", "storage_target", "storage_state", "reason", "phase", "mode", "model"} {
 				if v, ok := m[k].(string); ok && strings.TrimSpace(v) != "" {
 					parts = append(parts, k+"="+strings.TrimSpace(v))
+				}
+			}
+			if bps, ok := m["speed_bps"].(float64); ok && bps > 0 {
+				parts = append(parts, "speed="+formatTelemetrySpeedBps(int64(bps)))
+			}
+			for _, k := range []string{"available_sources", "download_sources"} {
+				if arr, ok := m[k].([]any); ok && len(arr) > 0 {
+					strs := make([]string, 0, len(arr))
+					for _, item := range arr {
+						if s, ok := item.(string); ok && s != "" {
+							strs = append(strs, s)
+						}
+					}
+					if len(strs) > 0 {
+						parts = append(parts, k+"="+strings.Join(strs, ","))
+					}
 				}
 			}
 		}

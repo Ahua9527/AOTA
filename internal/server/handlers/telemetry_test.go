@@ -48,7 +48,7 @@ func TestTelemetryEndToEndIOSJourneyFunnelAndTrace(t *testing.T) {
 	g.GET("/products/:productID", ConsumeUDIDClaim(db), func(c *gin.Context) { c.Status(http.StatusOK) })
 	g.GET("/ios/:releaseID/manifest.plist", IOSManifest(db, cfg))
 	g.GET("/d/:releaseID", Download(db, cfg))
-	g.GET("/admin/api/telemetry/summary", AdminTelemetrySummary(db))
+	g.GET("/admin/api/telemetry/summary", AdminTelemetrySummary(db, cfg))
 	g.GET("/admin/api/telemetry/trace", AdminTelemetryTrace(db))
 
 	sid := "ses_ipad_journey_01"
@@ -311,7 +311,7 @@ func TestTelemetryNonIOSPlatformAndErrorCapture(t *testing.T) {
 	g := gin.New()
 	g.GET("/ios/:releaseID/manifest.plist", IOSManifest(db, cfg))
 	g.GET("/d/:releaseID", Download(db, cfg))
-	g.GET("/admin/api/telemetry/summary", AdminTelemetrySummary(db))
+	g.GET("/admin/api/telemetry/summary", AdminTelemetrySummary(db, cfg))
 	g.GET("/admin/api/telemetry/trace", AdminTelemetryTrace(db))
 
 	// Non-iOS UA hitting manifest -> 403 + manifest.fetch failed
@@ -375,5 +375,237 @@ func TestTelemetryNonIOSPlatformAndErrorCapture(t *testing.T) {
 	_ = json.Unmarshal(w4.Body.Bytes(), &env)
 	if len(env.Data.Funnel) != 3 {
 		t.Fatalf("expected 3 non-iOS funnel steps (page_view, install_click, download_start), got %+v", env.Data.Funnel)
+	}
+}
+
+func TestTelemetryDeliveryUploadChannelsStorageAndDownloadSources(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db := openEventsTestDB(t)
+	cfg := config.Default()
+	cfg.Server.PrimaryDomain = "https://ota.example.com"
+	cfg.Server.PrivateS3 = true
+	cfg.Server.LANCache.Origin = "https://lan.example.com"
+	cfg.Server.LANCache.OfficeNetworks = []string{"10.0.0.0/8"}
+
+	// Configure private S3 settings in DB.
+	settings := store.SystemSettings{
+		ID:          "default",
+		StorageType: "s3",
+		S3Endpoint:  "https://s3.example.com",
+		S3Bucket:    "aota-builds",
+		S3AccessKey: "ak",
+		S3SecretKey: "sk",
+	}
+	if err := db.Save(&settings).Error; err != nil {
+		t.Fatalf("save settings: %v", err)
+	}
+
+	prod := store.Product{ID: "prd_del01", Slug: "del-app", Name: "Delivery App", Published: true}
+	vIOS := store.Variant{ID: "var_del_ios", ProductID: prod.ID, Platform: "ios", Identifier: "com.example.del", Published: true}
+	vMac := store.Variant{ID: "var_del_mac", ProductID: prod.ID, Platform: "macos", Identifier: "com.example.del.mac", Published: true}
+	sha1 := strings.Repeat("a", 64)
+	sha2 := strings.Repeat("b", 64)
+	sha3 := strings.Repeat("c", 64)
+	// relSynced: uploaded via lan_cache, already synced to S3 -> downloadable from lan_cache + s3
+	relSynced := store.Release{
+		ID: "rel_synced", VariantID: vIOS.ID, Version: "1.0.0", Build: 10, SizeBytes: 10 << 20,
+		SHA256: sha1, StoragePath: "s3://uploads/prd_del01/var_del_ios/rel_synced/app.ipa", LANOnly: false,
+	}
+	// relPending: uploaded via lan_cache, still LAN-only -> downloadable from lan_cache ONLY
+	relPending := store.Release{
+		ID: "rel_pending", VariantID: vIOS.ID, Version: "1.0.1", Build: 11, SizeBytes: 12 << 20,
+		SHA256: sha2, StoragePath: "s3://uploads/prd_del01/var_del_ios/rel_pending/app.ipa", LANOnly: true,
+	}
+	// relDirect: uploaded via direct_s3 straight to S3 -> downloadable from lan_cache + s3
+	relDirect := store.Release{
+		ID: "rel_direct", VariantID: vMac.ID, Version: "2.0.0", Build: 20, SizeBytes: 50 << 20,
+		SHA256: sha3, StoragePath: "s3://uploads/prd_del01/var_del_mac/rel_direct/app.dmg", LANOnly: false,
+	}
+	// relLocal: stored on primary server local disk -> downloadable from local ONLY
+	relLocal := store.Release{
+		ID: "rel_local", VariantID: vMac.ID, Version: "1.9.0", Build: 19, SizeBytes: 20 << 20,
+		SHA256: strings.Repeat("d", 64), StoragePath: "uploads/prd_del01/var_del_mac/rel_local/app.dmg", LANOnly: false,
+	}
+	for _, rec := range []any{&prod, &vIOS, &vMac, &relSynced, &relPending, &relDirect, &relLocal} {
+		if err := db.Create(rec).Error; err != nil {
+			t.Fatalf("seed %T: %v", rec, err)
+		}
+	}
+
+	now := time.Now()
+	events := []store.Event{
+		{
+			Type: "upload", ProductID: prod.ID, VariantID: vIOS.ID, ReleaseID: relSynced.ID, Status: "ok", DurationMs: 2000, UA: "aota-cli/0.7.0",
+			Extra: encodeExtraJSON(map[string]any{"upload_channel": "lan_cache", "upload_source": "cli", "upload_mode": "smart", "storage_target": "lan_cache", "lan_only": true, "transfer_ms": 1500}),
+			Ts:    now.Add(-30 * time.Minute),
+		},
+		{
+			Type: "upload.s3_synced", ProductID: prod.ID, VariantID: vIOS.ID, ReleaseID: relSynced.ID, Status: "ok", DurationMs: 18000,
+			Extra: encodeExtraJSON(map[string]any{"upload_channel": "lan_cache", "storage_target": "s3", "storage_state": "s3_and_lan_cache"}),
+			Ts:    now.Add(-29*time.Minute - 42*time.Second),
+		},
+		{
+			Type: "upload", ProductID: prod.ID, VariantID: vIOS.ID, ReleaseID: relPending.ID, Status: "ok", DurationMs: 4000, UA: "aota-cli/0.7.0",
+			Extra: encodeExtraJSON(map[string]any{"upload_channel": "lan_cache", "upload_source": "cli", "upload_mode": "smart", "storage_target": "lan_cache", "lan_only": true}),
+			Ts:    now.Add(-15 * time.Minute),
+		},
+		{
+			Type: "upload", ProductID: prod.ID, VariantID: vMac.ID, ReleaseID: relDirect.ID, Status: "ok", DurationMs: 10000, UA: "aota-cli/0.7.0",
+			Extra: encodeExtraJSON(map[string]any{"upload_channel": "direct_s3", "upload_source": "cli", "upload_mode": "plain", "storage_target": "s3", "lan_only": false}),
+			Ts:    now.Add(-10 * time.Minute),
+		},
+		{
+			Type: "upload", ProductID: prod.ID, VariantID: vMac.ID, ReleaseID: relLocal.ID, Status: "ok", DurationMs: 20000, UA: "Mozilla/5.0 AppleWebKit/537.36",
+			Extra: encodeExtraJSON(map[string]any{"upload_channel": "server", "upload_source": "admin_web", "upload_mode": "smart", "storage_target": "local", "lan_only": false}),
+			Ts:    now.Add(-8 * time.Minute),
+		},
+		{
+			// Deleted release upload event should report deleted=true and empty download_sources
+			Type: "upload", ProductID: prod.ID, VariantID: vMac.ID, ReleaseID: "rel_deleted_gone", Status: "ok", UA: "curl/8.0",
+			Extra: encodeExtraJSON(map[string]any{"upload_channel": "server", "upload_source": "api", "storage_target": "s3", "size_bytes": 1024}),
+			Ts:    now.Add(-25 * time.Minute),
+		},
+		// Actual user downloads across channels
+		{
+			Type: "download", ProductID: prod.ID, VariantID: vIOS.ID, ReleaseID: relSynced.ID, SessionID: "ses_dl_lan_1", Status: "ok",
+			Extra: encodeExtraJSON(map[string]any{"channel": "lan"}), Ts: now.Add(-5 * time.Minute),
+		},
+		{
+			Type: "download", ProductID: prod.ID, VariantID: vIOS.ID, ReleaseID: relSynced.ID, SessionID: "ses_dl_lan_2", Status: "ok",
+			Extra: encodeExtraJSON(map[string]any{"channel": "lan"}), Ts: now.Add(-4 * time.Minute),
+		},
+		{
+			Type: "download", ProductID: prod.ID, VariantID: vIOS.ID, ReleaseID: relSynced.ID, SessionID: "ses_dl_s3_1", Status: "ok",
+			Extra: encodeExtraJSON(map[string]any{"channel": "s3"}), Ts: now.Add(-3 * time.Minute),
+		},
+		{
+			Type: "download", ProductID: prod.ID, VariantID: vMac.ID, ReleaseID: relLocal.ID, SessionID: "ses_dl_local_1", Status: "ok",
+			Extra: encodeExtraJSON(map[string]any{"channel": "local"}), Ts: now.Add(-2 * time.Minute),
+		},
+	}
+	if err := db.Create(&events).Error; err != nil {
+		t.Fatalf("seed events: %v", err)
+	}
+
+	g := gin.New()
+	g.GET("/admin/api/telemetry/summary", AdminTelemetrySummary(db, cfg))
+
+	w := httptest.NewRecorder()
+	g.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/admin/api/telemetry/summary?product="+prod.ID+"&days=7", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("summary: HTTP %d body=%s", w.Code, w.Body.String())
+	}
+
+	var resp struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			Window struct {
+				TotalEvents   int `json:"total_events"`
+				TotalSessions int `json:"total_sessions"`
+			} `json:"window"`
+			Delivery       telemetryDeliverySummary  `json:"delivery"`
+			RecentSessions []telemetrySessionSummary `json:"recent_sessions"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode summary: %v", err)
+	}
+
+	// Upload / s3_synced events must NOT inflate visitor sessions or funnel event count.
+	if resp.Data.Window.TotalEvents != 4 || resp.Data.Window.TotalSessions != 4 {
+		t.Fatalf("expected 4 download events / 4 sessions, got %+v", resp.Data.Window)
+	}
+
+	del := resp.Data.Delivery
+	if del.Config.StorageType != "s3" || !del.Config.PrivateS3 || !del.Config.LANCacheEnabled {
+		t.Fatalf("unexpected delivery config: %+v", del.Config)
+	}
+	if strings.Join(del.Config.DefaultDownloadSources, ",") != "lan_cache,s3" {
+		t.Fatalf("expected default download sources [lan_cache, s3], got %v", del.Config.DefaultDownloadSources)
+	}
+	if del.Uploads.Total != 5 || del.Uploads.S3Synced != 1 || del.Uploads.LANOnlyPending != 1 {
+		t.Fatalf("unexpected upload totals: total=%d synced=%d pending=%d", del.Uploads.Total, del.Uploads.S3Synced, del.Uploads.LANOnlyPending)
+	}
+	if del.Uploads.S3SyncLatency.Samples != 1 || del.Uploads.S3SyncLatency.MedianMs != 18000 {
+		t.Fatalf("unexpected S3 sync latency: %+v", del.Uploads.S3SyncLatency)
+	}
+	if del.Uploads.Duration.Samples != 4 || del.Uploads.Duration.MedianMs != 7000 {
+		t.Fatalf("unexpected upload duration stats: %+v", del.Uploads.Duration)
+	}
+	// Speeds: relSynced = 10 MiB / 2s = 5 MiB/s, relPending = 12 MiB / 4s = 3 MiB/s,
+	// relDirect = 50 MiB / 10s = 5 MiB/s, relLocal = 20 MiB / 20s = 1 MiB/s -> median = 4 MiB/s
+	if del.Uploads.Speed.Samples != 4 || del.Uploads.Speed.MedianBps != 4<<20 {
+		t.Fatalf("unexpected upload speed stats: %+v (want samples=4 median=%d)", del.Uploads.Speed, 4<<20)
+	}
+	if del.Uploads.S3SyncSpeed.Samples != 1 || del.Uploads.S3SyncSpeed.MedianBps != computeSpeedBps(10<<20, 18000) {
+		t.Fatalf("unexpected S3 sync speed stats: %+v", del.Uploads.S3SyncSpeed)
+	}
+	perfByChan := map[string]telemetryChannelPerf{}
+	for _, p := range del.Uploads.ByChannelPerf {
+		perfByChan[p.Code] = p
+	}
+	if p := perfByChan["lan_cache"]; p.Duration.MedianMs != 3000 || p.Speed.MedianBps != 4<<20 {
+		t.Fatalf("unexpected lan_cache channel perf: %+v", p)
+	}
+	if p := perfByChan["direct_s3"]; p.Duration.MedianMs != 10000 || p.Speed.MedianBps != 5<<20 {
+		t.Fatalf("unexpected direct_s3 channel perf: %+v", p)
+	}
+	if del.Downloads.Total != 4 {
+		t.Fatalf("expected 4 downloads, got %d", del.Downloads.Total)
+	}
+
+	// Verify upload channel buckets
+	upCh := map[string]int{}
+	for _, b := range del.Uploads.ByChannel {
+		upCh[b.Code] = b.Count
+	}
+	if upCh["lan_cache"] != 2 || upCh["direct_s3"] != 1 || upCh["server"] != 2 {
+		t.Fatalf("unexpected upload channels: %+v", upCh)
+	}
+
+	// Verify download channel buckets
+	dlCh := map[string]int{}
+	for _, b := range del.Downloads.ByChannel {
+		dlCh[b.Code] = b.Count
+	}
+	if dlCh["lan"] != 2 || dlCh["s3"] != 1 || dlCh["local"] != 1 {
+		t.Fatalf("unexpected download channels: %+v", dlCh)
+	}
+
+	// Verify per-release download_sources and storage_state
+	byRel := map[string]telemetryUploadRecord{}
+	for _, r := range del.Uploads.Recent {
+		byRel[r.ReleaseID] = r
+	}
+	if got := byRel[relSynced.ID]; got.StorageState != "s3_and_lan_cache" || !got.S3Synced || got.S3SyncMs != 18000 ||
+		got.DurationMs != 2000 || got.SpeedBps != 5<<20 || got.TransferMs != 1500 || got.S3SyncSpeedBps != computeSpeedBps(10<<20, 18000) ||
+		strings.Join(got.DownloadSources, ",") != "lan_cache,s3" || got.DownloadsTotal != 3 ||
+		got.DownloadsByChannel["lan"] != 2 || got.DownloadsByChannel["s3"] != 1 {
+		t.Fatalf("unexpected synced release record: %+v", got)
+	}
+	if got := byRel[relPending.ID]; got.StorageState != "lan_cache_only" || got.S3Synced ||
+		strings.Join(got.DownloadSources, ",") != "lan_cache" {
+		t.Fatalf("unexpected LAN-only release record: %+v", got)
+	}
+	if got := byRel[relDirect.ID]; got.UploadChannel != "direct_s3" || got.StorageTarget != "s3" ||
+		got.StorageState != "s3_and_lan_cache" || strings.Join(got.DownloadSources, ",") != "lan_cache,s3" {
+		t.Fatalf("unexpected direct S3 release record: %+v", got)
+	}
+	if got := byRel[relLocal.ID]; got.UploadChannel != "server" || got.UploadSource != "admin_web" ||
+		got.StorageTarget != "local" || got.StorageState != "local" ||
+		strings.Join(got.DownloadSources, ",") != "local" || got.DownloadsByChannel["local"] != 1 {
+		t.Fatalf("unexpected local release record: %+v", got)
+	}
+	if got := byRel["rel_deleted_gone"]; !got.Deleted || got.StorageState != "deleted" || len(got.DownloadSources) != 0 {
+		t.Fatalf("unexpected deleted release record: %+v", got)
+	}
+
+	// Verify recent_sessions carry download_channel
+	sessChan := map[string]string{}
+	for _, s := range resp.Data.RecentSessions {
+		sessChan[s.SessionID] = s.DownloadChannel
+	}
+	if sessChan["ses_dl_lan_1"] != "lan" || sessChan["ses_dl_s3_1"] != "s3" || sessChan["ses_dl_local_1"] != "local" {
+		t.Fatalf("unexpected session download channels: %+v", sessChan)
 	}
 }

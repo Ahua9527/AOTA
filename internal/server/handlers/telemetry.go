@@ -16,6 +16,8 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/Ahua9527/AOTA/internal/apple"
+	"github.com/Ahua9527/AOTA/internal/config"
+	"github.com/Ahua9527/AOTA/internal/lancache"
 	"github.com/Ahua9527/AOTA/internal/store"
 )
 
@@ -269,25 +271,239 @@ type telemetryFeedbackItem struct {
 }
 
 type telemetrySessionSummary struct {
-	SessionID   string    `json:"session_id,omitempty"`
-	DeviceID    string    `json:"device_id,omitempty"`
-	DeviceName  string    `json:"device_name,omitempty"`
-	Model       string    `json:"model,omitempty"`
-	ModelName   string    `json:"model_name,omitempty"`
-	OSVersion   string    `json:"os_version,omitempty"`
-	ProductID   string    `json:"product_id,omitempty"`
-	ProductName string    `json:"product_name,omitempty"`
-	VariantID   string    `json:"variant_id,omitempty"`
-	ReleaseID   string    `json:"release_id,omitempty"`
-	Platform    string    `json:"platform,omitempty"`
-	LastStage   string    `json:"last_stage"`
-	Outcome     string    `json:"outcome"` // completed, waiting, blocked, issue, dropped
-	IssueCode   string    `json:"issue_code,omitempty"`
-	RetryCount  int       `json:"retry_count"`
-	EventCount  int       `json:"event_count"`
-	StartedAt   time.Time `json:"started_at"`
-	LastSeenAt  time.Time `json:"last_seen_at"`
-	IP          string    `json:"ip,omitempty"`
+	SessionID       string    `json:"session_id,omitempty"`
+	DeviceID        string    `json:"device_id,omitempty"`
+	DeviceName      string    `json:"device_name,omitempty"`
+	Model           string    `json:"model,omitempty"`
+	ModelName       string    `json:"model_name,omitempty"`
+	OSVersion       string    `json:"os_version,omitempty"`
+	ProductID       string    `json:"product_id,omitempty"`
+	ProductName     string    `json:"product_name,omitempty"`
+	VariantID       string    `json:"variant_id,omitempty"`
+	ReleaseID       string    `json:"release_id,omitempty"`
+	Platform        string    `json:"platform,omitempty"`
+	LastStage       string    `json:"last_stage"`
+	Outcome         string    `json:"outcome"` // completed, waiting, blocked, issue, dropped
+	DownloadChannel string    `json:"download_channel,omitempty"`
+	IssueCode       string    `json:"issue_code,omitempty"`
+	RetryCount      int       `json:"retry_count"`
+	EventCount      int       `json:"event_count"`
+	StartedAt       time.Time `json:"started_at"`
+	LastSeenAt      time.Time `json:"last_seen_at"`
+	IP              string    `json:"ip,omitempty"`
+}
+
+type telemetryDeliveryConfig struct {
+	StorageType            string   `json:"storage_type"`
+	PrivateS3              bool     `json:"private_s3"`
+	S3Bucket               string   `json:"s3_bucket,omitempty"`
+	S3PublicURLSet         bool     `json:"s3_public_url_set,omitempty"`
+	LANCacheEnabled        bool     `json:"lan_cache_enabled"`
+	LANCacheOrigin         string   `json:"lan_cache_origin,omitempty"`
+	OfficeNetworksCount    int      `json:"office_networks_count,omitempty"`
+	DefaultDownloadSources []string `json:"default_download_sources"`
+}
+
+type telemetryUploadRecord struct {
+	Ts                 time.Time      `json:"ts"`
+	ReleaseID          string         `json:"release_id"`
+	ProductID          string         `json:"product_id,omitempty"`
+	ProductName        string         `json:"product_name,omitempty"`
+	VariantID          string         `json:"variant_id,omitempty"`
+	Platform           string         `json:"platform,omitempty"`
+	Version            string         `json:"version,omitempty"`
+	Build              int64          `json:"build,omitempty"`
+	SizeBytes          int64          `json:"size_bytes,omitempty"`
+	DurationMs         int64          `json:"duration_ms,omitempty"`
+	TransferMs         int64          `json:"transfer_ms,omitempty"`
+	SpeedBps           int64          `json:"speed_bps,omitempty"`
+	TransferSpeedBps   int64          `json:"transfer_speed_bps,omitempty"`
+	UploadChannel      string         `json:"upload_channel"`
+	UploadSource       string         `json:"upload_source"`
+	UploadMode         string         `json:"upload_mode,omitempty"`
+	StorageTarget      string         `json:"storage_target"`
+	StorageState       string         `json:"storage_state"`
+	S3Synced           bool           `json:"s3_synced,omitempty"`
+	S3SyncedAt         *time.Time     `json:"s3_synced_at,omitempty"`
+	S3SyncMs           int64          `json:"s3_sync_ms,omitempty"`
+	S3SyncSpeedBps     int64          `json:"s3_sync_speed_bps,omitempty"`
+	Deleted            bool           `json:"deleted,omitempty"`
+	DownloadSources    []string       `json:"download_sources"`
+	DownloadsTotal     int            `json:"downloads_total"`
+	DownloadsByChannel map[string]int `json:"downloads_by_channel,omitempty"`
+	IP                 string         `json:"ip,omitempty"`
+}
+
+type telemetrySpeedStat struct {
+	Samples   int   `json:"samples"`
+	MedianBps int64 `json:"median_bps"`
+	P90Bps    int64 `json:"p90_bps"`
+	AvgBps    int64 `json:"avg_bps"`
+}
+
+type telemetryChannelPerf struct {
+	Code     string               `json:"code"`
+	Count    int                  `json:"count"`
+	Duration telemetryLatencyStat `json:"duration"`
+	Speed    telemetrySpeedStat   `json:"speed"`
+}
+
+type telemetryUploadsSummary struct {
+	Total            int                     `json:"total"`
+	S3Synced         int                     `json:"s3_synced"`
+	LANOnlyPending   int                     `json:"lan_only_pending"`
+	Duration         telemetryLatencyStat    `json:"duration"`
+	Speed            telemetrySpeedStat      `json:"speed"`
+	S3SyncLatency    telemetryLatencyStat    `json:"s3_sync_latency"`
+	S3SyncSpeed      telemetrySpeedStat      `json:"s3_sync_speed"`
+	ByChannel        []telemetryBucket       `json:"by_channel"`
+	ByChannelPerf    []telemetryChannelPerf  `json:"by_channel_perf"`
+	BySource         []telemetryBucket       `json:"by_source"`
+	ByStorageTarget  []telemetryBucket       `json:"by_storage_target"`
+	ByCurrentStorage []telemetryBucket       `json:"by_current_storage"`
+	Recent           []telemetryUploadRecord `json:"recent"`
+}
+
+func computeSpeedStat(values []int64) telemetrySpeedStat {
+	if len(values) == 0 {
+		return telemetrySpeedStat{}
+	}
+	sorted := append([]int64(nil), values...)
+	slices.Sort(sorted)
+	n := len(sorted)
+	med := sorted[(n-1)/2]
+	if n%2 == 0 {
+		med = (sorted[n/2-1] + sorted[n/2]) / 2
+	}
+	p90Idx := int(float64(n-1) * 0.9)
+	if p90Idx < 0 {
+		p90Idx = 0
+	}
+	if p90Idx >= n {
+		p90Idx = n - 1
+	}
+	var sum float64
+	for _, v := range sorted {
+		sum += float64(v)
+	}
+	return telemetrySpeedStat{
+		Samples:   n,
+		MedianBps: med,
+		P90Bps:    sorted[p90Idx],
+		AvgBps:    int64(sum / float64(n)),
+	}
+}
+
+func int64FromMap(m map[string]any, key string) int64 {
+	if m == nil {
+		return 0
+	}
+	switch v := m[key].(type) {
+	case float64:
+		if v > 0 {
+			return int64(v)
+		}
+	case int64:
+		if v > 0 {
+			return v
+		}
+	case int:
+		if v > 0 {
+			return int64(v)
+		}
+	}
+	return 0
+}
+
+type telemetryDownloadsSummary struct {
+	Total     int               `json:"total"`
+	ByChannel []telemetryBucket `json:"by_channel"`
+}
+
+type telemetryDeliverySummary struct {
+	Config    telemetryDeliveryConfig   `json:"config"`
+	Uploads   telemetryUploadsSummary   `json:"uploads"`
+	Downloads telemetryDownloadsSummary `json:"downloads"`
+}
+
+// availableDownloadSources reports every channel from which users can currently
+// download rel under the server's active storage and LAN-cache configuration.
+func availableDownloadSources(cfg *config.Config, settings store.SystemSettings, rel store.Release) []string {
+	if strings.HasPrefix(rel.StoragePath, "s3://") {
+		if cfg != nil && cfg.Server.PrivateS3 {
+			hasLAN := cfg.Server.LANCache.Origin != "" && lancache.ValidDigest(rel.SHA256)
+			if rel.LANOnly {
+				if hasLAN {
+					return []string{"lan_cache"}
+				}
+				return []string{}
+			}
+			out := make([]string, 0, 2)
+			if hasLAN {
+				out = append(out, "lan_cache")
+			}
+			if _, err := privateS3Client(settings); err == nil {
+				out = append(out, "s3")
+			}
+			return out
+		}
+		if strings.TrimSpace(settings.S3PublicURL) != "" {
+			return []string{"s3_public"}
+		}
+		return []string{}
+	}
+	return []string{"local"}
+}
+
+// releaseStorageState summarizes where a release's artifact currently resides.
+func releaseStorageState(cfg *config.Config, rel store.Release) string {
+	if strings.HasPrefix(rel.StoragePath, "s3://") {
+		if rel.LANOnly {
+			return "lan_cache_only"
+		}
+		if cfg != nil && cfg.Server.PrivateS3 && cfg.Server.LANCache.Origin != "" && lancache.ValidDigest(rel.SHA256) {
+			return "s3_and_lan_cache"
+		}
+		return "s3"
+	}
+	return "local"
+}
+
+func defaultDownloadSources(cfg *config.Config, settings store.SystemSettings) []string {
+	if settings.StorageType == "s3" {
+		if cfg != nil && cfg.Server.PrivateS3 {
+			out := make([]string, 0, 2)
+			if cfg.Server.LANCache.Origin != "" {
+				out = append(out, "lan_cache")
+			}
+			if _, err := privateS3Client(settings); err == nil {
+				out = append(out, "s3")
+			}
+			return out
+		}
+		if strings.TrimSpace(settings.S3PublicURL) != "" {
+			return []string{"s3_public"}
+		}
+		return []string{}
+	}
+	return []string{"local"}
+}
+
+func buildDeliveryConfig(cfg *config.Config, settings store.SystemSettings) telemetryDeliveryConfig {
+	st := coalesceFirstNonEmpty(strings.ToLower(strings.TrimSpace(settings.StorageType)), "local")
+	out := telemetryDeliveryConfig{
+		StorageType:            st,
+		S3Bucket:               settings.S3Bucket,
+		S3PublicURLSet:         strings.TrimSpace(settings.S3PublicURL) != "",
+		DefaultDownloadSources: defaultDownloadSources(cfg, settings),
+	}
+	if cfg != nil {
+		out.PrivateS3 = cfg.Server.PrivateS3
+		out.LANCacheEnabled = cfg.Server.LANCache.Origin != ""
+		out.LANCacheOrigin = cfg.Server.LANCache.Origin
+		out.OfficeNetworksCount = len(cfg.Server.LANCache.OfficeNetworks)
+	}
+	return out
 }
 
 func computeLatencyStat(values []int64) telemetryLatencyStat {
@@ -370,10 +586,14 @@ func resolveTelemetryWindow(c *gin.Context) (fromStr, toStr string, days int, fr
 }
 
 // AdminTelemetrySummary aggregates the full distribution funnel, stage latencies,
-// blockers/failures/friction signals, user feedback, and recent user journeys.
-func AdminTelemetrySummary(db *gorm.DB) gin.HandlerFunc {
+// blockers/failures/friction signals, user feedback, delivery channels (upload
+// path, storage destination, download sources), and recent user journeys.
+func AdminTelemetrySummary(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		qdb := db.WithContext(c.Request.Context())
+		settings, _ := getCachedSettings(db)
+		deliveryCfg := buildDeliveryConfig(cfg, settings)
+
 		productFilter := strings.TrimSpace(coalesceFirstNonEmpty(c.Query("product_id"), c.Query("product")))
 		variantFilter := strings.TrimSpace(c.Query("variant_id"))
 		releaseFilter := strings.TrimSpace(c.Query("release_id"))
@@ -409,37 +629,42 @@ func AdminTelemetrySummary(db *gorm.DB) gin.HandlerFunc {
 			}
 		}
 
-		q := qdb.Model(&store.Event{}).Where("type <> ?", "upload")
-		if fromTime != nil {
-			q = q.Where("ts >= ?", *fromTime)
+		if platformFilter != "" && releaseFilter == "" && variantFilter == "" && len(filterVariantIDs) == 0 {
+			// No variants match platform filter -> return empty summary cleanly.
+			okJSON(c, http.StatusOK, emptyTelemetrySummary(fromStr, toStr, days, platformFilter, deliveryCfg))
+			return
 		}
-		if toTime != nil {
-			q = q.Where("ts < ?", *toTime)
-		}
-		if releaseFilter != "" {
-			q = q.Where("release_id = ?", releaseFilter)
-		} else if variantFilter != "" {
-			q = q.Where("variant_id = ?", variantFilter)
-		} else if platformFilter != "" {
-			if len(filterVariantIDs) == 0 {
-				// No variants match platform filter -> return empty summary cleanly.
-				okJSON(c, http.StatusOK, emptyTelemetrySummary(fromStr, toStr, days, platformFilter))
-				return
+
+		applyScope := func(q *gorm.DB) *gorm.DB {
+			if fromTime != nil {
+				q = q.Where("ts >= ?", *fromTime)
 			}
-			q = q.Where("variant_id IN ?", filterVariantIDs)
-		} else if productFilter != "" {
-			var prodVars []string
-			for _, v := range variants {
-				if v.ProductID == productFilter {
-					prodVars = append(prodVars, v.ID)
+			if toTime != nil {
+				q = q.Where("ts < ?", *toTime)
+			}
+			if releaseFilter != "" {
+				q = q.Where("release_id = ?", releaseFilter)
+			} else if variantFilter != "" {
+				q = q.Where("variant_id = ?", variantFilter)
+			} else if platformFilter != "" {
+				q = q.Where("variant_id IN ?", filterVariantIDs)
+			} else if productFilter != "" {
+				var prodVars []string
+				for _, v := range variants {
+					if v.ProductID == productFilter {
+						prodVars = append(prodVars, v.ID)
+					}
+				}
+				if len(prodVars) > 0 {
+					q = q.Where("product_id = ? OR variant_id IN ?", productFilter, prodVars)
+				} else {
+					q = q.Where("product_id = ?", productFilter)
 				}
 			}
-			if len(prodVars) > 0 {
-				q = q.Where("product_id = ? OR variant_id IN ?", productFilter, prodVars)
-			} else {
-				q = q.Where("product_id = ?", productFilter)
-			}
+			return q
 		}
+
+		q := applyScope(qdb.Model(&store.Event{}).Where("type NOT IN ?", []string{"upload", "upload.s3_synced"}))
 
 		// Fetch newest rows first when hitting the scan cap, then replay chronologically.
 		var evs []store.Event
@@ -448,6 +673,14 @@ func AdminTelemetrySummary(db *gorm.DB) gin.HandlerFunc {
 			return
 		}
 		slices.Reverse(evs)
+
+		var uploadEvs []store.Event
+		uq := applyScope(qdb.Model(&store.Event{}).Where("type IN ?", []string{"upload", "upload.s3_synced"}))
+		if err := uq.Order("ts desc, id desc").Limit(5000).Find(&uploadEvs).Error; err != nil {
+			errJSON(c, http.StatusInternalServerError, "DB", "failed to load upload telemetry events")
+			return
+		}
+		slices.Reverse(uploadEvs)
 
 		// Map device IDs to their primary session ID observed in this slice so
 		// server-side device events (apple.register_ok, resign) join the same journey.
@@ -530,6 +763,9 @@ func AdminTelemetrySummary(db *gorm.DB) gin.HandlerFunc {
 		failuresAcc := map[string]*bucketAcc{}
 		frictionAcc := map[string]*bucketAcc{}
 		feedbackAcc := map[string]*bucketAcc{}
+		downloadChannelAcc := map[string]*bucketAcc{}
+		releaseDownloads := map[string]map[string]int{}
+		downloadsTotal := 0
 		addBucket := func(m map[string]*bucketAcc, code, typ, actor string) {
 			if code == "" {
 				code = "unknown"
@@ -786,6 +1022,16 @@ func AdminTelemetrySummary(db *gorm.DB) gin.HandlerFunc {
 				addStep("download_start", actor)
 				j.hasDownload = true
 				promoteStage(j, "download_start")
+				dlChannel := coalesceFirstNonEmpty(stringFromMap(extra, "channel"), "unknown")
+				addBucket(downloadChannelAcc, dlChannel, ev.Type, actor)
+				downloadsTotal++
+				j.summary.DownloadChannel = dlChannel
+				if ev.ReleaseID != "" {
+					if releaseDownloads[ev.ReleaseID] == nil {
+						releaseDownloads[ev.ReleaseID] = map[string]int{}
+					}
+					releaseDownloads[ev.ReleaseID][dlChannel]++
+				}
 				if !j.lastInstallAt.IsZero() {
 					if diff := ev.Ts.Sub(j.lastInstallAt); diff >= 0 && diff <= 15*time.Minute {
 						installToDownloadLatencies = append(installToDownloadLatencies, diff.Milliseconds())
@@ -944,6 +1190,255 @@ func AdminTelemetrySummary(db *gorm.DB) gin.HandlerFunc {
 			feedbackTotal += b.Count
 		}
 
+		// Aggregate upload channels, storage targets, S3 sync latency, and live download sources.
+		uploadChannelAcc := map[string]*bucketAcc{}
+		uploadSourceAcc := map[string]*bucketAcc{}
+		uploadStorageTargetAcc := map[string]*bucketAcc{}
+		uploadCurrentStorageAcc := map[string]*bucketAcc{}
+		syncByRelease := map[string]store.Event{}
+		uploadReleaseIDSet := map[string]struct{}{}
+		for _, ev := range uploadEvs {
+			if ev.ReleaseID != "" {
+				uploadReleaseIDSet[ev.ReleaseID] = struct{}{}
+			}
+			if ev.Type == "upload.s3_synced" && ev.ReleaseID != "" {
+				syncByRelease[ev.ReleaseID] = ev
+			}
+		}
+		releaseMeta := map[string]store.Release{}
+		if len(uploadReleaseIDSet) > 0 {
+			var rels []store.Release
+			if qdb.Select("id, variant_id, version, build, size_bytes, sha256, storage_path, lan_only, download_count, created_at").
+				Where("id IN ?", mapKeys(uploadReleaseIDSet)).Find(&rels).Error == nil {
+				for _, r := range rels {
+					releaseMeta[r.ID] = r
+				}
+			}
+		}
+
+		var s3SyncLatencies, s3SyncSpeeds []int64
+		for _, ev := range uploadEvs {
+			if ev.Type != "upload.s3_synced" {
+				continue
+			}
+			if ev.DurationMs > 0 {
+				s3SyncLatencies = append(s3SyncLatencies, ev.DurationMs)
+			}
+			syncExtra := parseExtraMap(ev.Extra)
+			spd := int64FromMap(syncExtra, "s3_sync_speed_bps")
+			if spd <= 0 && ev.DurationMs > 0 {
+				sz := int64FromMap(syncExtra, "size_bytes")
+				if sz <= 0 {
+					if rel, ok := releaseMeta[ev.ReleaseID]; ok {
+						sz = rel.SizeBytes
+					}
+				}
+				spd = computeSpeedBps(sz, ev.DurationMs)
+			}
+			if spd > 0 {
+				s3SyncSpeeds = append(s3SyncSpeeds, spd)
+			}
+		}
+
+		uploadsTotal := 0
+		s3SyncedCount := 0
+		lanOnlyPending := 0
+		var uploadDurations, uploadSpeeds []int64
+		type chanPerfAcc struct {
+			count     int
+			durations []int64
+			speeds    []int64
+		}
+		channelPerfAcc := map[string]*chanPerfAcc{}
+		recentUploads := make([]telemetryUploadRecord, 0, len(uploadEvs))
+		for _, ev := range uploadEvs {
+			if ev.Type != "upload" {
+				continue
+			}
+			uploadsTotal++
+			extra := parseExtraMap(ev.Extra)
+			rel, hasRel := releaseMeta[ev.ReleaseID]
+
+			uploadChannel := stringFromMap(extra, "upload_channel")
+			if uploadChannel == "" {
+				if hasRel && rel.LANOnly {
+					uploadChannel = "lan_cache"
+				} else {
+					uploadChannel = "unknown"
+				}
+			}
+			uploadSource := coalesceFirstNonEmpty(stringFromMap(extra, "upload_source"), detectUploadSourceFromUA(ev.UA))
+			uploadMode := stringFromMap(extra, "upload_mode")
+
+			storageTarget := stringFromMap(extra, "storage_target")
+			if storageTarget == "" {
+				if hasRel {
+					if rel.LANOnly {
+						storageTarget = "lan_cache"
+					} else if strings.HasPrefix(rel.StoragePath, "s3://") {
+						storageTarget = "s3"
+					} else {
+						storageTarget = "local"
+					}
+				} else {
+					storageTarget = "unknown"
+				}
+			}
+
+			var storageState string
+			var dlSources []string
+			var deleted bool
+			var version string
+			var build, sizeBytes int64
+			if hasRel {
+				storageState = releaseStorageState(cfg, rel)
+				dlSources = availableDownloadSources(cfg, settings, rel)
+				version = rel.Version
+				build = rel.Build
+				sizeBytes = rel.SizeBytes
+				if rel.LANOnly {
+					lanOnlyPending++
+				}
+			} else {
+				deleted = true
+				storageState = "deleted"
+				dlSources = []string{}
+				sizeBytes = int64FromMap(extra, "size_bytes")
+			}
+
+			durMs := ev.DurationMs
+			if durMs <= 0 {
+				durMs = int64FromMap(extra, "duration_ms")
+			}
+			transferMs := int64FromMap(extra, "transfer_ms")
+			speedBps := int64FromMap(extra, "speed_bps")
+			if speedBps <= 0 {
+				speedBps = computeSpeedBps(sizeBytes, durMs)
+			}
+			transferSpeedBps := int64FromMap(extra, "transfer_speed_bps")
+			if transferSpeedBps <= 0 {
+				transferSpeedBps = computeSpeedBps(sizeBytes, transferMs)
+			}
+
+			perf := channelPerfAcc[uploadChannel]
+			if perf == nil {
+				perf = &chanPerfAcc{}
+				channelPerfAcc[uploadChannel] = perf
+			}
+			perf.count++
+			if durMs > 0 {
+				uploadDurations = append(uploadDurations, durMs)
+				perf.durations = append(perf.durations, durMs)
+			}
+			if speedBps > 0 {
+				uploadSpeeds = append(uploadSpeeds, speedBps)
+				perf.speeds = append(perf.speeds, speedBps)
+			}
+
+			var s3Synced bool
+			var s3SyncedAt *time.Time
+			var s3SyncMs, s3SyncSpeedBps int64
+			if syncEv, ok := syncByRelease[ev.ReleaseID]; ok {
+				s3Synced = true
+				ts := syncEv.Ts
+				s3SyncedAt = &ts
+				s3SyncMs = syncEv.DurationMs
+				syncExtra := parseExtraMap(syncEv.Extra)
+				s3SyncSpeedBps = int64FromMap(syncExtra, "s3_sync_speed_bps")
+				if s3SyncSpeedBps <= 0 {
+					s3SyncSpeedBps = computeSpeedBps(sizeBytes, s3SyncMs)
+				}
+				s3SyncedCount++
+			} else if storageTarget == "lan_cache" && hasRel && !rel.LANOnly {
+				s3Synced = true
+				s3SyncedCount++
+			}
+
+			actorKey := coalesceFirstNonEmpty(ev.ReleaseID, "ev:"+strconv.FormatUint(uint64(ev.ID), 10))
+			addBucket(uploadChannelAcc, uploadChannel, ev.Type, actorKey)
+			addBucket(uploadSourceAcc, uploadSource, ev.Type, actorKey)
+			addBucket(uploadStorageTargetAcc, storageTarget, ev.Type, actorKey)
+			addBucket(uploadCurrentStorageAcc, storageState, ev.Type, actorKey)
+
+			pid := coalesceFirstNonEmpty(ev.ProductID, variantProduct[ev.VariantID])
+			dlByChan := releaseDownloads[ev.ReleaseID]
+			dlTotal := 0
+			for _, cnt := range dlByChan {
+				dlTotal += cnt
+			}
+			recentUploads = append(recentUploads, telemetryUploadRecord{
+				Ts:                 ev.Ts,
+				ReleaseID:          ev.ReleaseID,
+				ProductID:          pid,
+				ProductName:        productNames[pid],
+				VariantID:          ev.VariantID,
+				Platform:           variantPlatform[ev.VariantID],
+				Version:            version,
+				Build:              build,
+				SizeBytes:          sizeBytes,
+				DurationMs:         durMs,
+				TransferMs:         transferMs,
+				SpeedBps:           speedBps,
+				TransferSpeedBps:   transferSpeedBps,
+				UploadChannel:      uploadChannel,
+				UploadSource:       uploadSource,
+				UploadMode:         uploadMode,
+				StorageTarget:      storageTarget,
+				StorageState:       storageState,
+				S3Synced:           s3Synced,
+				S3SyncedAt:         s3SyncedAt,
+				S3SyncMs:           s3SyncMs,
+				S3SyncSpeedBps:     s3SyncSpeedBps,
+				Deleted:            deleted,
+				DownloadSources:    dlSources,
+				DownloadsTotal:     dlTotal,
+				DownloadsByChannel: dlByChan,
+				IP:                 ev.IP,
+			})
+		}
+		slices.Reverse(recentUploads)
+		if len(recentUploads) > 30 {
+			recentUploads = recentUploads[:30]
+		}
+
+		byChannelBuckets := toBuckets(uploadChannelAcc)
+		byChannelPerf := make([]telemetryChannelPerf, 0, len(byChannelBuckets))
+		for _, b := range byChannelBuckets {
+			p := channelPerfAcc[b.Code]
+			if p == nil {
+				continue
+			}
+			byChannelPerf = append(byChannelPerf, telemetryChannelPerf{
+				Code:     b.Code,
+				Count:    b.Count,
+				Duration: computeLatencyStat(p.durations),
+				Speed:    computeSpeedStat(p.speeds),
+			})
+		}
+
+		delivery := telemetryDeliverySummary{
+			Config: deliveryCfg,
+			Uploads: telemetryUploadsSummary{
+				Total:            uploadsTotal,
+				S3Synced:         s3SyncedCount,
+				LANOnlyPending:   lanOnlyPending,
+				Duration:         computeLatencyStat(uploadDurations),
+				Speed:            computeSpeedStat(uploadSpeeds),
+				S3SyncLatency:    computeLatencyStat(s3SyncLatencies),
+				S3SyncSpeed:      computeSpeedStat(s3SyncSpeeds),
+				ByChannel:        byChannelBuckets,
+				ByChannelPerf:    byChannelPerf,
+				BySource:         toBuckets(uploadSourceAcc),
+				ByStorageTarget:  toBuckets(uploadStorageTargetAcc),
+				ByCurrentStorage: toBuckets(uploadCurrentStorageAcc),
+				Recent:           recentUploads,
+			},
+			Downloads: telemetryDownloadsSummary{
+				Total:     downloadsTotal,
+				ByChannel: toBuckets(downloadChannelAcc),
+			},
+		}
+
 		okJSON(c, http.StatusOK, gin.H{
 			"window": gin.H{
 				"from": fromStr, "to": toStr, "days": days,
@@ -967,12 +1462,13 @@ func AdminTelemetrySummary(db *gorm.DB) gin.HandlerFunc {
 				"by_code": feedbackBuckets,
 				"recent":  recentFeedback,
 			},
+			"delivery":        delivery,
 			"recent_sessions": sessions,
 		})
 	}
 }
 
-func emptyTelemetrySummary(fromStr, toStr string, days int, platform string) gin.H {
+func emptyTelemetrySummary(fromStr, toStr string, days int, platform string, deliveryCfg telemetryDeliveryConfig) gin.H {
 	nonIOS := platform != "" && platform != "ios"
 	stepDefs := []struct {
 		key     string
@@ -998,10 +1494,24 @@ func emptyTelemetrySummary(fromStr, toStr string, days int, platform string) gin
 			"install_to_download": telemetryLatencyStat{},
 			"lan_probe":           telemetryLatencyStat{},
 		},
-		"blockers":        []telemetryBucket{},
-		"failures":        []telemetryBucket{},
-		"friction":        []telemetryBucket{},
-		"feedback":        gin.H{"total": 0, "by_code": []telemetryBucket{}, "recent": []telemetryFeedbackItem{}},
+		"blockers": []telemetryBucket{},
+		"failures": []telemetryBucket{},
+		"friction": []telemetryBucket{},
+		"feedback": gin.H{"total": 0, "by_code": []telemetryBucket{}, "recent": []telemetryFeedbackItem{}},
+		"delivery": telemetryDeliverySummary{
+			Config: deliveryCfg,
+			Uploads: telemetryUploadsSummary{
+				ByChannel:        []telemetryBucket{},
+				ByChannelPerf:    []telemetryChannelPerf{},
+				BySource:         []telemetryBucket{},
+				ByStorageTarget:  []telemetryBucket{},
+				ByCurrentStorage: []telemetryBucket{},
+				Recent:           []telemetryUploadRecord{},
+			},
+			Downloads: telemetryDownloadsSummary{
+				ByChannel: []telemetryBucket{},
+			},
+		},
 		"recent_sessions": []telemetrySessionSummary{},
 	}
 }

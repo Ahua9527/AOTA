@@ -237,7 +237,17 @@ func CompleteDirectUpload(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			errJSON(c, fail.Status, fail.Code, fail.Message)
 			return
 		}
-		if err := db.Model(&store.UploadSession{}).Where("id = ?", s.ID).Update("status", directProcessing).Error; err != nil {
+		var transferMs int64
+		if !s.CreatedAt.IsZero() {
+			if d := time.Since(s.CreatedAt).Milliseconds(); d > 0 {
+				transferMs = d
+			} else {
+				transferMs = 1
+			}
+		}
+		if err := db.Model(&store.UploadSession{}).Where("id = ?", s.ID).Updates(map[string]any{
+			"status": directProcessing, "transfer_ms": transferMs,
+		}).Error; err != nil {
 			recordUploadFailureIssue(c, db, cfg, http.StatusInternalServerError, "DB", err.Error(), s.ProductID, s.VariantID, s.ReleaseID, map[string]string{"direct_upload": "true", "upload_session_id": s.ID, "stage": "queue_processing"})
 			errJSON(c, http.StatusInternalServerError, "DB", err.Error())
 			return
@@ -499,6 +509,15 @@ func runDirectUpload(ctx context.Context, db *gorm.DB, cfg *config.Config, cloud
 		p = smartUploadParams(target, fields, parsed)
 	}
 	p.Receipt = receipt
+	p.UploadChannel = "direct_s3"
+	p.UploadSource = detectUploadSourceFromUA(s.UserAgent)
+	if s.Smart {
+		p.UploadMode = "smart"
+	} else {
+		p.UploadMode = "plain"
+	}
+	p.UploadStartedAt = s.CreatedAt
+	p.TransferMs = s.TransferMs
 	release := newUploadRelease(p, s.ReleaseID, ext)
 	release.FileName = s.FileName
 	var cleanSourceS3 bool

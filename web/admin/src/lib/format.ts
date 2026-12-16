@@ -29,7 +29,7 @@ const KNOWN_EVENTS = new Set([
   'udid.profile_served', 'udid.callback_ok', 'udid.callback_failed', 'udid.claim_ok', 'udid.claim_failed',
   'device.pending', 'apple.register_ok', 'apple.register_failed',
   'waiting.entered', 'waiting.recheck',
-  'upload', 'resign', 'resign_failed',
+  'upload', 'upload.s3_synced', 'resign', 'resign_failed',
 ])
 export const eventTypeLabel = (t: string) => (KNOWN_EVENTS.has(t) ? i18n.t(`events.${t}`) : t)
 export function formatDurationMs(ms?: number): string {
@@ -56,6 +56,14 @@ export function formatBytes(bytes?: number): string {
   if (!bytes || bytes <= 0) return ''
   const units = ['B', 'KB', 'MB', 'GB']
   let v = bytes, u = 0
+  while (v >= 1024 && u < 3) { v /= 1024; u++ }
+  return `${v.toFixed(v >= 100 || u === 0 ? 0 : 1)} ${units[u]}`
+}
+
+export function formatSpeedBps(bps?: number): string {
+  if (!bps || bps <= 0) return '—'
+  const units = ['B/s', 'KB/s', 'MB/s', 'GB/s']
+  let v = bps, u = 0
   while (v >= 1024 && u < 3) { v /= 1024; u++ }
   return `${v.toFixed(v >= 100 || u === 0 ? 0 : 1)} ${units[u]}`
 }

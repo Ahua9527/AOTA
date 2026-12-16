@@ -338,25 +338,108 @@ type TelemetryFeedbackSummary struct {
 }
 
 type TelemetrySessionSummary struct {
-	SessionID   string    `json:"session_id,omitempty"`
-	DeviceID    string    `json:"device_id,omitempty"`
-	DeviceName  string    `json:"device_name,omitempty"`
-	Model       string    `json:"model,omitempty"`
-	ModelName   string    `json:"model_name,omitempty"`
-	OSVersion   string    `json:"os_version,omitempty"`
-	ProductID   string    `json:"product_id,omitempty"`
-	ProductName string    `json:"product_name,omitempty"`
-	VariantID   string    `json:"variant_id,omitempty"`
-	ReleaseID   string    `json:"release_id,omitempty"`
-	Platform    string    `json:"platform,omitempty"`
-	LastStage   string    `json:"last_stage"`
-	Outcome     string    `json:"outcome"`
-	IssueCode   string    `json:"issue_code,omitempty"`
-	RetryCount  int       `json:"retry_count"`
-	EventCount  int       `json:"event_count"`
-	StartedAt   time.Time `json:"started_at"`
-	LastSeenAt  time.Time `json:"last_seen_at"`
-	IP          string    `json:"ip,omitempty"`
+	SessionID       string    `json:"session_id,omitempty"`
+	DeviceID        string    `json:"device_id,omitempty"`
+	DeviceName      string    `json:"device_name,omitempty"`
+	Model           string    `json:"model,omitempty"`
+	ModelName       string    `json:"model_name,omitempty"`
+	OSVersion       string    `json:"os_version,omitempty"`
+	ProductID       string    `json:"product_id,omitempty"`
+	ProductName     string    `json:"product_name,omitempty"`
+	VariantID       string    `json:"variant_id,omitempty"`
+	ReleaseID       string    `json:"release_id,omitempty"`
+	Platform        string    `json:"platform,omitempty"`
+	LastStage       string    `json:"last_stage"`
+	Outcome         string    `json:"outcome"`
+	DownloadChannel string    `json:"download_channel,omitempty"`
+	IssueCode       string    `json:"issue_code,omitempty"`
+	RetryCount      int       `json:"retry_count"`
+	EventCount      int       `json:"event_count"`
+	StartedAt       time.Time `json:"started_at"`
+	LastSeenAt      time.Time `json:"last_seen_at"`
+	IP              string    `json:"ip,omitempty"`
+}
+
+type TelemetryDeliveryConfig struct {
+	StorageType            string   `json:"storage_type"`
+	PrivateS3              bool     `json:"private_s3"`
+	S3Bucket               string   `json:"s3_bucket,omitempty"`
+	S3PublicURLSet         bool     `json:"s3_public_url_set,omitempty"`
+	LANCacheEnabled        bool     `json:"lan_cache_enabled"`
+	LANCacheOrigin         string   `json:"lan_cache_origin,omitempty"`
+	OfficeNetworksCount    int      `json:"office_networks_count,omitempty"`
+	DefaultDownloadSources []string `json:"default_download_sources"`
+}
+
+type TelemetrySpeedStat struct {
+	Samples   int   `json:"samples"`
+	MedianBps int64 `json:"median_bps"`
+	P90Bps    int64 `json:"p90_bps"`
+	AvgBps    int64 `json:"avg_bps"`
+}
+
+type TelemetryChannelPerf struct {
+	Code     string               `json:"code"`
+	Count    int                  `json:"count"`
+	Duration TelemetryLatencyStat `json:"duration"`
+	Speed    TelemetrySpeedStat   `json:"speed"`
+}
+
+type TelemetryUploadRecord struct {
+	Ts                 time.Time      `json:"ts"`
+	ReleaseID          string         `json:"release_id"`
+	ProductID          string         `json:"product_id,omitempty"`
+	ProductName        string         `json:"product_name,omitempty"`
+	VariantID          string         `json:"variant_id,omitempty"`
+	Platform           string         `json:"platform,omitempty"`
+	Version            string         `json:"version,omitempty"`
+	Build              int64          `json:"build,omitempty"`
+	SizeBytes          int64          `json:"size_bytes,omitempty"`
+	DurationMs         int64          `json:"duration_ms,omitempty"`
+	TransferMs         int64          `json:"transfer_ms,omitempty"`
+	SpeedBps           int64          `json:"speed_bps,omitempty"`
+	TransferSpeedBps   int64          `json:"transfer_speed_bps,omitempty"`
+	UploadChannel      string         `json:"upload_channel"`
+	UploadSource       string         `json:"upload_source"`
+	UploadMode         string         `json:"upload_mode,omitempty"`
+	StorageTarget      string         `json:"storage_target"`
+	StorageState       string         `json:"storage_state"`
+	S3Synced           bool           `json:"s3_synced,omitempty"`
+	S3SyncedAt         *time.Time     `json:"s3_synced_at,omitempty"`
+	S3SyncMs           int64          `json:"s3_sync_ms,omitempty"`
+	S3SyncSpeedBps     int64          `json:"s3_sync_speed_bps,omitempty"`
+	Deleted            bool           `json:"deleted,omitempty"`
+	DownloadSources    []string       `json:"download_sources"`
+	DownloadsTotal     int            `json:"downloads_total"`
+	DownloadsByChannel map[string]int `json:"downloads_by_channel,omitempty"`
+	IP                 string         `json:"ip,omitempty"`
+}
+
+type TelemetryUploadsSummary struct {
+	Total            int                     `json:"total"`
+	S3Synced         int                     `json:"s3_synced"`
+	LANOnlyPending   int                     `json:"lan_only_pending"`
+	Duration         TelemetryLatencyStat    `json:"duration"`
+	Speed            TelemetrySpeedStat      `json:"speed"`
+	S3SyncLatency    TelemetryLatencyStat    `json:"s3_sync_latency"`
+	S3SyncSpeed      TelemetrySpeedStat      `json:"s3_sync_speed"`
+	ByChannel        []TelemetryBucket       `json:"by_channel"`
+	ByChannelPerf    []TelemetryChannelPerf  `json:"by_channel_perf"`
+	BySource         []TelemetryBucket       `json:"by_source"`
+	ByStorageTarget  []TelemetryBucket       `json:"by_storage_target"`
+	ByCurrentStorage []TelemetryBucket       `json:"by_current_storage"`
+	Recent           []TelemetryUploadRecord `json:"recent"`
+}
+
+type TelemetryDownloadsSummary struct {
+	Total     int               `json:"total"`
+	ByChannel []TelemetryBucket `json:"by_channel"`
+}
+
+type TelemetryDeliverySummary struct {
+	Config    TelemetryDeliveryConfig   `json:"config"`
+	Uploads   TelemetryUploadsSummary   `json:"uploads"`
+	Downloads TelemetryDownloadsSummary `json:"downloads"`
 }
 
 type TelemetrySummaryData struct {
@@ -367,6 +450,7 @@ type TelemetrySummaryData struct {
 	Failures       []TelemetryBucket         `json:"failures"`
 	Friction       []TelemetryBucket         `json:"friction"`
 	Feedback       TelemetryFeedbackSummary  `json:"feedback"`
+	Delivery       TelemetryDeliverySummary  `json:"delivery"`
 	RecentSessions []TelemetrySessionSummary `json:"recent_sessions"`
 }
 

@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next'
 import { Modal } from '../components/Feedback'
 import { CopyButton, EmptyState, StatusPill } from '../components/Primitives'
 import { getTelemetryTrace } from '../lib/api'
-import { eventTypeLabel, formatDateTime, formatDurationMs, joinClasses } from '../lib/format'
+import { eventTypeLabel, formatDateTime, formatDurationMs, formatSpeedBps, joinClasses } from '../lib/format'
 import type { TelemetryTrace, TelemetryTraceEvent } from '../types'
 
 export interface TraceTarget {
@@ -19,9 +19,18 @@ function summarizeExtra(ev: TelemetryTraceEvent): string {
   if (ev.extra) {
     try {
       const m = JSON.parse(ev.extra) as Record<string, unknown>
-      for (const k of ['note', 'error', 'channel', 'reason', 'phase', 'mode', 'model']) {
+      for (const k of ['note', 'error', 'channel', 'upload_channel', 'upload_source', 'storage_target', 'storage_state', 'reason', 'phase', 'mode', 'model']) {
         const v = m[k]
         if (typeof v === 'string' && v.trim()) parts.push(`${k}: ${v.trim()}`)
+      }
+      if (typeof m.speed_bps === 'number' && m.speed_bps > 0) {
+        parts.push(`speed: ${formatSpeedBps(m.speed_bps)}`)
+      }
+      for (const k of ['available_sources', 'download_sources']) {
+        const v = m[k]
+        if (Array.isArray(v) && v.length > 0) {
+          parts.push(`${k}: ${v.filter((item): item is string => typeof item === 'string').join(', ')}`)
+        }
       }
     } catch {
       parts.push(ev.extra)

@@ -15,7 +15,7 @@ func TestCLITelemetryFunnelIssuesAndTrace(t *testing.T) {
 
 	prod := store.Product{ID: "prd_clitel", Slug: "cli-tel", Name: "CLI Tel App", Published: true}
 	vIOS := store.Variant{ID: "var_clitel", ProductID: prod.ID, Platform: "ios", Identifier: "com.example.clitel", Published: true}
-	rel := store.Release{ID: "rel_clitel", VariantID: vIOS.ID, Version: "1.0.0", Build: 10}
+	rel := store.Release{ID: "rel_clitel", VariantID: vIOS.ID, Version: "1.0.0", Build: 10, SizeBytes: 20 << 20}
 	dev := store.IOSDevice{ID: "dev_clitel", UDID: "00008140-AABBCCDDEEFF0011", DeviceName: "Huxley iPad", Model: "iPad14,5", OSVersion: "18.2", AppleRegistered: true}
 	for _, rec := range []any{&prod, &vIOS, &rel, &dev} {
 		if err := db.Create(rec).Error; err != nil {
@@ -25,6 +25,7 @@ func TestCLITelemetryFunnelIssuesAndTrace(t *testing.T) {
 
 	sid := "ses_clitel_0001"
 	events := []store.Event{
+		{Type: "upload", ProductID: prod.ID, VariantID: vIOS.ID, ReleaseID: rel.ID, Status: "ok", DurationMs: 4000, UA: "aota-cli/0.7.0", Extra: `{"upload_channel":"lan_cache","upload_source":"cli","storage_target":"lan_cache"}`, Ts: now.Add(-15 * time.Minute)},
 		{Type: "visit", ProductID: prod.ID, VariantID: vIOS.ID, ReleaseID: rel.ID, SessionID: sid, Status: "ok", Ts: now.Add(-10 * time.Minute)},
 		{Type: "bind", ProductID: prod.ID, VariantID: vIOS.ID, ReleaseID: rel.ID, SessionID: sid, Status: "ok", Ts: now.Add(-9 * time.Minute)},
 		{Type: "udid.callback_ok", ProductID: prod.ID, VariantID: vIOS.ID, ReleaseID: rel.ID, SessionID: sid, DeviceID: dev.ID, Status: "ok", DurationMs: 22000, Ts: now.Add(-8 * time.Minute)},
@@ -32,7 +33,7 @@ func TestCLITelemetryFunnelIssuesAndTrace(t *testing.T) {
 		{Type: "resign", ProductID: prod.ID, VariantID: vIOS.ID, ReleaseID: rel.ID, SessionID: sid, DeviceID: dev.ID, Status: "ok", DurationMs: 14000, Ts: now.Add(-5 * time.Minute)},
 		{Type: "install", ProductID: prod.ID, VariantID: vIOS.ID, ReleaseID: rel.ID, SessionID: sid, DeviceID: dev.ID, Status: "ok", Ts: now.Add(-4 * time.Minute)},
 		{Type: "manifest.fetch", ProductID: prod.ID, VariantID: vIOS.ID, ReleaseID: rel.ID, SessionID: sid, DeviceID: dev.ID, Status: "ok", Ts: now.Add(-3*time.Minute - 55*time.Second)},
-		{Type: "download", ProductID: prod.ID, VariantID: vIOS.ID, ReleaseID: rel.ID, SessionID: sid, DeviceID: dev.ID, Status: "ok", Ts: now.Add(-3*time.Minute - 50*time.Second)},
+		{Type: "download", ProductID: prod.ID, VariantID: vIOS.ID, ReleaseID: rel.ID, SessionID: sid, DeviceID: dev.ID, Status: "ok", Extra: `{"channel":"local"}`, Ts: now.Add(-3*time.Minute - 50*time.Second)},
 		{Type: "install.issue_feedback", ProductID: prod.ID, VariantID: vIOS.ID, ReleaseID: rel.ID, SessionID: sid, DeviceID: dev.ID, Status: "feedback", ErrorCode: "unverified_app", Extra: `{"code":"unverified_app","note":"reinstall fixed it"}`, Ts: now.Add(-2 * time.Minute)},
 		{Type: "page.blocked", ProductID: prod.ID, VariantID: vIOS.ID, ReleaseID: rel.ID, SessionID: "ses_clitel_0002", Status: "blocked", ErrorCode: "webview", Ts: now.Add(-1 * time.Minute)},
 	}
@@ -105,5 +106,21 @@ func TestCLITelemetryFunnelIssuesAndTrace(t *testing.T) {
 	evData := env["data"].(map[string]any)
 	if int(evData["total"].(float64)) != 1 {
 		t.Fatalf("expected 1 filtered feedback event, got %v", evData)
+	}
+
+	// 7. telemetry delivery --json & human
+	code, env, _, stderr = runCLI(t, "", append(jsonArgs, "telemetry", "delivery", "--product", "cli-tel", "--days", "7")...)
+	if code != client.ExitOK || env["ok"] != true {
+		t.Fatalf("telemetry delivery --json failed: code=%d stderr=%s", code, stderr)
+	}
+	delData := env["data"].(map[string]any)["delivery"].(map[string]any)
+	uploads := delData["uploads"].(map[string]any)
+	downloads := delData["downloads"].(map[string]any)
+	if int(uploads["total"].(float64)) != 1 || int(downloads["total"].(float64)) != 1 {
+		t.Fatalf("expected 1 upload and 1 download in delivery telemetry, got uploads=%v downloads=%v", uploads, downloads)
+	}
+	code, _, stdout, stderr = runCLI(t, "", append(baseArgs, "telemetry", "delivery", "--product", "cli-tel")...)
+	if code != client.ExitOK || !strings.Contains(stdout, "lan_cache") || !strings.Contains(stdout, "5.0 MB/s") || !strings.Contains(stdout, "4.0s") || !strings.Contains(stdout, "Default Download Sources") || !strings.Contains(stdout, "Actual Download Channels") {
+		t.Fatalf("telemetry delivery human failed: code=%d stdout=%s stderr=%s", code, stdout, stderr)
 	}
 }

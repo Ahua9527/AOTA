@@ -20,7 +20,7 @@ const EVENT_TYPES = [
   'visit', 'page.blocked', 'bind', 'udid.profile_served', 'udid.callback_ok', 'udid.callback_failed',
   'udid.claim_ok', 'udid.claim_failed', 'device.pending', 'apple.register_ok', 'apple.register_failed',
   'resign', 'resign_failed', 'install', 'install.retry', 'install.switch_public', 'manifest.fetch',
-  'download', 'download.failed', 'install.issue_feedback', 'lan.probe', 'click', 'upload',
+  'download', 'download.failed', 'install.issue_feedback', 'lan.probe', 'click', 'upload', 'upload.s3_synced',
 ]
 const STAT_META = [
   ['visit', 'records.statVisit', 'eye'],

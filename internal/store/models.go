@@ -97,6 +97,7 @@ type UploadSession struct {
 	Identifier   string `gorm:"size:255"`
 	RequestKey   string `gorm:"size:128"` // optional, see UploadReceipt
 	SourceSHA256 string `gorm:"size:64"`
+	TransferMs   int64
 	Status       string `gorm:"index;size:16"` // uploading, processing, done or failed
 	ErrorStatus  int
 	ErrorCode    string `gorm:"size:64"`
