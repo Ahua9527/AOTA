@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -231,6 +232,27 @@ func (c *Client) UpdateProduct(ctx context.Context, idOrSlug string, in ProductU
 func (c *Client) DeleteProduct(ctx context.Context, idOrSlug string) error {
 	return c.doJSON(ctx, http.MethodDelete, "/admin/api/products/"+url.PathEscape(idOrSlug), nil, nil, nil)
 }
+func (c *Client) UploadProductIcon(ctx context.Context, idOrSlug, filePath string) (*ProductIconResult, error) {
+	raw, err := os.ReadFile(filePath)
+	if err != nil {
+		return nil, fmt.Errorf("read icon file %s: %w", filePath, err)
+	}
+	if len(raw) == 0 || len(raw) > 5<<20 {
+		return nil, fmt.Errorf("icon file must be between 1 byte and 5 MB")
+	}
+	body := map[string]any{"icon_base64": base64.StdEncoding.EncodeToString(raw)}
+	return doReq[ProductIconResult](c, ctx, http.MethodPut, "/admin/api/products/"+url.PathEscape(idOrSlug)+"/icon", nil, body)
+}
+func (c *Client) RefreshProductIcon(ctx context.Context, idOrSlug, releaseID, variantID string) (*ProductIconResult, error) {
+	body := map[string]any{}
+	if releaseID != "" {
+		body["release_id"] = releaseID
+	}
+	if variantID != "" {
+		body["variant_id"] = variantID
+	}
+	return doReq[ProductIconResult](c, ctx, http.MethodPost, "/admin/api/products/"+url.PathEscape(idOrSlug)+"/icon/refresh", nil, body)
+}
 func (c *Client) ListVariants(ctx context.Context) ([]Variant, error) {
 	var w struct {
 		Items []Variant `json:"items"`
@@ -369,6 +391,9 @@ func uploadFields(req UploadRequest) map[string]string {
 	}
 	if req.RequestKey != "" {
 		fields["request_key"], fields["source_sha256"] = req.RequestKey, req.SourceSHA256
+	}
+	if req.UpdateIcon {
+		fields["update_icon"] = "true"
 	}
 	return fields
 }

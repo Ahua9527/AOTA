@@ -65,9 +65,11 @@ type lanPublishCommit struct {
 	DeviceFamily string `json:"device_family"`
 	Profile      []byte `json:"profile,omitempty"`
 	Icon         []byte `json:"icon,omitempty"`
+	IconExplicit bool   `json:"icon_explicit,omitempty"`
 	ClientIP     string `json:"client_ip"`
 	UserAgent    string `json:"user_agent"`
 	Smart        bool   `json:"smart,omitempty"`
+	UpdateIcon   bool   `json:"update_icon,omitempty"`
 	DurationMs   int64  `json:"duration_ms,omitempty"`
 	TransferMs   int64  `json:"transfer_ms,omitempty"`
 	// Request is what the uploader sent the cache, when it sent a request key.
@@ -221,7 +223,7 @@ func LANPublishCommit(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			return
 		}
 		ext := detectFileExt(in.FileName)
-		p := plainUploadParams(target, uploadFields{Version: in.Version, Channel: in.Channel, MinOS: in.MinOS, Changelog: in.Changelog})
+		p := plainUploadParams(target, uploadFields{Version: in.Version, Channel: in.Channel, MinOS: in.MinOS, Changelog: in.Changelog, UpdateIcon: in.UpdateIcon})
 		p.Build, p.Identifier = in.Build, coalesceFirstNonEmpty(in.Identifier, p.Identifier)
 		p.BackfillIdentifier = target.Variant.Identifier == "" && p.Identifier != ""
 		if p.Receipt, ok = lanPublishReceipt(c, in.Request, target.Variant.ID); !ok || answerReplay(c, db, cfg, p) || !lanPublishStorage(c, db) {
@@ -239,6 +241,11 @@ func LANPublishCommit(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 		icon := in.Icon
 		if !validateRasterIcon(icon) {
 			icon = nil
+		}
+		if len(icon) > 0 && !in.IconExplicit && p.HasIcon && !p.UpdateIcon {
+			if p.IconCustom || (p.IconVariantID != "" && p.IconVariantID != p.VariantID) {
+				icon = nil
+			}
 		}
 		settings, _ := getCachedSettings(db)
 		p.UploadChannel = "lan_cache"

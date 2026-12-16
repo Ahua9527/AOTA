@@ -135,6 +135,8 @@ func RegisterRoutes(g *gin.Engine, db *gorm.DB, cfg *config.Config) {
 	member.POST("/products", handlers.AdminCreateProduct(db))
 	member.GET("/products/:productID", owned, handlers.AdminGetProduct(db))
 	member.PUT("/products/:productID", owned, handlers.AdminUpdateProduct(db))
+	member.PUT("/products/:productID/icon", owned, handlers.AdminUploadProductIcon(db))
+	member.POST("/products/:productID/icon/refresh", owned, handlers.AdminRefreshProductIcon(db, cfg))
 	member.DELETE("/products/:productID", owned, handlers.AdminDeleteProduct(db))
 	member.GET("/products/:productID/webhook", owned, handlers.AdminGetProductWebhook(db))
 	member.PUT("/products/:productID/webhook", owned, handlers.AdminPutProductWebhook(db))

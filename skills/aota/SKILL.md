@@ -7,7 +7,7 @@ description: Complete onboarding and operating guide for AI Agents using AOTA (m
 
 AOTA splits automation across two surfaces:
 - **Remote MCP (`/mcp`)** — Streamable HTTP endpoint for creating/inspecting products and variants, updating metadata, configuring/testing DingTalk & JSON notification webhooks, publishing/unpublishing, deleting with confirmation, automatic issue detection & user-confirmed GitHub issue reporting, and (with admin tokens) managing the global admin UDID webhook and listing iOS devices and events. **Binaries cannot be sent over MCP.**
-- **Standalone CLI (`aota`)** — Run on the build machine to parse and upload installers, run multi-platform batch publishes, trigger manual iOS re-signing (`aota release resign`), configure/test webhooks (`aota webhook`), review/report auto-detected issues (`aota issue`), verify connectivity, self-upgrade (`aota update`), and run admin tasks (`device`, `settings`, `token`).
+- **Standalone CLI (`aota`)** — Run on the build machine to parse and upload installers, run multi-platform batch publishes, update or refresh product icons (`aota product icon`), trigger manual iOS re-signing (`aota release resign`), configure/test webhooks (`aota webhook`), review/report auto-detected issues (`aota issue`), verify connectivity, self-upgrade (`aota update`), and run admin tasks (`device`, `settings`, `token`).
 
 ## 0. One-Shot Setup Flow (CLI + Skill + Login + Remote MCP)
 
@@ -120,6 +120,13 @@ aota webhook set <product> --kind dingtalk --webhook-url-file "$URL_FILE" --secr
 aota webhook test <product> --json
 aota webhook set --admin --kind dingtalk --webhook-url-file "$URL_FILE" --secret-file "$SECRET_FILE" --json
 aota webhook test --admin --json
+```
+
+Product icon management via CLI (uploads to the same owning variant auto-refresh the icon unless a custom icon is pinned; pass `--update-icon` on `release upload`/`publish` to force-replace):
+```sh
+aota product icon <product> --file ./AppIcon.png --json
+aota product icon <product> --refresh --json
+aota product icon <product> --refresh --release <rel_id> --json
 ```
 
 ## 4. Standard Workflows

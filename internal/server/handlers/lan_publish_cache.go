@@ -160,7 +160,8 @@ func (p *lanPublisher) upload(smart bool) gin.HandlerFunc {
 			VariantID: params.VariantID, FileName: name, Identifier: params.Identifier, Version: params.Version,
 			Build: params.Build, Channel: params.Channel, MinOS: params.MinOS, Changelog: params.Changelog,
 			SHA256: sha, Size: size, Notarized: notarized, Icon: extractUploadIcon(ctx, params, path, ext),
-			ClientIP: c.ClientIP(), UserAgent: c.Request.UserAgent(), Smart: smart,
+			IconExplicit: params.IconBase64 != "",
+			ClientIP:     c.ClientIP(), UserAgent: c.Request.UserAgent(), Smart: smart, UpdateIcon: params.UpdateIcon,
 			DurationMs: durMs, TransferMs: transferMs, Request: request,
 		}
 		if params.Platform == "ios" {

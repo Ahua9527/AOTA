@@ -93,7 +93,7 @@ func serveCachedIcon(c *gin.Context, db *gorm.DB, key string, resolve func() (st
 	}
 	c.Header("Access-Control-Allow-Origin", "*")
 	c.Header("X-Content-Type-Options", "nosniff")
-	c.Header("Cache-Control", "public, max-age=300")
+	c.Header("Cache-Control", "public, no-cache")
 	c.Header("ETag", ci.etag)
 	if c.GetHeader("If-None-Match") == ci.etag {
 		c.Status(http.StatusNotModified)

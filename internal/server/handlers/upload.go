@@ -13,7 +13,7 @@ import (
 	"image"
 	_ "image/gif"
 	_ "image/jpeg"
-	_ "image/png"
+	"image/png"
 	"io"
 	"log"
 	"mime/multipart"
@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	_ "golang.org/x/image/webp"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 	"howett.net/plist"
@@ -43,10 +44,15 @@ type uploadParams struct {
 	Build                                                       int64
 	IconBase64, Filename, SavedFilePath                         string
 	BackfillIdentifier                                          bool
-	// ParsedIcon is the icon found in the package; it only fills an empty
-	// product icon (HasIcon false). IconBase64, sent with the upload, always applies.
-	ParsedIcon string
-	HasIcon    bool
+	// ParsedIcon is the icon found in the package. IconBase64, sent with the
+	// upload, always applies. Otherwise a package icon fills an empty product
+	// icon, updates an auto-extracted icon from the same variant (or legacy
+	// unowned icon), or replaces any icon when UpdateIcon is true.
+	ParsedIcon    string
+	HasIcon       bool
+	IconVariantID string
+	IconCustom    bool
+	UpdateIcon    bool
 	// Receipt is recorded with the release when the client sent a request key.
 	Receipt *store.UploadReceipt
 	// Telemetry metadata describing how and where the package was uploaded.
@@ -135,12 +141,23 @@ func parseUploadFormTarget(c *gin.Context, db *gorm.DB, cfg *config.Config) (upl
 // uploadFields are the optional release fields a client sends with a package.
 type uploadFields struct {
 	Version, Build, Channel, MinOS, Changelog, IconBase64 string
+	UpdateIcon                                            bool
+}
+
+func parseBoolFormField(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
 }
 
 func formUploadFields(c *gin.Context) uploadFields {
 	return uploadFields{
 		Version: c.PostForm("version"), Build: c.PostForm("build"), Channel: c.PostForm("channel"),
 		MinOS: c.PostForm("min_os"), Changelog: c.PostForm("changelog"), IconBase64: c.PostForm("icon_base64"),
+		UpdateIcon: parseBoolFormField(c.PostForm("update_icon")),
 	}
 }
 
@@ -151,7 +168,9 @@ func plainUploadParams(target uploadTarget, f uploadFields) uploadParams {
 		ProductName: target.Product.Name, LegacyAppID: target.LegacyAppID, Platform: target.Variant.Platform,
 		Identifier: target.Variant.Identifier, Version: f.Version, Build: build,
 		Channel: f.Channel, MinOS: coalesceFirstNonEmpty(f.MinOS, target.Variant.MinOS),
-		Changelog: f.Changelog, IconBase64: f.IconBase64, HasIcon: target.Product.IconPath != "",
+		Changelog: f.Changelog, IconBase64: f.IconBase64,
+		HasIcon: target.Product.IconPath != "", IconVariantID: target.Product.IconVariantID,
+		IconCustom: target.Product.IconCustom, UpdateIcon: f.UpdateIcon,
 	}
 }
 
@@ -172,7 +191,9 @@ func smartUploadParams(target uploadTarget, f uploadFields, parsed gin.H) upload
 	p := uploadParams{
 		VariantID: target.Variant.ID, ProductID: target.Product.ID, ProductSlug: target.Product.Slug,
 		ProductName: target.Product.Name, LegacyAppID: target.LegacyAppID, Platform: target.Variant.Platform,
-		Identifier: target.Variant.Identifier, MinOS: target.Variant.MinOS, HasIcon: target.Product.IconPath != "",
+		Identifier: target.Variant.Identifier, MinOS: target.Variant.MinOS,
+		HasIcon: target.Product.IconPath != "", IconVariantID: target.Product.IconVariantID,
+		IconCustom: target.Product.IconCustom, UpdateIcon: f.UpdateIcon,
 	}
 	if p.Platform == "ios" {
 		p.Identifier, p.Version = coalesceFirstNonEmpty(strFromMap(parsed, "bundle_id"), p.Identifier), strFromMap(parsed, "version")
@@ -304,11 +325,89 @@ func validateRasterIcon(data []byte) bool {
 	}
 	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > 4096 || cfg.Height > 4096 ||
-		(format != "png" && format != "jpeg" && format != "gif") {
+		(format != "png" && format != "jpeg" && format != "gif" && format != "webp") {
 		return false
 	}
 	_, _, err = image.Decode(bytes.NewReader(data))
 	return err == nil
+}
+
+// normalizeRasterIconPNG validates a raster image (PNG, JPEG, GIF, or WebP)
+// and returns clean PNG bytes along with its pixel dimensions.
+func normalizeRasterIconPNG(data []byte) ([]byte, int, int, bool) {
+	if len(data) == 0 || len(data) > 5<<20 {
+		return nil, 0, 0, false
+	}
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > 4096 || cfg.Height > 4096 ||
+		(format != "png" && format != "jpeg" && format != "gif" && format != "webp") {
+		return nil, 0, 0, false
+	}
+	img, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		return nil, 0, 0, false
+	}
+	if format == "png" {
+		return data, cfg.Width, cfg.Height, true
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		return nil, 0, 0, false
+	}
+	return buf.Bytes(), cfg.Width, cfg.Height, true
+}
+
+// writeProductIcon atomically writes PNG bytes to uploads/<productID>/icon.png
+// and updates the product's icon metadata (triggering read-cache invalidation).
+func writeProductIcon(db *gorm.DB, productID, legacyAppID, variantID string, custom bool, iconData []byte) (string, int, int, error) {
+	pngBytes, w, h, ok := normalizeRasterIconPNG(iconData)
+	if !ok {
+		return "", 0, 0, errors.New("invalid image; upload a PNG, JPEG, WebP, or GIF up to 5 MB")
+	}
+	iconPath := filepath.ToSlash(filepath.Join("uploads", productID, "icon.png"))
+	dir := filepath.Dir(iconPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", 0, 0, err
+	}
+	tmp, err := os.CreateTemp(dir, ".icon-*.png")
+	if err != nil {
+		return "", 0, 0, err
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(pngBytes); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return "", 0, 0, err
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return "", 0, 0, err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", 0, 0, err
+	}
+	if err := os.Rename(tmpPath, iconPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", 0, 0, err
+	}
+	updates := map[string]any{
+		"icon_path":       iconPath,
+		"icon_custom":     custom,
+		"icon_variant_id": variantID,
+		"updated_at":      time.Now(),
+	}
+	if custom {
+		updates["icon_variant_id"] = ""
+	}
+	if err := db.Model(&store.Product{}).Where("id = ?", productID).Updates(updates).Error; err != nil {
+		return "", 0, 0, err
+	}
+	if legacyAppID != "" {
+		_ = db.Model(&store.App{}).Where("id = ?", legacyAppID).Update("icon_path", iconPath).Error
+	}
+	return iconPath, w, h, nil
 }
 
 func safeUploadFilename(raw, ext string) string {
@@ -563,13 +662,7 @@ func recordRelease(db *gorm.DB, p uploadParams, release *store.Release, profile 
 	})
 	if txErr == nil {
 		if len(iconData) > 0 {
-			iconPath := filepath.ToSlash(filepath.Join("uploads", p.ProductID, "icon.png"))
-			if os.MkdirAll(filepath.Dir(iconPath), 0o755) == nil && os.WriteFile(iconPath, iconData, 0o644) == nil {
-				_ = db.Model(&store.Product{}).Where("id = ?", p.ProductID).Update("icon_path", iconPath).Error
-				if p.LegacyAppID != "" {
-					_ = db.Model(&store.App{}).Where("id = ?", p.LegacyAppID).Update("icon_path", iconPath).Error
-				}
-			}
+			_, _, _, _ = writeProductIcon(db, p.ProductID, p.LegacyAppID, p.VariantID, false, iconData)
 		}
 		uploadExtra := map[string]any{
 			"upload_channel": coalesceFirstNonEmpty(p.UploadChannel, "server"),
@@ -697,9 +790,13 @@ func stageUploadFile(c *gin.Context, file *multipart.FileHeader, ext, savedPath,
 	return hex.EncodeToString(h.Sum(nil)), n, true
 }
 
-// extractUploadIcon returns the product icon to store: the one sent with the
-// upload, or else one found in the package while the product has no icon yet,
-// so a release never replaces an icon that is already set.
+// extractUploadIcon returns the product icon to store:
+//  1. An explicit icon_base64 sent with the upload always applies.
+//  2. A manually uploaded custom icon (IconCustom) is preserved unless UpdateIcon is true.
+//  3. On multi-platform products, once a variant owns the auto-extracted icon
+//     (IconVariantID != ""), uploads to other variants preserve it unless UpdateIcon is true.
+//  4. Uploads to an empty-icon product, a legacy unowned icon, or the owning variant
+//     automatically extract and update the product icon from the new package.
 func extractUploadIcon(ctx context.Context, p uploadParams, destPath, ext string) []byte {
 	decode := func(iconB64 string) []byte {
 		if i := strings.Index(iconB64, "base64,"); i >= 0 {
@@ -713,8 +810,13 @@ func extractUploadIcon(ctx context.Context, p uploadParams, destPath, ext string
 	if p.IconBase64 != "" {
 		return decode(p.IconBase64)
 	}
-	if p.HasIcon {
-		return nil
+	if p.HasIcon && !p.UpdateIcon {
+		if p.IconCustom {
+			return nil
+		}
+		if p.IconVariantID != "" && p.IconVariantID != p.VariantID {
+			return nil
+		}
 	}
 	if p.ParsedIcon != "" {
 		return decode(p.ParsedIcon)
@@ -723,6 +825,34 @@ func extractUploadIcon(ctx context.Context, p uploadParams, destPath, ext string
 		return desktopPackageIcon(ctx, destPath, ext)
 	}
 	return nil
+}
+
+// extractReleasePackageIcon extracts a raster icon directly from a package file
+// on disk (IPA, APK, DMG, or EXE).
+func extractReleasePackageIcon(ctx context.Context, ext, filePath, origName string, size int64) []byte {
+	ext = strings.ToLower(strings.TrimSpace(ext))
+	switch ext {
+	case ".ipa", ".apk":
+		parsed, err := parsePackage(ext, filePath, origName, size)
+		if err != nil {
+			return nil
+		}
+		iconB64 := strFromMap(parsed, "icon_base64")
+		if iconB64 == "" {
+			return nil
+		}
+		if i := strings.Index(iconB64, "base64,"); i >= 0 {
+			iconB64 = iconB64[i+7:]
+		}
+		if data, err := base64.StdEncoding.DecodeString(iconB64); err == nil && validateRasterIcon(data) {
+			return data
+		}
+		return nil
+	case ".dmg", ".exe":
+		return desktopPackageIcon(ctx, filePath, ext)
+	default:
+		return nil
+	}
 }
 
 func hashReleaseFile(filename string) (string, int64, error) {

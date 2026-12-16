@@ -1,16 +1,88 @@
 package handlers
 
 import (
+	"archive/zip"
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"image/png"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"howett.net/plist"
 
+	"github.com/Ahua9527/AOTA/internal/config"
 	"github.com/Ahua9527/AOTA/internal/store"
 )
+
+func makeTestPNG(t *testing.T, w, h int, c color.RGBA) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.SetRGBA(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func makeTestJPEG(t *testing.T, w, h int, c color.RGBA) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.SetRGBA(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 90}); err != nil {
+		t.Fatalf("encode jpeg: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func makeTestIPA(t *testing.T, plistObj map[string]any, files map[string][]byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	plistBytes, err := plist.Marshal(plistObj, plist.XMLFormat)
+	if err != nil {
+		t.Fatalf("marshal plist: %v", err)
+	}
+	pw, err := zw.Create("Payload/Demo.app/Info.plist")
+	if err != nil {
+		t.Fatalf("create Info.plist: %v", err)
+	}
+	if _, err := pw.Write(plistBytes); err != nil {
+		t.Fatalf("write Info.plist: %v", err)
+	}
+	for name, content := range files {
+		fw, err := zw.Create("Payload/Demo.app/" + name)
+		if err != nil {
+			t.Fatalf("create %s: %v", name, err)
+		}
+		if _, err := fw.Write(content); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("close zip: %v", err)
+	}
+	return buf.Bytes()
+}
 
 func TestProductIconServesStoredFile(t *testing.T) {
 	gin.SetMode(gin.TestMode)
@@ -30,17 +102,16 @@ func TestProductIconServesStoredFile(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(product.IconPath), 0o755); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
-	want := []byte("png-icon-bytes")
+	want := makeTestPNG(t, 64, 64, color.RGBA{R: 20, G: 120, B: 220, A: 255})
 	if err := os.WriteFile(product.IconPath, want, 0o644); err != nil {
 		t.Fatalf("write icon: %v", err)
 	}
 
-	rr := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(rr)
-	c.Request = httptest.NewRequest(http.MethodGet, "/icon/products/"+product.ID, nil)
-	c.Params = gin.Params{{Key: "productID", Value: product.ID}}
+	r := gin.New()
+	r.GET("/icon/products/:productID", ProductIcon(db))
 
-	ProductIcon(db)(c)
+	rr := httptest.NewRecorder()
+	r.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/icon/products/"+product.ID, nil))
 
 	if rr.Code != http.StatusOK {
 		t.Fatalf("expected status 200, got %d", rr.Code)
@@ -48,7 +119,296 @@ func TestProductIconServesStoredFile(t *testing.T) {
 	if got := rr.Header().Get("Access-Control-Allow-Origin"); got != "*" {
 		t.Fatalf("expected Access-Control-Allow-Origin *, got %q", got)
 	}
-	if body := rr.Body.Bytes(); string(body) != string(want) {
-		t.Fatalf("expected icon body %q, got %q", want, body)
+	if got := rr.Header().Get("Cache-Control"); got != "public, no-cache" {
+		t.Fatalf("expected Cache-Control public, no-cache, got %q", got)
+	}
+	etag := rr.Header().Get("ETag")
+	if etag == "" {
+		t.Fatal("expected ETag header")
+	}
+	if !bytes.Equal(rr.Body.Bytes(), want) {
+		t.Fatalf("icon body mismatch: got %d bytes, want %d bytes", rr.Body.Len(), len(want))
+	}
+
+	rr304 := httptest.NewRecorder()
+	req304 := httptest.NewRequest(http.MethodGet, "/icon/products/"+product.ID, nil)
+	req304.Header.Set("If-None-Match", etag)
+	r.ServeHTTP(rr304, req304)
+	if rr304.Code != http.StatusNotModified {
+		t.Fatalf("expected 304 Not Modified for matching ETag, got %d", rr304.Code)
+	}
+}
+
+func TestExtractIPAIconPrefersHighestResolutionIncludingIPad(t *testing.T) {
+	smallIcon := makeTestPNG(t, 120, 120, color.RGBA{R: 255, G: 0, B: 0, A: 255})
+	largeIPadIcon := makeTestPNG(t, 152, 152, color.RGBA{R: 0, G: 200, B: 80, A: 255})
+
+	ipa := makeTestIPA(t, map[string]any{
+		"CFBundleDisplayName":        "Demo",
+		"CFBundleIdentifier":         "com.example.demo",
+		"CFBundleShortVersionString": "1.0.0",
+		"CFBundleVersion":            "10",
+		"CFBundleIcons": map[string]any{
+			"CFBundlePrimaryIcon": map[string]any{
+				"CFBundleIconFiles": []string{"AppIcon60x60"},
+			},
+		},
+		"CFBundleIcons~ipad": map[string]any{
+			"CFBundlePrimaryIcon": map[string]any{
+				"CFBundleIconFiles": []string{"AppIcon76x76"},
+			},
+		},
+	}, map[string][]byte{
+		"AppIcon60x60@2x.png":      smallIcon,
+		"AppIcon76x76@2x~ipad.png": largeIPadIcon,
+	})
+
+	zr, err := zip.NewReader(bytes.NewReader(ipa), int64(len(ipa)))
+	if err != nil {
+		t.Fatalf("open zip: %v", err)
+	}
+	parsed, err := parseIPAFromZip(zr, "Demo.ipa", int64(len(ipa)))
+	if err != nil {
+		t.Fatalf("parseIPAFromZip: %v", err)
+	}
+	dataURL, _ := parsed["icon_base64"].(string)
+	if dataURL == "" {
+		t.Fatal("expected icon_base64 from IPA")
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(dataURL, "data:image/png;base64,"))
+	if err != nil {
+		t.Fatalf("decode icon_base64: %v", err)
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("decode png config: %v", err)
+	}
+	if cfg.Width != 152 || cfg.Height != 152 {
+		t.Fatalf("expected highest-res 152x152 iPad icon, got %dx%d", cfg.Width, cfg.Height)
+	}
+}
+
+func TestSmartUploadIconPolicyAndEndpoints(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	withUploadWorkdir(t)
+
+	db := openHandlerTestDB(t)
+	cfg := &config.Config{}
+	cfg.Server.DataDir = t.TempDir()
+
+	product := store.Product{
+		ID:        "prd_policy",
+		Slug:      "policy-app",
+		Name:      "Policy App",
+		Published: true,
+	}
+	vIOS := store.Variant{ID: "var_ios", ProductID: product.ID, Platform: "ios", Identifier: "com.example.policy", Published: true}
+	vAndroid := store.Variant{ID: "var_and", ProductID: product.ID, Platform: "android", Identifier: "com.example.policy", Published: true}
+	if err := db.Create(&product).Error; err != nil {
+		t.Fatalf("create product: %v", err)
+	}
+	if err := db.Create(&vIOS).Error; err != nil {
+		t.Fatalf("create ios variant: %v", err)
+	}
+	if err := db.Create(&vAndroid).Error; err != nil {
+		t.Fatalf("create android variant: %v", err)
+	}
+
+	r := gin.New()
+	r.POST("/upload", Upload(db, cfg))
+	r.PUT("/admin/api/products/:productID/icon", AdminUploadProductIcon(db))
+	r.POST("/admin/api/products/:productID/icon/refresh", AdminRefreshProductIcon(db, cfg))
+	r.GET("/icon/products/:productID", ProductIcon(db))
+
+	iconRed := makeTestPNG(t, 64, 64, color.RGBA{R: 220, G: 30, B: 30, A: 255})
+	iconBlue := makeTestPNG(t, 128, 128, color.RGBA{R: 30, G: 90, B: 220, A: 255})
+	iconGreen := makeTestPNG(t, 96, 96, color.RGBA{R: 30, G: 180, B: 60, A: 255})
+	iconCustomJPEG := makeTestJPEG(t, 80, 80, color.RGBA{R: 240, G: 190, B: 20, A: 255})
+
+	uploadPkg := func(variantID, filename string, pkgBytes []byte, extraFields map[string]string) {
+		t.Helper()
+		var body bytes.Buffer
+		mw := multipart.NewWriter(&body)
+		_ = mw.WriteField("variant_id", variantID)
+		_ = mw.WriteField("version", "1.0.0")
+		for k, v := range extraFields {
+			_ = mw.WriteField(k, v)
+		}
+		fw, err := mw.CreateFormFile("app_file", filename)
+		if err != nil {
+			t.Fatalf("create form file: %v", err)
+		}
+		_, _ = fw.Write(pkgBytes)
+		_ = mw.Close()
+
+		req := httptest.NewRequest(http.MethodPost, "/upload", &body)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		rr := httptest.NewRecorder()
+		r.ServeHTTP(rr, req)
+		if rr.Code != http.StatusCreated {
+			t.Fatalf("upload %s (%s): status=%d body=%s", variantID, filename, rr.Code, rr.Body.String())
+		}
+	}
+
+	readCurrentIcon := func() ([]byte, string, store.Product) {
+		t.Helper()
+		rr := httptest.NewRecorder()
+		r.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/icon/products/"+product.ID, nil))
+		if rr.Code != http.StatusOK {
+			t.Fatalf("GET icon: status=%d", rr.Code)
+		}
+		var p store.Product
+		if err := db.Where("id = ?", product.ID).First(&p).Error; err != nil {
+			t.Fatalf("load product: %v", err)
+		}
+		return rr.Body.Bytes(), rr.Header().Get("ETag"), p
+	}
+
+	ipaRed := makeTestIPA(t, map[string]any{
+		"CFBundleDisplayName":        "Policy",
+		"CFBundleIdentifier":         "com.example.policy",
+		"CFBundleShortVersionString": "1.0.0",
+		"CFBundleVersion":            "1",
+		"CFBundleIcons": map[string]any{
+			"CFBundlePrimaryIcon": map[string]any{"CFBundleIconFiles": []string{"AppIcon60x60"}},
+		},
+	}, map[string][]byte{"AppIcon60x60@2x.png": iconRed})
+
+	ipaBlue := makeTestIPA(t, map[string]any{
+		"CFBundleDisplayName":        "Policy",
+		"CFBundleIdentifier":         "com.example.policy",
+		"CFBundleShortVersionString": "1.0.1",
+		"CFBundleVersion":            "2",
+		"CFBundleIcons": map[string]any{
+			"CFBundlePrimaryIcon": map[string]any{"CFBundleIconFiles": []string{"AppIcon60x60"}},
+		},
+	}, map[string][]byte{"AppIcon60x60@2x.png": iconBlue})
+
+	// 1. First upload on iOS variant establishes icon & ownership.
+	uploadPkg(vIOS.ID, "app-1.ipa", ipaRed, map[string]string{
+		"build":       "1",
+		"icon_base64": base64.StdEncoding.EncodeToString(iconRed),
+	})
+	gotBytes, etag1, p := readCurrentIcon()
+	if !bytes.Equal(gotBytes, iconRed) || p.IconVariantID != vIOS.ID || p.IconCustom {
+		t.Fatalf("after upload 1: expected red icon owned by %s (custom=false), got len=%d owner=%q custom=%v", vIOS.ID, len(gotBytes), p.IconVariantID, p.IconCustom)
+	}
+
+	// 2. Subsequent upload on the SAME owning variant auto-refreshes icon via ParsedIcon / smart-upload or extractUploadIcon.
+	p2 := plainUploadParams(uploadTarget{Product: p, Variant: vIOS}, uploadFields{})
+	p2.ParsedIcon = "data:image/png;base64," + base64.StdEncoding.EncodeToString(iconBlue)
+	if extracted := extractUploadIcon(t.Context(), p2, "", ".ipa"); !bytes.Equal(extracted, iconBlue) {
+		t.Fatalf("same-variant upload should auto-refresh icon, got len=%d", len(extracted))
+	}
+	// Apply via actual upload so DB + cache reflect Build 2 IPA.
+	uploadPkg(vIOS.ID, "app-2.ipa", ipaBlue, map[string]string{
+		"build":       "2",
+		"icon_base64": base64.StdEncoding.EncodeToString(iconBlue),
+	})
+	gotBytes, etag2, p := readCurrentIcon()
+	if !bytes.Equal(gotBytes, iconBlue) || etag2 == etag1 {
+		t.Fatalf("after upload 2: expected blue icon with new ETag, got len=%d etag1=%s etag2=%s", len(gotBytes), etag1, etag2)
+	}
+
+	// 3. Upload on a DIFFERENT variant preserves owning variant's icon unless update_icon=true.
+	pOther := plainUploadParams(uploadTarget{Product: p, Variant: vAndroid}, uploadFields{})
+	pOther.ParsedIcon = "data:image/png;base64," + base64.StdEncoding.EncodeToString(iconGreen)
+	if extracted := extractUploadIcon(t.Context(), pOther, "", ".apk"); len(extracted) != 0 {
+		t.Fatalf("non-owning variant upload without update_icon must preserve current icon, got %d bytes", len(extracted))
+	}
+	pOtherForce := plainUploadParams(uploadTarget{Product: p, Variant: vAndroid}, uploadFields{UpdateIcon: true})
+	pOtherForce.ParsedIcon = "data:image/png;base64," + base64.StdEncoding.EncodeToString(iconGreen)
+	if extracted := extractUploadIcon(t.Context(), pOtherForce, "", ".apk"); !bytes.Equal(extracted, iconGreen) {
+		t.Fatalf("non-owning variant upload with update_icon=true should replace icon, got %d bytes", len(extracted))
+	}
+
+	// 4. Reject invalid icon upload.
+	{
+		var body bytes.Buffer
+		mw := multipart.NewWriter(&body)
+		fw, _ := mw.CreateFormFile("icon", "bad.html")
+		_, _ = fw.Write([]byte("<html>not an image</html>"))
+		_ = mw.Close()
+		req := httptest.NewRequest(http.MethodPut, "/admin/api/products/"+product.ID+"/icon", &body)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		rr := httptest.NewRecorder()
+		r.ServeHTTP(rr, req)
+		if rr.Code != http.StatusBadRequest || !strings.Contains(rr.Body.String(), "INVALID_ICON") {
+			t.Fatalf("expected 400 INVALID_ICON, got %d %s", rr.Code, rr.Body.String())
+		}
+	}
+
+	// 5. Upload custom JPEG icon -> normalized to PNG, sets IconCustom=true, invalidates cache.
+	{
+		var body bytes.Buffer
+		mw := multipart.NewWriter(&body)
+		fw, _ := mw.CreateFormFile("icon", "custom.jpg")
+		_, _ = fw.Write(iconCustomJPEG)
+		_ = mw.Close()
+		req := httptest.NewRequest(http.MethodPut, "/admin/api/products/"+product.ID+"/icon", &body)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		rr := httptest.NewRecorder()
+		r.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("PUT custom icon: status=%d body=%s", rr.Code, rr.Body.String())
+		}
+		var env struct {
+			OK   bool `json:"ok"`
+			Data struct {
+				IconCustom bool `json:"icon_custom"`
+				Width      int  `json:"width"`
+				Height     int  `json:"height"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(rr.Body.Bytes(), &env); err != nil || !env.OK || !env.Data.IconCustom || env.Data.Width != 80 || env.Data.Height != 80 {
+			t.Fatalf("unexpected custom icon response: %s", rr.Body.String())
+		}
+	}
+	gotBytes, etagCustom, p := readCurrentIcon()
+	if cfgImg, format, err := image.DecodeConfig(bytes.NewReader(gotBytes)); err != nil || format != "png" || cfgImg.Width != 80 {
+		t.Fatalf("expected normalized 80x80 PNG, got format=%s cfg=%+v err=%v", format, cfgImg, err)
+	}
+	if !p.IconCustom || p.IconVariantID != "" || etagCustom == etag2 {
+		t.Fatalf("expected IconCustom=true, empty IconVariantID, new ETag; got custom=%v owner=%q etag=%s", p.IconCustom, p.IconVariantID, etagCustom)
+	}
+
+	// 6. Same-variant upload must NOT overwrite custom icon unless update_icon=true.
+	pCustomGuard := plainUploadParams(uploadTarget{Product: p, Variant: vIOS}, uploadFields{})
+	pCustomGuard.ParsedIcon = "data:image/png;base64," + base64.StdEncoding.EncodeToString(iconRed)
+	if extracted := extractUploadIcon(t.Context(), pCustomGuard, "", ".ipa"); len(extracted) != 0 {
+		t.Fatalf("normal upload must not overwrite custom icon, got %d bytes", len(extracted))
+	}
+	pCustomOverride := plainUploadParams(uploadTarget{Product: p, Variant: vIOS}, uploadFields{UpdateIcon: true})
+	pCustomOverride.ParsedIcon = "data:image/png;base64," + base64.StdEncoding.EncodeToString(iconRed)
+	if extracted := extractUploadIcon(t.Context(), pCustomOverride, "", ".ipa"); !bytes.Equal(extracted, iconRed) {
+		t.Fatalf("update_icon=true must override custom icon, got %d bytes", len(extracted))
+	}
+
+	// 7. Refresh from latest release re-extracts Build 2 (128x128 blue PNG), clears IconCustom, and invalidates HTTP cache.
+	{
+		req := httptest.NewRequest(http.MethodPost, "/admin/api/products/"+product.ID+"/icon/refresh", bytes.NewBufferString(`{}`))
+		req.Header.Set("Content-Type", "application/json")
+		rr := httptest.NewRecorder()
+		r.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("POST refresh icon: status=%d body=%s", rr.Code, rr.Body.String())
+		}
+		var env struct {
+			OK   bool `json:"ok"`
+			Data struct {
+				IconCustom bool   `json:"icon_custom"`
+				Platform   string `json:"platform"`
+				Build      int64  `json:"build"`
+				Width      int    `json:"width"`
+				Height     int    `json:"height"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(rr.Body.Bytes(), &env); err != nil || !env.OK || env.Data.IconCustom || env.Data.Build != 2 || env.Data.Width != 128 || env.Data.Height != 128 {
+			t.Fatalf("unexpected refresh response: %s", rr.Body.String())
+		}
+	}
+	gotBytes, etagRefreshed, p := readCurrentIcon()
+	if !bytes.Equal(gotBytes, iconBlue) || p.IconCustom || p.IconVariantID != vIOS.ID || etagRefreshed == etagCustom {
+		t.Fatalf("after refresh: expected 128x128 blue icon, custom=false, owner=%s, new ETag; got len=%d custom=%v owner=%q", vIOS.ID, len(gotBytes), p.IconCustom, p.IconVariantID)
 	}
 }

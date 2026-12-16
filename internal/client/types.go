@@ -65,6 +65,7 @@ type ProductSummary struct {
 	Name            string     `json:"name"`
 	Description     string     `json:"description,omitempty"`
 	IconURL         string     `json:"icon_url,omitempty"`
+	IconCustom      bool       `json:"icon_custom,omitempty"`
 	Published       bool       `json:"published"`
 	VariantCount    int        `json:"variant_count,omitempty"`
 	Platforms       []string   `json:"platforms,omitempty"`
@@ -178,10 +179,23 @@ type ResignReleaseResult struct {
 	SHA256    string `json:"sha256"`
 }
 
+type ProductIconResult struct {
+	IconURL    string `json:"icon_url"`
+	IconCustom bool   `json:"icon_custom"`
+	ReleaseID  string `json:"release_id,omitempty"`
+	VariantID  string `json:"variant_id,omitempty"`
+	Platform   string `json:"platform,omitempty"`
+	Version    string `json:"version,omitempty"`
+	Build      int64  `json:"build,omitempty"`
+	Width      int    `json:"width,omitempty"`
+	Height     int    `json:"height,omitempty"`
+	SizeBytes  int64  `json:"size_bytes,omitempty"`
+}
+
 type UploadRequest struct {
 	VariantID, FilePath, Version, Channel, MinOS, Changelog string
 	Build                                                   int64
-	Smart, NoLANCache                                       bool // NoLANCache skips the office cache
+	Smart, NoLANCache, UpdateIcon                           bool // NoLANCache skips the office cache; UpdateIcon replaces any existing product icon
 	OnProgress                                              func(sent, total int64)
 	// RequestKey names this upload, so that the server records one release
 	// however often and by whichever path it is retried; SourceSHA256 is the

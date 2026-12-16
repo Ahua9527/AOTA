@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/flate"
+	"compress/gzip"
 	"compress/zlib"
 	"crypto/sha1"
 	"crypto/x509"
@@ -23,14 +24,15 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/avast/apkparser"
+	lzfse "github.com/blacktop/lzfse-cgo"
 	"github.com/gin-gonic/gin"
 	"github.com/iineva/bom/pkg/asset"
+	"github.com/iineva/bom/pkg/bom"
 	"github.com/srwiley/oksvg"
 	"github.com/srwiley/rasterx"
 	_ "golang.org/x/image/webp"
@@ -328,20 +330,23 @@ func parseIPAFromPath(path, origFilename string, fileSize int64) (gin.H, error) 
 	return parseIPAFromZip(&zr.Reader, origFilename, fileSize)
 }
 
+type ipaIconGroup struct {
+	Primary struct {
+		Name  string   `plist:"CFBundleIconName"`
+		Files []string `plist:"CFBundleIconFiles"`
+	} `plist:"CFBundlePrimaryIcon"`
+}
+
 type ipaInfoPlist struct {
-	BundleID    string `plist:"CFBundleIdentifier"`
-	Version     string `plist:"CFBundleShortVersionString"`
-	Build       string `plist:"CFBundleVersion"`
-	DisplayName string `plist:"CFBundleDisplayName"`
-	Name        string `plist:"CFBundleName"`
-	MinOS       string `plist:"MinimumOSVersion"`
-	IconName    string `plist:"CFBundleIconName"`
-	Icons       struct {
-		Primary struct {
-			Name  string   `plist:"CFBundleIconName"`
-			Files []string `plist:"CFBundleIconFiles"`
-		} `plist:"CFBundlePrimaryIcon"`
-	} `plist:"CFBundleIcons"`
+	BundleID    string       `plist:"CFBundleIdentifier"`
+	Version     string       `plist:"CFBundleShortVersionString"`
+	Build       string       `plist:"CFBundleVersion"`
+	DisplayName string       `plist:"CFBundleDisplayName"`
+	Name        string       `plist:"CFBundleName"`
+	MinOS       string       `plist:"MinimumOSVersion"`
+	IconName    string       `plist:"CFBundleIconName"`
+	Icons       ipaIconGroup `plist:"CFBundleIcons"`
+	IconsIPad   ipaIconGroup `plist:"CFBundleIcons~ipad"`
 }
 
 func parseIPAFromZip(zr *zip.Reader, origFilename string, fileSize int64) (gin.H, error) {
@@ -650,30 +655,118 @@ func parseAndroidColor(s string) (string, float64) {
 }
 
 func extractIPAIcon(zr *zip.Reader, idx map[string]*zip.File, appDir string, info ipaInfoPlist) string {
+	var bases []string
+	bases = append(bases, info.Icons.Primary.Files...)
+	bases = append(bases, info.IconsIPad.Primary.Files...)
+
 	var names []string
-	for _, n := range info.Icons.Primary.Files {
-		names = append(names, n+".png", n+"@2x.png", n+"@3x.png")
-	}
-	for _, n := range append(names, "AppIcon60x60@3x.png", "AppIcon60x60@2x.png", "AppIcon76x76@2x.png") {
-		if s := imageToBase64(readZipLimited(idx[appDir+"/"+n], maxArchiveMemberBytes)); s != "" {
-			return s
+	suffixes := []string{"@3x~ipad.png", "@2x~ipad.png", "@3x.png", "@2x.png", "@3x~iphone.png", "@2x~iphone.png", "~ipad.png", "~iphone.png", ".png"}
+	for _, n := range bases {
+		n = strings.TrimSuffix(strings.TrimSpace(n), ".png")
+		if n == "" {
+			continue
+		}
+		for _, suf := range suffixes {
+			names = append(names, n+suf)
 		}
 	}
+	names = append(names,
+		"AppIcon83.5x83.5@2x~ipad.png",
+		"AppIcon76x76@2x~ipad.png",
+		"AppIcon76x76@2x.png",
+		"AppIcon60x60@3x.png",
+		"AppIcon60x60@2x.png",
+	)
+
+	seen := map[string]struct{}{}
 	var cands []*zip.File
+	addFile := func(f *zip.File) {
+		if f == nil {
+			return
+		}
+		if _, ok := seen[f.Name]; ok {
+			return
+		}
+		seen[f.Name] = struct{}{}
+		cands = append(cands, f)
+	}
+	for _, n := range names {
+		addFile(idx[appDir+"/"+n])
+	}
 	for _, f := range zr.File {
-		if strings.HasPrefix(f.Name, appDir+"/") && strings.HasSuffix(strings.ToLower(f.Name), ".png") {
+		if strings.HasPrefix(f.Name, appDir+"/") && strings.Count(strings.TrimPrefix(f.Name, appDir+"/"), "/") == 0 && strings.HasSuffix(strings.ToLower(f.Name), ".png") {
 			if low := strings.ToLower(filepath.Base(f.Name)); strings.Contains(low, "appicon") || strings.HasPrefix(low, "icon") {
-				cands = append(cands, f)
+				addFile(f)
 			}
 		}
 	}
-	sort.Slice(cands, func(i, j int) bool { return len(cands[i].Name) < len(cands[j].Name) })
+
+	bestURL, bestArea := "", 0
 	for _, f := range cands {
-		if s := imageToBase64(readZipLimited(f, maxArchiveMemberBytes)); s != "" {
-			return s
+		raw := readZipLimited(f, maxArchiveMemberBytes)
+		if len(raw) == 0 {
+			continue
+		}
+		url, area := decodeIconDataURLWithArea(raw)
+		if url != "" && area > bestArea {
+			bestURL, bestArea = url, area
 		}
 	}
-	return ""
+	return bestURL
+}
+
+func decodeIconDataURLWithArea(b []byte) (string, int) {
+	if len(b) == 0 {
+		return "", 0
+	}
+	if isCgBI(b) {
+		img := decodeCgBI(b)
+		if img == nil {
+			return "", 0
+		}
+		sz := img.Bounds().Size()
+		if sz.X <= 0 || sz.Y <= 0 || sz.X > maxIconDim || sz.Y > maxIconDim {
+			return "", 0
+		}
+		return encodePNGDataURL(img), sz.X * sz.Y
+	}
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(b))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > maxIconDim || cfg.Height > maxIconDim {
+		return "", 0
+	}
+	img, _, err := image.Decode(bytes.NewReader(b))
+	if err != nil {
+		return "", 0
+	}
+	area := cfg.Width * cfg.Height
+	if format == "png" {
+		return "data:image/png;base64," + base64.StdEncoding.EncodeToString(b), area
+	}
+	return encodePNGDataURL(img), area
+}
+
+func ipaIconCandidateNames(info ipaInfoPlist) []string {
+	cands := []string{info.IconName, info.Icons.Primary.Name, info.IconsIPad.Primary.Name}
+	for _, s := range append(append([]string(nil), info.Icons.Primary.Files...), info.IconsIPad.Primary.Files...) {
+		s = strings.TrimSuffix(s, ".png")
+		s = strings.TrimSuffix(s, "~ipad")
+		s = strings.TrimSuffix(s, "~iphone")
+		s = strings.TrimSuffix(s, "@2x")
+		s = strings.TrimSuffix(s, "@3x")
+		cands = append(cands, s)
+	}
+	cands = append(cands, "AppIcon", "App-Icon", "AppIcon60x60", "AppIcon76x76", "AppIcon83.5x83.5")
+	seen := map[string]struct{}{}
+	out := make([]string, 0, len(cands))
+	for _, name := range cands {
+		if name = strings.TrimSpace(name); name != "" {
+			if _, ok := seen[name]; !ok {
+				seen[name] = struct{}{}
+				out = append(out, name)
+			}
+		}
+	}
+	return out
 }
 
 func extractIPAIconFromAssetsCar(idx map[string]*zip.File, appDir string, info ipaInfoPlist) string {
@@ -681,28 +774,187 @@ func extractIPAIconFromAssetsCar(idx map[string]*zip.File, appDir string, info i
 	if len(data) == 0 {
 		return ""
 	}
+	names := ipaIconCandidateNames(info)
+	if img := decodeAssetsCarHighResIcon(data, names); img != nil {
+		if s := encodePNGDataURL(img); s != "" {
+			return s
+		}
+	}
 	ac, err := asset.NewWithReadSeeker(bytes.NewReader(data))
 	if err != nil {
 		return ""
 	}
-	cands := []string{info.IconName, info.Icons.Primary.Name}
-	for _, s := range info.Icons.Primary.Files {
-		cands = append(cands, strings.TrimSuffix(strings.TrimSuffix(strings.TrimSuffix(s, ".png"), "@2x"), "@3x"))
-	}
-	seen := map[string]struct{}{}
-	for _, name := range append(cands, "AppIcon", "App-Icon", "AppIcon60x60", "AppIcon76x76", "AppIcon83.5x83.5") {
-		if name = strings.TrimSpace(name); name != "" {
-			if _, ok := seen[name]; !ok {
-				seen[name] = struct{}{}
-				if img, err := ac.Image(name); err == nil && img != nil {
-					if s := encodePNGDataURL(img); s != "" {
-						return s
-					}
-				}
+	for _, name := range names {
+		if img, err := ac.Image(name); err == nil && img != nil {
+			if s := encodePNGDataURL(img); s != "" {
+				return s
 			}
 		}
 	}
 	return ""
+}
+
+// decodeAssetsCarHighResIcon parses Assets.car RENDITIONS directly so modern
+// Xcode 1024x1024 CBCK/LZFSE chunks (whose chunk byte length exceeds uint16)
+// decode cleanly, picking the highest-resolution matching icon rendition.
+func decodeAssetsCarHighResIcon(data []byte, candidateNames []string) image.Image {
+	bp := bom.New(bytes.NewReader(data))
+	if err := bp.Parse(); err != nil {
+		return nil
+	}
+	ac := asset.New(bp)
+	facetKeys, err := ac.FacetKeys()
+	if err != nil {
+		return nil
+	}
+	kf, err := ac.KeyFormat()
+	if err != nil {
+		return nil
+	}
+	const attrIdentifier = asset.RenditionAttributeType(17)
+	wantIDs := map[uint16]struct{}{}
+	wantNames := map[string]struct{}{}
+	for _, name := range candidateNames {
+		wantNames[strings.ToLower(name)] = struct{}{}
+		if attrs, ok := facetKeys[name]; ok {
+			if id, ok := attrs[attrIdentifier]; ok {
+				wantIDs[uint16(id)] = struct{}{}
+			}
+		}
+	}
+
+	var bestImg image.Image
+	bestArea := 0
+	_ = bp.ReadTree("RENDITIONS", func(k io.Reader, d io.Reader) error {
+		var ident uint16
+		for _, tok := range kf.RenditionKeyTokens {
+			var v uint16
+			if binary.Read(k, binary.LittleEndian, &v) != nil {
+				return nil
+			}
+			if tok == attrIdentifier {
+				ident = v
+			}
+		}
+		all, err := io.ReadAll(io.LimitReader(d, 32<<20))
+		if err != nil || len(all) < 184 || string(all[0:4]) != "ISTC" {
+			return nil
+		}
+		if string(all[24:28]) != "BGRA" {
+			return nil
+		}
+		w := int(binary.LittleEndian.Uint32(all[12:16]))
+		h := int(binary.LittleEndian.Uint32(all[16:20]))
+		if w <= 0 || h <= 0 || w > maxIconDim || h > maxIconDim || w != h || w*h <= bestArea {
+			return nil
+		}
+		rendName := strings.TrimRight(string(all[40:168]), "\x00")
+		rendStem := strings.ToLower(strings.TrimSuffix(rendName, filepath.Ext(rendName)))
+		_, idMatch := wantIDs[ident]
+		_, nameMatch := wantNames[rendStem]
+		if !idMatch && !nameMatch {
+			return nil
+		}
+		tvlLen := int(binary.LittleEndian.Uint32(all[168:172]))
+		celmOff := 184 + tvlLen
+		if celmOff < 184 || celmOff+16 > len(all) || string(all[celmOff:celmOff+4]) != "MLEC" {
+			return nil
+		}
+		ver := binary.LittleEndian.Uint32(all[celmOff+4 : celmOff+8])
+		comp := binary.LittleEndian.Uint32(all[celmOff+8 : celmOff+12])
+		rawLen := binary.LittleEndian.Uint32(all[celmOff+12 : celmOff+16])
+		payload := all[celmOff+16:]
+
+		pix := decodeCELMPixels(ver, comp, rawLen, payload, w, h)
+		if len(pix) < w*h*4 {
+			return nil
+		}
+		stride := w * 4
+		if extra := len(pix) - w*h*4; extra > 0 && extra%h == 0 && (extra/h)%4 == 0 {
+			stride = w*4 + extra/h
+		}
+		opaque := (binary.LittleEndian.Uint32(all[8:12]) & (1 << 3)) != 0
+		img := image.NewNRGBA(image.Rect(0, 0, w, h))
+		for y := 0; y < h; y++ {
+			srcRow := pix[y*stride : y*stride+w*4]
+			dstRow := img.Pix[y*img.Stride : y*img.Stride+w*4]
+			for x := 0; x < w*4; x += 4 {
+				b, g, r, a := srcRow[x], srcRow[x+1], srcRow[x+2], srcRow[x+3]
+				if opaque {
+					a = 255
+				} else if a > 0 && a < 255 {
+					r = uint8(min(255, int(r)*255/int(a)))
+					g = uint8(min(255, int(g)*255/int(a)))
+					b = uint8(min(255, int(b)*255/int(a)))
+				}
+				dstRow[x], dstRow[x+1], dstRow[x+2], dstRow[x+3] = r, g, b, a
+			}
+		}
+		bestImg, bestArea = img, w*h
+		return nil
+	})
+	return bestImg
+}
+
+func decodeCELMChunk(comp uint32, src []byte) ([]byte, bool) {
+	switch comp {
+	case 0: // uncompressed
+		return src, true
+	case 2: // gzip
+		zr, err := gzip.NewReader(bytes.NewReader(src))
+		if err != nil {
+			return nil, false
+		}
+		defer zr.Close()
+		out, err := io.ReadAll(io.LimitReader(zr, 32<<20))
+		return out, err == nil
+	case 4: // lzfse
+		out := lzfse.DecodeBuffer(src)
+		return out, len(out) > 0
+	default:
+		return nil, false
+	}
+}
+
+func decodeCELMPixels(ver, comp, rawLen uint32, payload []byte, w, h int) []byte {
+	const maxRaw = 32 << 20
+	switch ver {
+	case 0, 2:
+		if int(rawLen) <= 0 || int(rawLen) > len(payload) {
+			return nil
+		}
+		out, ok := decodeCELMChunk(comp, payload[:rawLen])
+		if !ok {
+			return nil
+		}
+		return out
+	case 1, 3:
+		if rawLen == 0 || rawLen > uint32(h) {
+			return nil
+		}
+		var out bytes.Buffer
+		out.Grow(w * h * 4)
+		off := 0
+		for i := uint32(0); i < rawLen; i++ {
+			if off+20 > len(payload) || string(payload[off:off+4]) != "KCBC" {
+				return nil
+			}
+			chunkLen := int(binary.LittleEndian.Uint32(payload[off+16 : off+20]))
+			off += 20
+			if chunkLen <= 0 || off+chunkLen > len(payload) {
+				return nil
+			}
+			dec, ok := decodeCELMChunk(comp, payload[off:off+chunkLen])
+			if !ok || out.Len()+len(dec) > maxRaw {
+				return nil
+			}
+			out.Write(dec)
+			off += chunkLen
+		}
+		return out.Bytes()
+	default:
+		return nil
+	}
 }
 
 // imageToBase64 returns b as a PNG data URL, or "" when it does not decode:
