@@ -70,6 +70,9 @@ func (c *Client) directUpload(ctx context.Context, req UploadRequest) (*UploadRe
 		"variant_id": req.VariantID, "file_name": filepath.Base(req.FilePath), "size": st.Size(), "smart": req.Smart,
 		"version": req.Version, "build": req.Build, "channel": req.Channel, "min_os": req.MinOS, "changelog": req.Changelog,
 	}
+	if req.UpdateIcon {
+		body["update_icon"] = true
+	}
 	if req.RequestKey != "" {
 		body["request_key"], body["source_sha256"] = req.RequestKey, req.SourceSHA256
 	}

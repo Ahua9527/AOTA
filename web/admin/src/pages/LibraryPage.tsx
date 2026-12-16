@@ -155,7 +155,7 @@ export function LibraryPage({
               <SpecularCard as="article" className="prod-card stagger-item" style={{ '--i': Math.min(idx, 7) } as React.CSSProperties} key={p.id}>
                 <div className="prod-card-head">
                   <a className="prod-identity" href={`#/products/${p.id}`}>
-                    <ProductIcon src={p.icon_url} name={p.name} className="prod-icon" style={{ color: glyphColor(p.name) }} />
+                    <ProductIcon src={p.icon_url} cacheKey={p.updated_at} name={p.name} className="prod-icon" style={{ color: glyphColor(p.name) }} />
                     <span className="prod-names">
                       <span className="prod-name">{p.name}</span>
                     </span>

@@ -73,6 +73,7 @@ export interface AdminProduct {
   name: string
   description?: string
   icon_url?: string
+  icon_custom?: boolean
   published: boolean
   retain_releases?: number
   created_at?: string
@@ -104,6 +105,19 @@ export interface ProductDetail {
   product: AdminProduct
   variants: AdminVariant[]
   usage?: { size_bytes: number; release_count: number }
+}
+
+export interface ProductIconResult {
+  icon_url: string
+  icon_custom: boolean
+  release_id?: string
+  variant_id?: string
+  platform?: string
+  version?: string
+  build?: number
+  width?: number
+  height?: number
+  size_bytes?: number
 }
 
 export interface IOSDevice {

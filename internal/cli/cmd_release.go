@@ -50,9 +50,9 @@ type ManifestArtifact struct {
 type releaseMetaFlags struct {
 	product, version, channel, minOS, changelog, changelogFile string
 	// idempotencyKey replaces the request key the CLI makes for each upload.
-	idempotencyKey                             optionalStringFlag
-	build                                      int64
-	createMissing, noSmart, dryRun, noLANCache bool
+	idempotencyKey                                         optionalStringFlag
+	build                                                  int64
+	createMissing, noSmart, dryRun, noLANCache, updateIcon bool
 }
 
 func bindReleaseMetaFlags(fs *flag.FlagSet, m *releaseMetaFlags) {
@@ -67,6 +67,7 @@ func bindReleaseMetaFlags(fs *flag.FlagSet, m *releaseMetaFlags) {
 	fs.BoolVar(&m.noSmart, "no-smart", false, "")
 	fs.BoolVar(&m.dryRun, "dry-run", false, "")
 	fs.BoolVar(&m.noLANCache, "no-lan-cache", false, "")
+	fs.BoolVar(&m.updateIcon, "update-icon", false, "")
 	fs.Var(&m.idempotencyKey, "idempotency-key", "")
 }
 
@@ -501,7 +502,7 @@ func (a *App) runReleaseUpload(ctx context.Context, args []string) error {
 	smart := useSmartUpload(meta.noSmart, spec)
 	req := client.UploadRequest{
 		VariantID: targetVID, FilePath: pos[0], Version: spec.Version, Build: spec.Build,
-		Channel: spec.Channel, MinOS: spec.MinOS, Changelog: spec.Changelog, Smart: smart, NoLANCache: meta.noLANCache, OnProgress: a.progressPrinter(spec.FileName),
+		Channel: spec.Channel, MinOS: spec.MinOS, Changelog: spec.Changelog, Smart: smart, NoLANCache: meta.noLANCache, UpdateIcon: meta.updateIcon, OnProgress: a.progressPrinter(spec.FileName),
 	}
 	res, pending, err := keys.prepare(ctx, &req, meta.idempotencyKey.value)
 	if err != nil {
@@ -835,7 +836,7 @@ func (a *App) runReleasePublish(ctx context.Context, args []string) error {
 		}
 		req := client.UploadRequest{
 			VariantID: results[i].VariantID, FilePath: it.Spec.FilePath, Version: it.Spec.Version, Build: it.Spec.Build,
-			Channel: it.Spec.Channel, MinOS: it.Spec.MinOS, Changelog: it.Spec.Changelog, Smart: it.SmartUpload, NoLANCache: meta.noLANCache,
+			Channel: it.Spec.Channel, MinOS: it.Spec.MinOS, Changelog: it.Spec.Changelog, Smart: it.SmartUpload, NoLANCache: meta.noLANCache, UpdateIcon: meta.updateIcon,
 		}
 		var explicitKey, identity, opKey string
 		if keys.receipts {

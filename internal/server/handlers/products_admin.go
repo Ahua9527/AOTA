@@ -2,21 +2,26 @@ package handlers
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 
+	"github.com/Ahua9527/AOTA/internal/config"
 	"github.com/Ahua9527/AOTA/internal/issuereport"
 	s3client "github.com/Ahua9527/AOTA/internal/s3"
 	"github.com/Ahua9527/AOTA/internal/server/middleware"
@@ -88,7 +93,8 @@ func createAdminProduct(db *gorm.DB, input adminProductInput, published bool, ow
 func adminProductPayload(p store.Product) gin.H {
 	return gin.H{
 		"id": p.ID, "slug": p.Slug, "name": p.Name, "description": p.Description,
-		"icon_url": productIconURL(p, ""), "published": p.Published, "retain_releases": p.RetainReleases,
+		"icon_url": productIconURL(p, ""), "icon_custom": p.IconCustom,
+		"published": p.Published, "retain_releases": p.RetainReleases,
 		"created_at": p.CreatedAt, "updated_at": p.UpdatedAt,
 		"access_mode": productAccessMode(p), "password_set": p.PasswordHash != "",
 	}
@@ -825,5 +831,286 @@ func AdminUpdateRelease(db *gorm.DB) gin.HandlerFunc {
 		item := adminReleaseItem(r)
 		item["variant_id"] = r.VariantID
 		okJSON(c, http.StatusOK, gin.H{"release": item})
+	}
+}
+
+// AdminUploadProductIcon sets a custom product icon from either a multipart
+// "icon" file upload or a JSON {"icon_base64": "..."} payload. Custom icons
+// are preserved across subsequent uploads unless update_icon=true is requested.
+func AdminUploadProductIcon(db *gorm.DB) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		p, err := findAdminProduct(db, c.Param("productID"))
+		if err != nil {
+			errJSON(c, http.StatusNotFound, "NOT_FOUND", "product not found")
+			return
+		}
+		var raw []byte
+		if strings.HasPrefix(strings.ToLower(c.ContentType()), "multipart/form-data") {
+			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, (5<<20)+(64<<10))
+			fh, err := c.FormFile("icon")
+			if err != nil {
+				errJSON(c, http.StatusBadRequest, "BAD_REQUEST", "missing icon file")
+				return
+			}
+			f, err := fh.Open()
+			if err != nil {
+				errJSON(c, http.StatusBadRequest, "BAD_REQUEST", "failed to read icon file")
+				return
+			}
+			defer f.Close()
+			raw, err = io.ReadAll(io.LimitReader(f, (5<<20)+1))
+			if err != nil {
+				errJSON(c, http.StatusBadRequest, "BAD_REQUEST", "failed to read icon file")
+				return
+			}
+		} else {
+			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 8<<20)
+			var in struct {
+				IconBase64 string `json:"icon_base64"`
+			}
+			if err := c.ShouldBindJSON(&in); err != nil || strings.TrimSpace(in.IconBase64) == "" {
+				errJSON(c, http.StatusBadRequest, "BAD_REQUEST", "provide multipart icon file or JSON icon_base64")
+				return
+			}
+			b64 := strings.TrimSpace(in.IconBase64)
+			if i := strings.Index(b64, "base64,"); i >= 0 {
+				b64 = b64[i+7:]
+			}
+			raw, err = base64.StdEncoding.DecodeString(b64)
+			if err != nil {
+				errJSON(c, http.StatusBadRequest, "BAD_REQUEST", "invalid base64 image")
+				return
+			}
+		}
+		legacyAppID := ""
+		if p.LegacyAppID != nil {
+			legacyAppID = *p.LegacyAppID
+		}
+		_, w, h, err := writeProductIcon(db, p.ID, legacyAppID, "", true, raw)
+		if err != nil {
+			errJSON(c, http.StatusBadRequest, "INVALID_ICON", err.Error())
+			return
+		}
+		if fi, statErr := os.Stat(filepath.ToSlash(filepath.Join("uploads", p.ID, "icon.png"))); statErr == nil {
+			okJSON(c, http.StatusOK, gin.H{
+				"icon_url":    "/icon/products/" + p.ID,
+				"icon_custom": true,
+				"width":       w,
+				"height":      h,
+				"size_bytes":  fi.Size(),
+			})
+			return
+		}
+		okJSON(c, http.StatusOK, gin.H{
+			"icon_url":    "/icon/products/" + p.ID,
+			"icon_custom": true,
+			"width":       w,
+			"height":      h,
+		})
+	}
+}
+
+func iconPlatformPriority(platform string) int {
+	switch strings.ToLower(strings.TrimSpace(platform)) {
+	case "ios":
+		return 0
+	case "macos":
+		return 1
+	case "android":
+		return 2
+	case "windows":
+		return 3
+	default:
+		return 4
+	}
+}
+
+// AdminRefreshProductIcon re-extracts and stores a product's icon from an
+// existing release package (either a specific release_id/variant_id or the
+// newest available release across the product's variants).
+func AdminRefreshProductIcon(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		p, err := findAdminProduct(db, c.Param("productID"))
+		if err != nil {
+			errJSON(c, http.StatusNotFound, "NOT_FOUND", "product not found")
+			return
+		}
+		var in struct {
+			ReleaseID string `json:"release_id"`
+			VariantID string `json:"variant_id"`
+		}
+		if c.Request.ContentLength != 0 {
+			if err := c.ShouldBindJSON(&in); err != nil && !errors.Is(err, io.EOF) {
+				errJSON(c, http.StatusBadRequest, "BAD_REQUEST", "invalid request payload")
+				return
+			}
+		}
+		in.ReleaseID = strings.TrimSpace(in.ReleaseID)
+		in.VariantID = strings.TrimSpace(in.VariantID)
+
+		var variants []store.Variant
+		if err := db.Where("product_id = ?", p.ID).Find(&variants).Error; err != nil {
+			errJSON(c, http.StatusInternalServerError, "DB", err.Error())
+			return
+		}
+		if len(variants) == 0 {
+			errJSON(c, http.StatusNotFound, "NO_RELEASES", "product has no variants or releases")
+			return
+		}
+		variantByID := make(map[string]store.Variant, len(variants))
+		vids := make([]string, 0, len(variants))
+		for _, v := range variants {
+			variantByID[v.ID] = v
+			vids = append(vids, v.ID)
+		}
+		if in.VariantID != "" {
+			if _, ok := variantByID[in.VariantID]; !ok {
+				errJSON(c, http.StatusNotFound, "NOT_FOUND", "variant not found for this product")
+				return
+			}
+			vids = []string{in.VariantID}
+		}
+
+		var candidates []store.Release
+		if in.ReleaseID != "" {
+			var rel store.Release
+			if err := db.Where("id = ? AND variant_id IN ?", in.ReleaseID, vids).First(&rel).Error; err != nil {
+				if isMissingRecord(err) {
+					errJSON(c, http.StatusNotFound, "NOT_FOUND", "release not found for this product")
+				} else {
+					errJSON(c, http.StatusInternalServerError, "DB", err.Error())
+				}
+				return
+			}
+			if rel.LANOnly {
+				errJSON(c, http.StatusConflict, "LAN_ONLY", "release is still syncing from the office cache to S3")
+				return
+			}
+			candidates = []store.Release{rel}
+		} else {
+			if err := db.Where("variant_id IN ?", vids).Order("build desc, created_at desc").Limit(20).Find(&candidates).Error; err != nil {
+				errJSON(c, http.StatusInternalServerError, "DB", err.Error())
+				return
+			}
+			// Keep newest release per variant first, ordered by platform icon fidelity.
+			sort.SliceStable(candidates, func(i, j int) bool {
+				pi := iconPlatformPriority(variantByID[candidates[i].VariantID].Platform)
+				pj := iconPlatformPriority(variantByID[candidates[j].VariantID].Platform)
+				if pi != pj {
+					return pi < pj
+				}
+				if candidates[i].Build != candidates[j].Build {
+					return candidates[i].Build > candidates[j].Build
+				}
+				return candidates[i].CreatedAt.After(candidates[j].CreatedAt)
+			})
+		}
+		if len(candidates) == 0 {
+			errJSON(c, http.StatusNotFound, "NO_RELEASES", "no releases found to extract an icon from")
+			return
+		}
+
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Minute)
+		defer cancel()
+		settings, _ := getCachedSettings(db)
+		var s3c *s3client.Client
+		getS3 := func() (*s3client.Client, error) {
+			if s3c != nil {
+				return s3c, nil
+			}
+			if settings.S3Endpoint == "" || settings.S3Bucket == "" || settings.S3AccessKey == "" || settings.S3SecretKey == "" {
+				return nil, errors.New("S3 storage is not configured")
+			}
+			if cfg != nil && cfg.Server.PrivateS3 {
+				cl, err := privateS3Client(settings)
+				if err != nil {
+					return nil, err
+				}
+				s3c = cl
+				return s3c, nil
+			}
+			s3c = s3client.NewClient(settings.S3Endpoint, settings.S3Bucket, settings.S3AccessKey, settings.S3SecretKey)
+			return s3c, nil
+		}
+
+		sawLANOnly := false
+		for _, rel := range candidates {
+			if rel.LANOnly {
+				sawLANOnly = true
+				continue
+			}
+			ext := coalesceFirstNonEmpty(rel.FileExt, detectFileExt(rel.FileName), detectFileExt(rel.StoragePath))
+			if ext != ".ipa" && ext != ".apk" && ext != ".dmg" && ext != ".exe" {
+				continue
+			}
+			localPath := rel.StoragePath
+			cleanupTmp := ""
+			if strings.HasPrefix(rel.StoragePath, "s3://") {
+				cloud, err := getS3()
+				if err != nil {
+					if in.ReleaseID != "" {
+						errJSON(c, http.StatusServiceUnavailable, "S3", err.Error())
+						return
+					}
+					continue
+				}
+				tmp, err := os.CreateTemp("", "aota-icon-*"+ext)
+				if err != nil {
+					errJSON(c, http.StatusInternalServerError, "IO", err.Error())
+					return
+				}
+				tmpPath := tmp.Name()
+				_ = tmp.Close()
+				if _, _, err := downloadS3Object(ctx, cloud, strings.TrimPrefix(rel.StoragePath, "s3://"), tmpPath); err != nil {
+					_ = os.Remove(tmpPath)
+					if in.ReleaseID != "" {
+						errJSON(c, http.StatusBadGateway, "S3", "failed to download release from S3: "+err.Error())
+						return
+					}
+					continue
+				}
+				localPath = tmpPath
+				cleanupTmp = tmpPath
+			} else if _, err := os.Stat(localPath); err != nil {
+				continue
+			}
+
+			iconData := extractReleasePackageIcon(ctx, ext, localPath, rel.FileName, rel.SizeBytes)
+			if cleanupTmp != "" {
+				_ = os.Remove(cleanupTmp)
+			}
+			if len(iconData) == 0 {
+				continue
+			}
+
+			legacyAppID := ""
+			if p.LegacyAppID != nil {
+				legacyAppID = *p.LegacyAppID
+			}
+			_, w, h, err := writeProductIcon(db, p.ID, legacyAppID, rel.VariantID, false, iconData)
+			if err != nil {
+				errJSON(c, http.StatusInternalServerError, "IO", err.Error())
+				return
+			}
+			okJSON(c, http.StatusOK, gin.H{
+				"icon_url":    "/icon/products/" + p.ID,
+				"icon_custom": false,
+				"release_id":  rel.ID,
+				"variant_id":  rel.VariantID,
+				"platform":    variantByID[rel.VariantID].Platform,
+				"version":     rel.Version,
+				"build":       rel.Build,
+				"width":       w,
+				"height":      h,
+				"size_bytes":  len(iconData),
+			})
+			return
+		}
+
+		if sawLANOnly {
+			errJSON(c, http.StatusConflict, "LAN_ONLY", "latest release is still syncing from the office cache to S3")
+			return
+		}
+		errJSON(c, http.StatusUnprocessableEntity, "NO_ICON_FOUND", "no extractable icon was found in this product's releases")
 	}
 }

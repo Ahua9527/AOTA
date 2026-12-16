@@ -5,8 +5,9 @@ import { Icon, PlatformIcon } from '../components/Icon'
 import { ClickToCopyUrl, CopyButton, EmptyState, ProductIcon, QrCodeImage, SegmentedControl, SelectField, SpecularCard, StatusPill, Switch, Tooltip, type SelectOption } from '../components/Primitives'
 import {
   copyText, createShareLink, createVariant, deleteProduct, deleteProductWebhook, deleteRelease, deleteShareLink,
-  deleteVariant, getProduct, getProductWebhook, getVariantSigning, listShareLinks, parseApp, resignRelease,
-  saveProductWebhook, testProductWebhook, updateProduct, updateRelease, updateVariant, uploadRelease, type UploadResponse,
+  deleteVariant, getProduct, getProductWebhook, getVariantSigning, listShareLinks, parseApp, refreshProductIcon,
+  resignRelease, saveProductWebhook, testProductWebhook, updateProduct, updateRelease, updateVariant,
+  uploadProductIcon, uploadRelease, type UploadResponse,
 } from '../lib/api'
 import {
   firstLine, formatBytes, formatDateTime, formatShortDate, isProfileExpired, joinClasses,
@@ -101,6 +102,7 @@ export function WorkbenchPage({ productID, isAdmin, onChanged }: { productID: st
   const [publishing, setPublishing] = useState(false)
   const [expandedRelease, setExpandedRelease] = useState('')
   const [qrOpen, setQrOpen] = useState(false)
+  const [iconRev, setIconRev] = useState(0)
   const [modal, setModal] = useState<
     | null
     | { kind: 'variant'; variant: AdminVariant | null }
@@ -126,6 +128,7 @@ export function WorkbenchPage({ productID, isAdmin, onChanged }: { productID: st
     setTab('releases')
     setPublishing(false)
     setExpandedRelease('')
+    setIconRev(0)
     void load()
   }, [load])
 
@@ -167,6 +170,7 @@ export function WorkbenchPage({ productID, isAdmin, onChanged }: { productID: st
 
   const product = detail?.product
   const installUrl = product ? `${window.location.origin}/products/${product.slug}` : ''
+  const iconCacheKey = product ? `${product.updated_at || ''}-${iconRev}` : ''
 
   async function runAction(fn: () => Promise<void>, okMsg: string, failMsg = t('common.actionFailed'), reloadAfter = true) {
     try {
@@ -211,7 +215,7 @@ export function WorkbenchPage({ productID, isAdmin, onChanged }: { productID: st
       <SpecularCard className="wb-hero">
         <div className="wb-hero-main">
           <div className="wb-identity">
-            <ProductIcon src={product.icon_url} name={product.name} className="prod-icon prod-icon--xl" />
+            <ProductIcon src={product.icon_url} cacheKey={iconCacheKey} name={product.name} className="prod-icon prod-icon--xl" />
             <div className="wb-identity-copy">
               <div className="wb-title-row">
                 <h1 className="page-title">{product.name}</h1>
@@ -385,10 +389,11 @@ export function WorkbenchPage({ productID, isAdmin, onChanged }: { productID: st
               <PublishPanel
                 key={`${activeVariant.id}-${publishing}`}
                 product={product}
+                iconCacheKey={iconCacheKey}
                 variants={activeVariants}
                 initialVariant={activeVariant}
                 onCancel={() => setPublishing(false)}
-                onPublished={async () => { await load(); onChanged() }}
+                onPublished={async () => { setIconRev((n) => n + 1); await load(); onChanged() }}
               />
             ) : releaseRows.length === 0 ? (
               <EmptyState
@@ -548,8 +553,10 @@ export function WorkbenchPage({ productID, isAdmin, onChanged }: { productID: st
       ) : (
         <ProductSettingsTab
           product={product}
+          iconCacheKey={iconCacheKey}
           usage={detail.usage}
           onSaved={async () => { await load(); onChanged() }}
+          onIconChanged={async () => { setIconRev((n) => n + 1); await load(); onChanged() }}
           onDeleted={() => { onChanged(); navigate('/products') }}
         />
       )}
@@ -943,11 +950,13 @@ function DistributionTab({
 }
 
 function ProductSettingsTab({
-  product, usage, onSaved, onDeleted,
+  product, iconCacheKey, usage, onSaved, onIconChanged, onDeleted,
 }: {
   product: ProductDetail['product']
+  iconCacheKey: string
   usage?: { size_bytes: number; release_count: number }
   onSaved: () => Promise<void>
+  onIconChanged: () => Promise<void>
   onDeleted: () => void
 }) {
   const { t } = useTranslation()
@@ -960,6 +969,9 @@ function ProductSettingsTab({
   })
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
+  const [iconBusy, setIconBusy] = useState<'upload' | 'refresh' | null>(null)
+  const iconInputRef = useRef<HTMLInputElement>(null)
+  const hasReleases = Boolean(usage && usage.release_count > 0)
 
   useEffect(() => {
     setF({
@@ -1009,8 +1021,98 @@ function ProductSettingsTab({
     }
   }
 
+  async function handleUploadIcon(file: File | null) {
+    if (!file) return
+    if (file.size > 5 * 1024 * 1024) {
+      notify(t('workbench.iconTooLarge'), 'danger')
+      return
+    }
+    setIconBusy('upload')
+    try {
+      const res = await uploadProductIcon(product.id, file)
+      const dims = res.width && res.height ? ` (${res.width}×${res.height})` : ''
+      notify(t('workbench.iconUploadedToast', { dims }), 'success')
+      await onIconChanged()
+    } catch (err) {
+      notify(err instanceof Error ? err.message : t('common.actionFailed'), 'danger')
+    } finally {
+      setIconBusy(null)
+      if (iconInputRef.current) iconInputRef.current.value = ''
+    }
+  }
+
+  async function handleRefreshIcon() {
+    setIconBusy('refresh')
+    try {
+      const res = await refreshProductIcon(product.id)
+      const label = res.version ? releaseLabel(res.version, res.build) : ''
+      const dims = res.width && res.height ? ` (${res.width}×${res.height})` : ''
+      notify(
+        label
+          ? t('workbench.iconRefreshedFromToast', { label, dims })
+          : t('workbench.iconRefreshedToast', { dims }),
+        'success',
+      )
+      await onIconChanged()
+    } catch (err) {
+      notify(err instanceof Error ? err.message : t('common.actionFailed'), 'danger')
+    } finally {
+      setIconBusy(null)
+    }
+  }
+
   return (
     <div className="settings-stack">
+      <section className="panel-card">
+        <div className="panel-head">
+          <div>
+            <h2 className="panel-title">{t('workbench.settingsIconTitle')}</h2>
+            <p className="panel-desc">{t('workbench.settingsIconDesc')}</p>
+          </div>
+          {product.icon_url ? (
+            <StatusPill
+              tone={product.icon_custom ? 'signal' : 'ready'}
+              label={product.icon_custom ? t('workbench.iconSourceCustom') : t('workbench.iconSourceAuto')}
+            />
+          ) : null}
+        </div>
+        <div className="icon-editor-row">
+          <ProductIcon src={product.icon_url} cacheKey={iconCacheKey} name={product.name} className="prod-icon prod-icon--xl" />
+          <div className="icon-editor-body">
+            <p className="hint-line">
+              {product.icon_custom ? t('workbench.iconHintCustom') : t('workbench.iconHintAuto')}
+            </p>
+            <div className="row-actions">
+              <input
+                ref={iconInputRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/gif"
+                className="visually-hidden"
+                onChange={(e) => void handleUploadIcon(e.target.files?.[0] || null)}
+              />
+              <button
+                type="button"
+                className="btn btn--soft btn--sm"
+                disabled={iconBusy !== null}
+                onClick={() => iconInputRef.current?.click()}
+              >
+                <Icon name="upload" size={14} />
+                <span>{iconBusy === 'upload' ? t('workbench.iconUploading') : t('workbench.iconUploadBtn')}</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn--soft btn--sm"
+                disabled={!hasReleases || iconBusy !== null}
+                onClick={() => void handleRefreshIcon()}
+              >
+                <Icon name="refresh" size={14} />
+                <span>{iconBusy === 'refresh' ? t('workbench.iconRefreshing') : t('workbench.iconRefreshBtn')}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
       <section className="panel-card">
         <div className="panel-head">
           <div>
@@ -1304,9 +1406,10 @@ function VariantModal({
 }
 
 function PublishPanel({
-  product, variants, initialVariant, onCancel, onPublished,
+  product, iconCacheKey, variants, initialVariant, onCancel, onPublished,
 }: {
   product: ProductDetail['product']
+  iconCacheKey: string
   variants: AdminVariant[]
   initialVariant: AdminVariant
   onCancel: () => void
@@ -1320,6 +1423,7 @@ function PublishPanel({
   const [build, setBuild] = useState('')
   const [channel, setChannel] = useState('')
   const [changelog, setChangelog] = useState('')
+  const [updateIcon, setUpdateIcon] = useState(false)
   const [parsing, setParsing] = useState(false)
   const [parseNote, setParseNote] = useState('')
   const [dragging, setDragging] = useState(false)
@@ -1362,6 +1466,7 @@ function PublishPanel({
     if (build.trim()) form.append('build', build.trim())
     if (channel.trim()) form.append('channel', channel.trim())
     if (changelog.trim()) form.append('changelog', changelog.trim())
+    if (updateIcon) form.append('update_icon', 'true')
     try {
       const res = await uploadRelease(form, setProgress)
       setReceipt(res)
@@ -1468,6 +1573,12 @@ function PublishPanel({
             <Field label={t('workbench.changelogLabel')}>
               <textarea className="input textarea" value={changelog} onChange={(e) => setChangelog(e.target.value)} rows={4} placeholder={t('workbench.changelogTextareaPlaceholder')} />
             </Field>
+            <Switch
+              checked={updateIcon}
+              onChange={setUpdateIcon}
+              label={t('workbench.updateIconLabel')}
+              description={product.icon_custom ? t('workbench.updateIconDescCustom') : t('workbench.updateIconDescAuto')}
+            />
             {error ? <p className="form-error" role="alert">{error}</p> : null}
             <div className="row-actions">
               <button type="submit" className="btn btn--primary cta-sheen" disabled={parsing}>
@@ -1484,7 +1595,7 @@ function PublishPanel({
         <div className="pub-preview-label">{t('workbench.livePreviewLabel')}</div>
         <div className="pub-preview-phone">
           <div className="preview-notch" aria-hidden="true" />
-          <ProductIcon src={product.icon_url} name={product.name} className="preview-icon" />
+          <ProductIcon src={product.icon_url} cacheKey={iconCacheKey} name={product.name} className="preview-icon" />
           <strong className="preview-name">{product.name}</strong>
           <span className="preview-meta">{previewMeta}</span>
           <span className="preview-cta">{platform === 'ios' ? t('workbench.previewCtaIOS') : t('workbench.previewCtaOther')}</span>

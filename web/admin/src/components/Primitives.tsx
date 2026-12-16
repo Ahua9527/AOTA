@@ -424,29 +424,33 @@ export function ClickToCopyUrl({
 
 /** Product icon tile with automatic light/dark contrast backdrop for transparent artwork. */
 export function ProductIcon({
-  src, name, className = 'prod-icon', style, alt,
+  src, cacheKey, name, className = 'prod-icon', style, alt,
 }: {
   src?: string
+  cacheKey?: string | number
   name: string
   className?: string
   style?: CSSProperties
   alt?: string
 }) {
   const imgRef = useRef<HTMLImageElement>(null)
-  const { tone, failed, onLoad, onError } = useIconTone(src)
-  const showImg = Boolean(src) && !failed
+  const effectiveSrc = src && cacheKey !== undefined && cacheKey !== ''
+    ? `${src}${src.includes('?') ? '&' : '?'}v=${encodeURIComponent(String(cacheKey))}`
+    : src
+  const { tone, failed, onLoad, onError } = useIconTone(effectiveSrc)
+  const showImg = Boolean(effectiveSrc) && !failed
 
   useEffect(() => {
     const el = imgRef.current
     if (showImg && el?.complete && el.naturalWidth > 0) onLoad(el)
-  }, [showImg, src, onLoad])
+  }, [showImg, effectiveSrc, onLoad])
 
   return (
     <span className={joinClasses(className, showImg && `icon-surface--${tone}`)} style={style}>
       {showImg ? (
         <img
           ref={imgRef}
-          src={src}
+          src={effectiveSrc}
           alt={alt ?? name}
           onLoad={(e) => onLoad(e.currentTarget)}
           onError={onError}

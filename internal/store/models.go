@@ -3,15 +3,17 @@ package store
 import "time"
 
 type Product struct {
-	ID          string    `gorm:"primaryKey;size:64" json:"id"`
-	Slug        string    `gorm:"uniqueIndex;size:128" json:"slug"`
-	Name        string    `gorm:"size:255" json:"name"`
-	Description string    `gorm:"type:text" json:"description"`
-	IconPath    string    `gorm:"size:255" json:"icon_path"`
-	Published   bool      `gorm:"default:true;index" json:"published"`
-	LegacyAppID *string   `gorm:"uniqueIndex;size:64" json:"legacy_app_id,omitempty"`
-	CreatedAt   time.Time `gorm:"index" json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	ID            string    `gorm:"primaryKey;size:64" json:"id"`
+	Slug          string    `gorm:"uniqueIndex;size:128" json:"slug"`
+	Name          string    `gorm:"size:255" json:"name"`
+	Description   string    `gorm:"type:text" json:"description"`
+	IconPath      string    `gorm:"size:255" json:"icon_path"`
+	IconVariantID string    `gorm:"size:64" json:"icon_variant_id,omitempty"`
+	IconCustom    bool      `gorm:"default:false" json:"icon_custom,omitempty"`
+	Published     bool      `gorm:"default:true;index" json:"published"`
+	LegacyAppID   *string   `gorm:"uniqueIndex;size:64" json:"legacy_app_id,omitempty"`
+	CreatedAt     time.Time `gorm:"index" json:"created_at"`
+	UpdatedAt     time.Time `json:"updated_at"`
 	// RetainReleases keeps only the newest N releases per variant; 0 keeps all.
 	RetainReleases int `gorm:"default:0" json:"retain_releases"`
 	// AccessMode gates the install page: "" or "public" (anyone with the link),
@@ -87,6 +89,7 @@ type UploadSession struct {
 	S3Endpoint   string `gorm:"size:512"`
 	S3Bucket     string `gorm:"size:255"`
 	Smart        bool
+	UpdateIcon   bool
 	Version      string `gorm:"size:64"`
 	Build        int64
 	Channel      string `gorm:"size:64"`

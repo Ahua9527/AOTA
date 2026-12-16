@@ -1153,6 +1153,8 @@ select.input {
 /* ── Panel Cards & Bento Grids ── */
 .bento-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
 .settings-stack { display: flex; flex-direction: column; gap: 18px; }
+.icon-editor-row { display: flex; align-items: center; gap: 18px; flex-wrap: wrap; }
+.icon-editor-body { flex: 1; min-width: 220px; display: flex; flex-direction: column; gap: 10px; }
 .panel-card {
   background: var(--bg-elevated);
   border: 1px solid var(--hairline);

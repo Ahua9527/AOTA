@@ -193,6 +193,7 @@ export function App() {
                         <span className="rail-prod-dot" style={{ background: p.published ? '#13804b' : '#b8bac2' }} aria-hidden="true" />
                         <ProductIcon
                           src={p.icon_url}
+                          cacheKey={p.updated_at}
                           name={p.name}
                           alt=""
                           className="rail-prod-avatar"

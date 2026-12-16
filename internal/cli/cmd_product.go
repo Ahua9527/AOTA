@@ -38,13 +38,14 @@ func (a *App) confirmDelete(args []string, name, usage string, del func(*client.
 }
 
 func (a *App) runProduct(ctx context.Context, args []string) error {
-	return a.dispatch(args, "product", "aota product <list|get|create|update|publish|unpublish|delete> [flags]", map[string]func([]string) error{
+	return a.dispatch(args, "product", "aota product <list|get|create|update|icon|publish|unpublish|delete> [flags]", map[string]func([]string) error{
 		"list":      func(r []string) error { return a.runProductList(ctx, r) },
 		"ls":        func(r []string) error { return a.runProductList(ctx, r) },
 		"get":       func(r []string) error { return a.runProductGet(ctx, r) },
 		"show":      func(r []string) error { return a.runProductGet(ctx, r) },
 		"create":    func(r []string) error { return a.runProductCreate(ctx, r) },
 		"update":    func(r []string) error { return a.runProductUpdate(ctx, r) },
+		"icon":      func(r []string) error { return a.runProductIcon(ctx, r) },
 		"publish":   func(r []string) error { return a.runProductSetPublished(ctx, r, true) },
 		"unpublish": func(r []string) error { return a.runProductSetPublished(ctx, r, false) },
 		"delete": func(r []string) error {
@@ -242,4 +243,45 @@ func (a *App) runProductSetPublished(ctx context.Context, args []string, publish
 	}
 	u := res.Server + "/products/" + p.Slug
 	return a.emit(map[string]any{"product": p, "page_url": u}, "Product %s (%s) published=%v\nPage URL: %s\n", p.ID, p.Slug, p.Published, u)
+}
+
+func (a *App) runProductIcon(ctx context.Context, args []string) error {
+	const usage = "aota product icon <id|slug> (--file <image-path> | --refresh [--release <id>] [--variant <id>])"
+	if a.Global.Help {
+		fmt.Fprintln(a.Stdout, "Usage: "+usage)
+		return nil
+	}
+	fs := flag.NewFlagSet("product icon", flag.ContinueOnError)
+	filePath := fs.String("file", "", "")
+	refresh := fs.Bool("refresh", false, "")
+	releaseID := fs.String("release", "", "")
+	variantID := fs.String("variant", "", "")
+	pos, err := parseFlagsInterspersed(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return &UsageError{Code: "INVALID_ARGS", Message: "usage: " + usage}
+	}
+	fp := strings.TrimSpace(*filePath)
+	if (fp == "" && !*refresh) || (fp != "" && *refresh) {
+		return &UsageError{Code: "INVALID_ARGS", Message: "specify either --file <image-path> or --refresh"}
+	}
+	c, _, err := a.newClient(true)
+	if err != nil {
+		return err
+	}
+	if fp != "" {
+		res, err := c.UploadProductIcon(ctx, pos[0], fp)
+		if err != nil {
+			return err
+		}
+		return a.emit(res, "Updated custom icon for %s (%dx%d) -> %s\n", pos[0], res.Width, res.Height, res.IconURL)
+	}
+	res, err := c.RefreshProductIcon(ctx, pos[0], strings.TrimSpace(*releaseID), strings.TrimSpace(*variantID))
+	if err != nil {
+		return err
+	}
+	return a.emit(res, "Refreshed icon for %s from release %s (%s v%s build %d, %dx%d) -> %s\n",
+		pos[0], res.ReleaseID, res.Platform, valueOrDash(res.Version), res.Build, res.Width, res.Height, res.IconURL)
 }

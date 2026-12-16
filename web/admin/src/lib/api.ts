@@ -1,7 +1,7 @@
 import i18n from '../i18n'
 import type {
   AccessMode, AccessToken, AdminRelease, AdminVariant, BackupResult, BatchRegisterResult, EventItem,
-  IOSDevice, IOSVariantOption, ManualResignResult, ProductDetail, ProductSummary, ProductWebhook,
+  IOSDevice, IOSVariantOption, ManualResignResult, ProductDetail, ProductIconResult, ProductSummary, ProductWebhook,
   ReleaseUpdateInput, ShareLink, SigningSecret, SystemSettings, TelemetrySummary, TelemetryTrace,
   VariantOption, VariantSigning, WebhookKind, WhoAmI,
 } from '../types'
@@ -70,6 +70,9 @@ export function translateApiMessage(message?: string, code?: string): string {
   if (code === 'APPLE_NOT_CONFIGURED') return t('errors.appleSettingsRequired')
   if (code === 'APPLE') return t('errors.appleRejected', { raw })
   if (code === 'TOO_LARGE') return t('errors.tooLarge')
+  if (code === 'INVALID_ICON') return t('errors.invalidIcon')
+  if (code === 'NO_ICON_FOUND') return t('errors.noIconFound')
+  if (code === 'NO_RELEASES') return t('errors.noReleasesForIcon')
   if (code === 'BACKUP_FAILED') return t('errors.backupFailedWithMsg', { raw })
   const mappedKey = ERR_MAP.find(([p]) => p.test(raw))?.[1]
   return mappedKey ? t(mappedKey) : raw || t('errors.requestFailed')
@@ -101,6 +104,13 @@ export const listProducts = async (): Promise<ProductSummary[]> => (await api<{ 
 export const getProduct = (id: string) => api<ProductDetail>(`/admin/api/products/${enc(id)}`)
 export const createProduct = (input: { name: string; slug?: string; description?: string; published?: boolean }) => jsonReq<{ product: ProductDetail['product'] }>('/admin/api/products', 'POST', input)
 export const updateProduct = (id: string, input: Partial<{ name: string; slug: string; description: string; published: boolean; retain_releases: number; access_mode: AccessMode; password: string }>) => jsonReq<{ product: ProductDetail['product'] }>(`/admin/api/products/${enc(id)}`, 'PUT', input)
+export function uploadProductIcon(pid: string, file: File) {
+  const form = new FormData()
+  form.append('icon', file)
+  return api<ProductIconResult>(`/admin/api/products/${enc(pid)}/icon`, { method: 'PUT', body: form })
+}
+export const refreshProductIcon = (pid: string, input?: { release_id?: string; variant_id?: string }) =>
+  jsonReq<ProductIconResult>(`/admin/api/products/${enc(pid)}/icon/refresh`, 'POST', input)
 export const deleteProduct = (id: string) => jsonReq<void>(`/admin/api/products/${enc(id)}`, 'DELETE')
 export const createVariant = (pid: string, input: Partial<AdminVariant> & { platform: string }) => jsonReq<{ variant: AdminVariant }>(`/admin/api/products/${enc(pid)}/variants`, 'POST', input)
 export const updateVariant = (id: string, input: Partial<AdminVariant>) => jsonReq<{ variant: AdminVariant }>(`/admin/api/variants/${enc(id)}`, 'PUT', input)
