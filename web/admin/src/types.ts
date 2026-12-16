@@ -137,12 +137,140 @@ export interface VariantOption extends IOSVariantOption {
 export interface EventItem {
   ts: string
   type: string
+  product_id?: string
   app_id: string
   variant_id: string
   release_id: string
+  session_id?: string
+  device_id?: string
+  status?: string
+  error_code?: string
+  duration_ms?: number
   ip: string
   ua: string
   extra: string
+}
+
+export interface TelemetryFunnelStep {
+  key: string
+  ios_only?: boolean
+  sessions: number
+  events: number
+  rate_from_start: number
+  rate_from_prev: number
+}
+
+export interface TelemetryLatencyStat {
+  samples: number
+  median_ms: number
+  p90_ms: number
+}
+
+export interface TelemetryBucket {
+  code: string
+  type?: string
+  count: number
+  sessions: number
+}
+
+export interface TelemetryFeedbackItem {
+  ts: string
+  code: string
+  note?: string
+  phase?: string
+  product_id?: string
+  variant_id?: string
+  release_id?: string
+  session_id?: string
+  device_id?: string
+  device_name?: string
+  model?: string
+  model_name?: string
+  os_version?: string
+  ip?: string
+  ua?: string
+}
+
+export interface TelemetrySessionSummary {
+  session_id?: string
+  device_id?: string
+  device_name?: string
+  model?: string
+  model_name?: string
+  os_version?: string
+  product_id?: string
+  product_name?: string
+  variant_id?: string
+  release_id?: string
+  platform?: string
+  last_stage: string
+  outcome: 'completed' | 'waiting' | 'blocked' | 'issue' | 'dropped' | string
+  issue_code?: string
+  retry_count: number
+  event_count: number
+  started_at: string
+  last_seen_at: string
+  ip?: string
+}
+
+export interface TelemetrySummary {
+  window: {
+    from?: string
+    to?: string
+    days: number
+    total_events: number
+    total_sessions: number
+    truncated?: boolean
+  }
+  funnel: TelemetryFunnelStep[]
+  latencies: {
+    profile_install: TelemetryLatencyStat
+    admin_approval: TelemetryLatencyStat
+    resign: TelemetryLatencyStat
+    install_to_download: TelemetryLatencyStat
+    lan_probe: TelemetryLatencyStat
+  }
+  blockers: TelemetryBucket[]
+  failures: TelemetryBucket[]
+  friction: TelemetryBucket[]
+  feedback: {
+    total: number
+    by_code: TelemetryBucket[]
+    recent: TelemetryFeedbackItem[]
+  }
+  recent_sessions: TelemetrySessionSummary[]
+}
+
+export interface TelemetryTraceEvent {
+  id: number
+  ts: string
+  type: string
+  product_id?: string
+  product_name?: string
+  app_id?: string
+  variant_id?: string
+  platform?: string
+  release_id?: string
+  release_label?: string
+  session_id?: string
+  device_id?: string
+  status?: string
+  error_code?: string
+  duration_ms?: number
+  ip?: string
+  ua?: string
+  extra?: string
+}
+
+export interface TelemetryTrace {
+  session_id?: string
+  linked_sessions: string[]
+  device?: IOSDevice | null
+  total: number
+  retry_count: number
+  feedback_codes?: string[]
+  total_duration_ms: number
+  events: TelemetryTraceEvent[]
 }
 
 export interface SystemSettings {

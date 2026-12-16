@@ -21,8 +21,29 @@ export function parsedMinOSLabel(v?: string): string {
   return api ? `Android ${ANDROID_VERSIONS[api] || `API ${api}`}` : v || ''
 }
 
-const KNOWN_EVENTS = new Set(['visit', 'click', 'download', 'install', 'bind', 'upload', 'device.pending', 'resign', 'resign_failed'])
+const KNOWN_EVENTS = new Set([
+  'visit', 'page.blocked', 'gate.unlock_ok', 'gate.unlock_failed',
+  'click', 'download', 'download.failed', 'install', 'install.retry', 'install.switch_public',
+  'install.issue_feedback', 'manifest.fetch', 'lan.probe',
+  'bind', 'profile.redownload', 'enroll.skip_direct',
+  'udid.profile_served', 'udid.callback_ok', 'udid.callback_failed', 'udid.claim_ok', 'udid.claim_failed',
+  'device.pending', 'apple.register_ok', 'apple.register_failed',
+  'waiting.entered', 'waiting.recheck',
+  'upload', 'resign', 'resign_failed',
+])
 export const eventTypeLabel = (t: string) => (KNOWN_EVENTS.has(t) ? i18n.t(`events.${t}`) : t)
+export function formatDurationMs(ms?: number): string {
+  if (!ms || ms <= 0) return '—'
+  if (ms < 1000) return `${Math.round(ms)}ms`
+  const sec = ms / 1000
+  if (sec < 60) return `${sec.toFixed(sec >= 10 ? 0 : 1)}s`
+  const mins = Math.floor(sec / 60)
+  const remSec = Math.round(sec % 60)
+  if (mins < 60) return `${mins}m ${String(remSec).padStart(2, '0')}s`
+  const hrs = Math.floor(mins / 60)
+  const remMin = mins % 60
+  return `${hrs}h ${String(remMin).padStart(2, '0')}m`
+}
 export const joinClasses = (...parts: Array<string | false | null | undefined>) => parts.filter(Boolean).join(' ')
 export const slugify = (v: string) => v.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
 export const firstLine = (v?: string) => v?.split(/\r?\n/).map((s) => s.replace(/^\s*[-*•]\s*/, '').trim()).find(Boolean) || ''

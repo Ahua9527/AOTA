@@ -1,5 +1,5 @@
 export type Platform = 'ios' | 'android' | 'macos' | 'windows' | 'linux'
-export type SheetKind = '' | 'history' | 'platforms' | 'share'
+export type SheetKind = '' | 'history' | 'platforms' | 'share' | 'feedback'
 export interface ReleaseActions { download?: string; release_page?: string; ios_manifest?: string; ios_install?: string }
 export interface ProvisioningProfile {
   uuid: string; name: string; team_name: string; bundle_id: string; platform: string; profile_type: string

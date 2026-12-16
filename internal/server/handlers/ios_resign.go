@@ -29,11 +29,38 @@ import (
 var iosResignMu sync.Mutex
 
 // resignNotify tracks newly registered iOS devices waiting for a queued
-// auto-resign of a release to complete so the product group can be notified.
+// auto-resign of a release to complete so the product group can be notified,
+// along with when resigning was queued for telemetry latency tracking.
 var resignNotify = struct {
 	sync.Mutex
-	pending map[string][]store.IOSDevice
-}{pending: map[string][]store.IOSDevice{}}
+	pending   map[string][]store.IOSDevice
+	startedAt map[string]time.Time
+}{pending: map[string][]store.IOSDevice{}, startedAt: map[string]time.Time{}}
+
+func markResignStarted(releaseID string) {
+	if releaseID == "" {
+		return
+	}
+	resignNotify.Lock()
+	defer resignNotify.Unlock()
+	if _, ok := resignNotify.startedAt[releaseID]; !ok {
+		resignNotify.startedAt[releaseID] = time.Now()
+	}
+}
+
+func takeResignDurationMs(releaseID string) int64 {
+	if releaseID == "" {
+		return 0
+	}
+	resignNotify.Lock()
+	defer resignNotify.Unlock()
+	t, ok := resignNotify.startedAt[releaseID]
+	delete(resignNotify.startedAt, releaseID)
+	if !ok || t.IsZero() {
+		return 0
+	}
+	return max(int64(0), time.Since(t).Milliseconds())
+}
 
 func addResignNotifyDevices(releaseID string, devices []store.IOSDevice) {
 	if releaseID == "" || len(devices) == 0 {
@@ -41,6 +68,9 @@ func addResignNotifyDevices(releaseID string, devices []store.IOSDevice) {
 	}
 	resignNotify.Lock()
 	defer resignNotify.Unlock()
+	if _, ok := resignNotify.startedAt[releaseID]; !ok {
+		resignNotify.startedAt[releaseID] = time.Now()
+	}
 	cur := resignNotify.pending[releaseID]
 	seen := make(map[string]bool, len(cur))
 	for _, d := range cur {
@@ -246,6 +276,7 @@ func triggerManualIOSResign(db *gorm.DB, cfg *config.Config, rel store.Release, 
 		Status:    "queued",
 		SHA256:    rel.SHA256,
 	}
+	markResignStarted(rel.ID)
 	if useCache {
 		queueLANResign(db, cfg, rel)
 		res.Via = "lan_cache"
@@ -300,12 +331,43 @@ func AdminResignRelease(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 // resign_failed event, and notifies the product webhook if auto-resign
 // succeeded for newly registered device(s).
 func recordResign(db *gorm.DB, cfg *config.Config, rel store.Release, err error) {
-	ev := store.Event{Type: "resign", VariantID: rel.VariantID, ReleaseID: rel.ID}
+	devs := takeResignNotifyDevices(rel.ID)
+	durationMs := takeResignDurationMs(rel.ID)
+	var v store.Variant
+	_ = db.Select("product_id").Where("id = ?", rel.VariantID).First(&v).Error
+
+	ev := store.Event{
+		Type:       "resign",
+		ProductID:  v.ProductID,
+		VariantID:  rel.VariantID,
+		ReleaseID:  rel.ID,
+		Status:     "ok",
+		DurationMs: durationMs,
+		Ts:         time.Now(),
+	}
+	if len(devs) == 1 {
+		ev.DeviceID = devs[0].ID
+		ev.SessionID = resolveSessionIDForDevice(db, devs[0].ID)
+	}
+	extraMap := map[string]any{}
+	if len(devs) > 0 {
+		ids := make([]string, 0, len(devs))
+		for _, d := range devs {
+			if d.ID != "" {
+				ids = append(ids, d.ID)
+			}
+		}
+		if len(ids) > 0 {
+			extraMap["device_ids"] = ids
+		}
+	}
 	if err != nil {
 		log.Printf("[resign] release %s: %v", rel.ID, err)
-		ev.Type, ev.Extra = "resign_failed", err.Error()
-		var v store.Variant
-		_ = db.Select("product_id").Where("id = ?", rel.VariantID).First(&v).Error
+		ev.Type = "resign_failed"
+		ev.Status = "failed"
+		ev.ErrorCode = "SIGNING_FAILED"
+		extraMap["error"] = err.Error()
+		ev.Extra = encodeExtraJSON(extraMap)
 		recordServerDetectedIssue(db, cfg, detectedIssueInput{
 			Source:     "api",
 			Operation:  issuereport.OperationResign,
@@ -317,9 +379,11 @@ func recordResign(db *gorm.DB, cfg *config.Config, rel store.Release, err error)
 			ReleaseID:  rel.ID,
 			Context:    map[string]string{"version": rel.Version},
 		})
+	} else if len(extraMap) > 0 {
+		ev.Extra = encodeExtraJSON(extraMap)
 	}
 	_ = db.Create(&ev).Error
-	if devs := takeResignNotifyDevices(rel.ID); err == nil && len(devs) > 0 {
+	if err == nil && len(devs) > 0 {
 		go notifyDevicesReadyAfterResign(db, cfg, rel, devs)
 	}
 }

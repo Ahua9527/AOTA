@@ -6,6 +6,7 @@ import { LanguageToggle } from './LanguageToggle'
 import { ThemeToggle } from './ThemeToggle'
 import { unlockProduct } from '../lib/api'
 import { joinClasses } from '../lib/format'
+import { trackTelemetry } from '../lib/telemetry'
 import type { AccessMode, ProductInfo } from '../types'
 
 /** Shown instead of the install page until the visitor has access. */
@@ -31,8 +32,10 @@ export function AccessGate({
     setBusy(true); setError('')
     try {
       await unlockProduct(productKey, { password })
+      trackTelemetry({ type: 'gate.unlock_ok', productID: product.id, status: 'ok', extra: { mode } })
       onUnlocked()
     } catch (err) {
+      trackTelemetry({ type: 'gate.unlock_failed', productID: product.id, status: 'failed', errorCode: 'UNLOCK_FAILED', extra: { mode } })
       setError(err instanceof Error ? err.message : t('common.verifyFailedRetry'))
       setBusy(false)
       setShake(true)

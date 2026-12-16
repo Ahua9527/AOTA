@@ -79,7 +79,7 @@ func TestSchemaMatchesCodeContracts(t *testing.T) {
 		top := strings.Fields(path)[0]
 		seenTop[top] = true
 	}
-	for _, top := range []string{"doctor", "auth", "product", "variant", "release", "device", "event", "settings", "token", "webhook", "issue", "skill"} {
+	for _, top := range []string{"doctor", "auth", "product", "variant", "release", "device", "event", "telemetry", "settings", "token", "webhook", "issue", "skill"} {
 		if !seenTop[top] {
 			t.Errorf("top-level command %q missing from aota schema", top)
 		}

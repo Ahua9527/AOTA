@@ -508,13 +508,37 @@ func (c *Client) AppleListDevices(ctx context.Context) ([]map[string]any, error)
 }
 
 type ListEventsOptions struct {
-	Type, AppID, VariantID, ReleaseID, From, To string
-	Limit, Offset                               int
+	Type, ProductID, AppID, VariantID, ReleaseID, SessionID, DeviceID, Status, ErrorCode, From, To string
+	Limit, Offset                                                                                  int
 }
 
 func (c *Client) ListEvents(ctx context.Context, o ListEventsOptions) (*EventListData, error) {
 	return doReq[EventListData](c, ctx, http.MethodGet, "/admin/api/events",
-		buildQuery("type", o.Type, "app_id", o.AppID, "variant_id", o.VariantID, "release_id", o.ReleaseID, "from", o.From, "to", o.To, "limit", intStr(o.Limit), "offset", intStr(o.Offset)), nil)
+		buildQuery(
+			"type", o.Type, "product_id", o.ProductID, "app_id", o.AppID, "variant_id", o.VariantID, "release_id", o.ReleaseID,
+			"session_id", o.SessionID, "device_id", o.DeviceID, "status", o.Status, "error_code", o.ErrorCode,
+			"from", o.From, "to", o.To, "limit", intStr(o.Limit), "offset", intStr(o.Offset),
+		), nil)
+}
+
+type TelemetrySummaryOptions struct {
+	ProductID, VariantID, ReleaseID, Platform, From, To, Days string
+}
+
+func (c *Client) TelemetrySummary(ctx context.Context, o TelemetrySummaryOptions) (*TelemetrySummaryData, error) {
+	return doReq[TelemetrySummaryData](c, ctx, http.MethodGet, "/admin/api/telemetry/summary",
+		buildQuery("product_id", o.ProductID, "variant_id", o.VariantID, "release_id", o.ReleaseID,
+			"platform", o.Platform, "from", o.From, "to", o.To, "days", o.Days), nil)
+}
+
+type TelemetryTraceOptions struct {
+	SessionID, DeviceID, UDID string
+	Limit                     int
+}
+
+func (c *Client) TelemetryTrace(ctx context.Context, o TelemetryTraceOptions) (*TelemetryTraceData, error) {
+	return doReq[TelemetryTraceData](c, ctx, http.MethodGet, "/admin/api/telemetry/trace",
+		buildQuery("session_id", o.SessionID, "device_id", o.DeviceID, "udid", o.UDID, "limit", intStr(o.Limit)), nil)
 }
 
 func (c *Client) ExportCSV(ctx context.Context, kind string, params url.Values, w io.Writer) error {

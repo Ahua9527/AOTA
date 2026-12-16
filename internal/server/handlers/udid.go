@@ -90,6 +90,7 @@ func ConsumeUDIDClaim(db *gorm.DB) gin.HandlerFunc {
 		if len(claim) == 64 {
 			now, qdb := time.Now(), db.WithContext(c.Request.Context())
 			var sessionToken string
+			var claimed store.UDIDNonce
 			err := qdb.Transaction(func(tx *gorm.DB) error {
 				var reg store.UDIDNonce
 				err := tx.Where("claim_token_hash = ? AND used = ? AND claim_used = ? AND claim_expires_at > ?", deviceTokenHash(claim), true, false, now).
@@ -109,12 +110,53 @@ func ConsumeUDIDClaim(db *gorm.DB) gin.HandlerFunc {
 					return err
 				}
 				sessionToken = tok
+				claimed = reg
 				return nil
 			})
 			if err == nil && sessionToken != "" {
 				setDeviceCookie(c, registeredDeviceCookie, sessionToken, deviceRegistrationTTL)
 				setDeviceCookie(c, pendingDeviceCookie, "", -time.Second)
+				sid := sessionIDFromContext(c, claimed.SessionID)
+				recordTelemetryEvent(qdb, store.Event{
+					Type:       "udid.claim_ok",
+					AppID:      claimed.AppID,
+					VariantID:  claimed.VariantID,
+					ReleaseID:  claimed.ReleaseID,
+					SessionID:  sid,
+					DeviceID:   claimed.DeviceID,
+					Status:     "ok",
+					DurationMs: max(int64(0), now.Sub(claimed.CreatedAt).Milliseconds()),
+					IP:         c.ClientIP(),
+					UA:         c.Request.UserAgent(),
+					Ts:         now,
+				})
+			} else {
+				recordTelemetryEvent(qdb, store.Event{
+					Type:      "udid.claim_failed",
+					VariantID: c.Query("variant"),
+					ReleaseID: c.Query("r"),
+					SessionID: sessionIDFromContext(c, ""),
+					Status:    "failed",
+					ErrorCode: "INVALID_OR_EXPIRED_CLAIM",
+					IP:        c.ClientIP(),
+					UA:        c.Request.UserAgent(),
+					Extra:     encodeExtraJSON(map[string]any{"path": c.Request.URL.Path}),
+					Ts:        now,
+				})
 			}
+		} else {
+			recordTelemetryEvent(db.WithContext(c.Request.Context()), store.Event{
+				Type:      "udid.claim_failed",
+				VariantID: c.Query("variant"),
+				ReleaseID: c.Query("r"),
+				SessionID: sessionIDFromContext(c, ""),
+				Status:    "failed",
+				ErrorCode: "MALFORMED_CLAIM",
+				IP:        c.ClientIP(),
+				UA:        c.Request.UserAgent(),
+				Extra:     encodeExtraJSON(map[string]any{"path": c.Request.URL.Path}),
+				Ts:        time.Now(),
+			})
 		}
 		q := c.Request.URL.Query()
 		q.Del(udidClaimParam)
@@ -321,14 +363,27 @@ func UDIDProfile(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			return
 		}
 		browserToken, now := randHexN(32), time.Now()
+		sid := sessionIDFromContext(c, "")
 		rec := store.UDIDNonce{
 			Nonce: nonce, AppID: appID, VariantID: variantID, ReleaseID: c.Query("release"), DeviceName: deviceName,
-			BrowserTokenHash: deviceTokenHash(browserToken), CreatedAt: now, ExpiresAt: now.Add(10 * time.Minute),
+			SessionID: sid, BrowserTokenHash: deviceTokenHash(browserToken), CreatedAt: now, ExpiresAt: now.Add(10 * time.Minute),
 		}
 		if db.WithContext(c.Request.Context()).Create(&rec).Error != nil {
 			c.String(http.StatusInternalServerError, "could not start device registration")
 			return
 		}
+		recordTelemetryEvent(db.WithContext(c.Request.Context()), store.Event{
+			Type:      "udid.profile_served",
+			AppID:     appID,
+			VariantID: variantID,
+			ReleaseID: rec.ReleaseID,
+			SessionID: sid,
+			Status:    "ok",
+			IP:        c.ClientIP(),
+			UA:        c.Request.UserAgent(),
+			Extra:     encodeExtraJSON(map[string]any{"device_name": deviceName}),
+			Ts:        now,
+		})
 		setDeviceCookie(c, pendingDeviceCookie, browserToken, 10*time.Minute)
 		c.Header("Cache-Control", "no-store")
 		c.Header("Content-Type", "application/x-apple-aspen-config")
@@ -366,6 +421,16 @@ func UDIDCallback(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 		var reg store.UDIDNonce
 		err := qdb.Where("nonce = ? AND expires_at > ?", nonce, now).Take(&reg).Error
 		if nonce == "" || errors.Is(err, gorm.ErrRecordNotFound) {
+			recordTelemetryEvent(qdb, store.Event{
+				Type:      "udid.callback_failed",
+				SessionID: sessionIDFromContext(c, ""),
+				Status:    "failed",
+				ErrorCode: "INVALID_NONCE",
+				IP:        c.ClientIP(),
+				UA:        c.Request.UserAgent(),
+				Extra:     encodeExtraJSON(map[string]any{"nonce_present": nonce != ""}),
+				Ts:        now,
+			})
 			errJSON(c, http.StatusBadRequest, "INVALID_NONCE", "invalid or expired nonce")
 			return
 		}
@@ -377,15 +442,51 @@ func UDIDCallback(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 		if !reg.Used {
 			body, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, 64<<10))
 			if err != nil {
+				recordTelemetryEvent(qdb, store.Event{
+					Type:      "udid.callback_failed",
+					AppID:     reg.AppID,
+					VariantID: reg.VariantID,
+					ReleaseID: reg.ReleaseID,
+					SessionID: reg.SessionID,
+					Status:    "failed",
+					ErrorCode: "INVALID_PAYLOAD",
+					IP:        c.ClientIP(),
+					UA:        c.Request.UserAgent(),
+					Ts:        now,
+				})
 				c.String(http.StatusBadRequest, "invalid registration payload")
 				return
 			}
 			info := extractDeviceInfo(string(body))
 			if info.UDID == "" {
+				recordTelemetryEvent(qdb, store.Event{
+					Type:      "udid.callback_failed",
+					AppID:     reg.AppID,
+					VariantID: reg.VariantID,
+					ReleaseID: reg.ReleaseID,
+					SessionID: reg.SessionID,
+					Status:    "failed",
+					ErrorCode: "UDID_MISSING",
+					IP:        c.ClientIP(),
+					UA:        c.Request.UserAgent(),
+					Ts:        now,
+				})
 				errJSON(c, http.StatusBadRequest, "BAD_REQUEST", "udid not found")
 				return
 			}
 			if info.Challenge != "" && info.Challenge != nonce {
+				recordTelemetryEvent(qdb, store.Event{
+					Type:      "udid.callback_failed",
+					AppID:     reg.AppID,
+					VariantID: reg.VariantID,
+					ReleaseID: reg.ReleaseID,
+					SessionID: reg.SessionID,
+					Status:    "failed",
+					ErrorCode: "CHALLENGE_MISMATCH",
+					IP:        c.ClientIP(),
+					UA:        c.Request.UserAgent(),
+					Ts:        now,
+				})
 				errJSON(c, http.StatusBadRequest, "INVALID_NONCE", "challenge mismatch")
 				return
 			}
@@ -393,6 +494,8 @@ func UDIDCallback(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 				info.DeviceName = reg.DeviceName // the name typed on the install page wins over what iOS sends
 			}
 			var pending *store.IOSDevice // set when an admin should register the device with Apple
+			var savedDev store.IOSDevice
+			productID := resolveProductIDForEvent(qdb, "", reg.VariantID, reg.ReleaseID)
 			err = qdb.Transaction(func(tx *gorm.DB) error {
 				res := tx.Model(&store.UDIDNonce{}).Where("nonce = ? AND used = ?", nonce, false).Update("used", true)
 				if res.Error != nil || res.RowsAffected == 0 {
@@ -431,6 +534,7 @@ func UDIDCallback(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 						dev.OSVersion = info.Version
 					}
 				}
+				savedDev = dev
 				if reg.VariantID != "" || reg.AppID != "" {
 					q := tx.Where("LOWER(ud_id) = LOWER(?)", info.UDID)
 					if reg.VariantID != "" {
@@ -446,7 +550,11 @@ func UDIDCallback(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 					if res.RowsAffected > 0 && reg.VariantID != "" && !dev.AppleRegistered {
 						pending = &dev
 						payload, _ := json.Marshal(map[string]any{"device_id": dev.ID, "udid": dev.UDID, "device_name": dev.DeviceName, "model": dev.Model, "os_version": dev.OSVersion})
-						if err := tx.Create(&store.Event{Type: "device.pending", AppID: reg.AppID, VariantID: reg.VariantID, IP: c.ClientIP(), UA: c.Request.UserAgent(), Extra: string(payload)}).Error; err != nil {
+						if err := tx.Create(&store.Event{
+							Type: "device.pending", ProductID: productID, AppID: reg.AppID, VariantID: reg.VariantID, ReleaseID: reg.ReleaseID,
+							SessionID: reg.SessionID, DeviceID: dev.ID, Status: "pending",
+							IP: c.ClientIP(), UA: c.Request.UserAgent(), Extra: string(payload), Ts: now,
+						}).Error; err != nil {
 							return err
 						}
 					}
@@ -465,8 +573,43 @@ func UDIDCallback(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 				return nil
 			})
 			if err != nil {
+				recordTelemetryEvent(qdb, store.Event{
+					Type:      "udid.callback_failed",
+					ProductID: productID,
+					AppID:     reg.AppID,
+					VariantID: reg.VariantID,
+					ReleaseID: reg.ReleaseID,
+					SessionID: reg.SessionID,
+					Status:    "failed",
+					ErrorCode: "DB_ERROR",
+					IP:        c.ClientIP(),
+					UA:        c.Request.UserAgent(),
+					Ts:        now,
+				})
 				c.String(http.StatusInternalServerError, "could not save device registration")
 				return
+			}
+			if savedDev.ID != "" {
+				recordTelemetryEvent(qdb, store.Event{
+					Type:       "udid.callback_ok",
+					ProductID:  productID,
+					AppID:      reg.AppID,
+					VariantID:  reg.VariantID,
+					ReleaseID:  reg.ReleaseID,
+					SessionID:  reg.SessionID,
+					DeviceID:   savedDev.ID,
+					Status:     "ok",
+					DurationMs: max(int64(0), now.Sub(reg.CreatedAt).Milliseconds()),
+					IP:         c.ClientIP(),
+					UA:         c.Request.UserAgent(),
+					Extra: encodeExtraJSON(map[string]any{
+						"device_name":      savedDev.DeviceName,
+						"model":            savedDev.Model,
+						"os_version":       savedDev.OSVersion,
+						"apple_registered": savedDev.AppleRegistered,
+					}),
+					Ts: now,
+				})
 			}
 			if pending != nil {
 				go notifyPendingDevice(db, cfg, reg.VariantID, *pending)

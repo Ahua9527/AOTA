@@ -81,7 +81,8 @@ func (a *App) Run(ctx context.Context, rawArgs []string) int {
 		"auth": a.runAuth, "product": a.runProduct, "products": a.runProduct,
 		"variant": a.runVariant, "variants": a.runVariant, "release": a.runRelease, "releases": a.runRelease,
 		"device": a.runDevice, "devices": a.runDevice, "event": a.runEvent, "events": a.runEvent,
-		"settings": a.runSettings, "token": a.runToken, "tokens": a.runToken,
+		"telemetry": a.runTelemetry,
+		"settings":  a.runSettings, "token": a.runToken, "tokens": a.runToken,
 		"webhook": a.runWebhook, "webhooks": a.runWebhook,
 		"issue": a.runIssue, "issues": a.runIssue,
 		"skill":  func(_ context.Context, s []string) error { return a.runSkill(s) },
@@ -309,7 +310,7 @@ func (a *App) printRootHelp() {
 	fmt.Fprint(a.Stdout, `aota - Agent-first multi-platform app distribution CLI
 Usage: aota <command> [subcommand] [flags]
 
-Commands: auth, doctor, product, variant, release, device, event, settings, token, webhook, issue, skill, update, schema, version
+Commands: auth, doctor, product, variant, release, device, event, telemetry, settings, token, webhook, issue, skill, update, schema, version
 Global Flags: --json/-j, --server/--url, --token, --upload-server, --profile, --config, --quiet/-q, --help/-h
 Exit Codes: 0 OK, 1 general, 2 usage, 3 auth, 4 not found, 5 server/network, 6 partial
 `)

@@ -96,6 +96,49 @@ func AppleListDevices(db *gorm.DB) gin.HandlerFunc {
 	}
 }
 
+func recordAppleRegisterTelemetry(db *gorm.DB, c *gin.Context, dev store.IOSDevice, appleID string, err error) {
+	if db == nil {
+		return
+	}
+	var variantID, appID, releaseID, sessionID string
+	var nonce store.UDIDNonce
+	if db.Select("variant_id, app_id, release_id, session_id").Where("device_id = ?", dev.ID).Order("created_at desc").Take(&nonce).Error == nil {
+		variantID, appID, releaseID, sessionID = nonce.VariantID, nonce.AppID, nonce.ReleaseID, nonce.SessionID
+	}
+	if variantID == "" {
+		var binding store.DeviceAppBinding
+		if db.Select("variant_id, app_id").Where("device_id = ? OR LOWER(ud_id) = LOWER(?)", dev.ID, dev.UDID).Order("created_at desc").Take(&binding).Error == nil {
+			variantID, appID = binding.VariantID, binding.AppID
+		}
+	}
+	var durationMs int64
+	if !dev.CreatedAt.IsZero() {
+		durationMs = max(int64(0), time.Since(dev.CreatedAt).Milliseconds())
+	}
+	ev := store.Event{
+		Type:       "apple.register_ok",
+		AppID:      appID,
+		VariantID:  variantID,
+		ReleaseID:  releaseID,
+		SessionID:  sessionID,
+		DeviceID:   dev.ID,
+		Status:     "ok",
+		DurationMs: durationMs,
+		IP:         c.ClientIP(),
+		UA:         c.Request.UserAgent(),
+		Ts:         time.Now(),
+	}
+	if err != nil {
+		ev.Type = "apple.register_failed"
+		ev.Status = "failed"
+		ev.ErrorCode = "APPLE_REGISTER_FAILED"
+		ev.Extra = encodeExtraJSON(map[string]any{"error": err.Error(), "device_name": dev.DeviceName, "model": dev.Model})
+	} else {
+		ev.Extra = encodeExtraJSON(map[string]any{"apple_device_id": appleID, "device_name": dev.DeviceName, "model": dev.Model, "os_version": dev.OSVersion})
+	}
+	recordTelemetryEvent(db, ev)
+}
+
 func RegisterDeviceToApple(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		id := c.Param("id")
@@ -118,6 +161,7 @@ func RegisterDeviceToApple(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			return
 		}
 		appleID, msg, err := registerDeviceWithApple(db, client, &dev)
+		recordAppleRegisterTelemetry(db, c, dev, appleID, err)
 		if err != nil {
 			errJSON(c, http.StatusInternalServerError, "APPLE_REGISTER_FAILED", err.Error())
 			return
@@ -155,9 +199,11 @@ func BatchRegisterDevicesToApple(db *gorm.DB, cfg *config.Config) gin.HandlerFun
 				res["success"], res["error"] = false, "Device not found"
 				failCount++
 			} else if appleID, msg, err := registerDeviceWithApple(db, client, &dev); err != nil {
+				recordAppleRegisterTelemetry(db, c, dev, "", err)
 				res["success"], res["error"] = false, err.Error()
 				failCount++
 			} else {
+				recordAppleRegisterTelemetry(db, c, dev, appleID, nil)
 				res["success"], res["message"], res["apple_device_id"] = true, msg, appleID
 				okCount++
 				registered = append(registered, dev)
@@ -248,6 +294,7 @@ func AddIOSDevice(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			errJSON(c, http.StatusInternalServerError, "DB", "could not save device")
 			return
 		}
+		recordAppleRegisterTelemetry(db, c, dev, appleID, nil)
 		resigning := resignForNewDevices(db, cfg, []store.IOSDevice{dev})
 		okJSON(c, http.StatusOK, gin.H{"id": dev.ID, "message": "Device registered successfully", "apple_device_id": appleID, "resigning": resigning})
 	}

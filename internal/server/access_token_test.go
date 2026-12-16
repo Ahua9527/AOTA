@@ -89,7 +89,7 @@ func TestPersonalTokensScopeRESTAndMCP(t *testing.T) {
 	if code, _ := rest(http.MethodDelete, "/admin/api/products/theirs", secret, ""); code != http.StatusNotFound {
 		t.Fatalf("member deleted foreign product: HTTP %d", code)
 	}
-	for _, path := range []string{"/admin/api/settings", "/admin/api/ios_devices", "/admin/api/events", "/admin/api/tokens"} {
+	for _, path := range []string{"/admin/api/settings", "/admin/api/ios_devices", "/admin/api/events", "/admin/api/telemetry/summary", "/admin/api/telemetry/trace?session_id=ses_12345678", "/admin/api/tokens"} {
 		if code, _ := rest(http.MethodGet, path, secret, ""); code != http.StatusForbidden {
 			t.Fatalf("member reached admin-only %s: HTTP %d", path, code)
 		}

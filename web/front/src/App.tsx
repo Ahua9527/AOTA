@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 import { AccessGate } from './components/AccessGate'
@@ -9,6 +9,7 @@ import { MobilePage } from './components/MobilePage'
 import { useClientInfo, useMediaQuery } from './hooks'
 import { AccessRequiredError, fetchProduct, unlockProduct } from './lib/api'
 import { pickVariant, type ClientInfo } from './lib/platform'
+import { trackTelemetry } from './lib/telemetry'
 import type { Platform, ProductPayload, VariantItem } from './types'
 
 function productKeyFromPath(): string {
@@ -37,6 +38,61 @@ export function App() {
   const shareToken = params.get('s') || ''
   const reqPlatform = mobilePlatformFromQuery(params.get('platform'))
   const key = productKeyFromPath()
+  const trackedBlocked = useRef('')
+
+  useEffect(() => {
+    if (loading) return
+    if (gate) {
+      const sig = `gate:${gate.product.id}:${shareInvalid ? 'share' : gate.mode}`
+      if (trackedBlocked.current !== sig) {
+        trackedBlocked.current = sig
+        trackTelemetry({
+          type: 'page.blocked',
+          productID: gate.product.id,
+          status: 'blocked',
+          errorCode: shareInvalid ? 'share_invalid' : 'access_gate',
+          extra: { mode: gate.mode, share_invalid: shareInvalid, path: window.location.pathname },
+        })
+      }
+      return
+    }
+    if ((error || !data) && key) {
+      const sig = `err:${key}:${error}`
+      if (trackedBlocked.current !== sig) {
+        trackedBlocked.current = sig
+        trackTelemetry({
+          type: 'page.blocked',
+          productID: key,
+          status: 'blocked',
+          errorCode: 'load_error',
+          extra: { message: error, path: window.location.pathname },
+        })
+      }
+      return
+    }
+    if (data) {
+      const isDesktopReq = reqPlatform === 'macos' || reqPlatform === 'windows' || reqPlatform === 'linux'
+      const mv = chooseMobileVariant(data.variants, client, reqPlatform)
+      if (!((!(client.ios || client.android) && desktopLayout) || isDesktopReq || !mv)) {
+        const latestRel = mv.latest_release || mv.releases[0] || null
+        const rel = (releaseParam && mv.releases.find((r) => r.id === releaseParam)) || latestRel
+        if (!rel) {
+          const sig = `norel:${data.product.id}:${mv.id}`
+          if (trackedBlocked.current !== sig) {
+            trackedBlocked.current = sig
+            trackTelemetry({
+              type: 'page.blocked',
+              productID: data.product.id,
+              variantID: mv.id,
+              status: 'blocked',
+              errorCode: 'no_release',
+              extra: { platform: mv.platform, path: window.location.pathname },
+            })
+          }
+        }
+      }
+    }
+  }, [loading, gate, shareInvalid, error, data, key, reqPlatform, client, desktopLayout, releaseParam])
 
   useEffect(() => {
     if (!key) { setLoading(false); setError(i18n.t('common.noProduct')); return }

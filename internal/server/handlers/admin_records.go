@@ -22,32 +22,91 @@ func PostEvent(db *gorm.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 64<<10)
 		var in struct {
-			Type      string         `json:"type"`
-			AppID     string         `json:"app_id"`
-			VariantID string         `json:"variant_id"`
-			ReleaseID string         `json:"release_id"`
-			Extra     map[string]any `json:"extra"`
+			Type       string         `json:"type"`
+			ProductID  string         `json:"product_id"`
+			AppID      string         `json:"app_id"`
+			VariantID  string         `json:"variant_id"`
+			ReleaseID  string         `json:"release_id"`
+			SessionID  string         `json:"session_id"`
+			Status     string         `json:"status"`
+			ErrorCode  string         `json:"error_code"`
+			DurationMs int64          `json:"duration_ms"`
+			Extra      map[string]any `json:"extra"`
 		}
-		if err := c.ShouldBindJSON(&in); err != nil || in.Type == "" || (in.AppID == "" && in.VariantID == "" && in.ReleaseID == "") {
+		if err := c.ShouldBindJSON(&in); err != nil || strings.TrimSpace(in.Type) == "" ||
+			(in.ProductID == "" && in.AppID == "" && in.VariantID == "" && in.ReleaseID == "") {
 			errJSON(c, http.StatusBadRequest, "BAD_REQUEST", "invalid event payload")
 			return
 		}
-		b, _ := json.Marshal(in.Extra)
-		_ = db.Create(&store.Event{Type: in.Type, AppID: in.AppID, VariantID: in.VariantID, ReleaseID: in.ReleaseID, IP: c.ClientIP(), UA: c.Request.UserAgent(), Extra: string(b), Ts: time.Now()}).Error
+		evType := sanitizeTelemetryToken(in.Type, 48)
+		if evType == "" {
+			errJSON(c, http.StatusBadRequest, "BAD_REQUEST", "invalid event type")
+			return
+		}
+		productID := strings.TrimSpace(in.ProductID)
+		if productID == "" && in.Extra != nil {
+			if pid, ok := in.Extra["product_id"].(string); ok {
+				productID = strings.TrimSpace(pid)
+			}
+		}
+		sid := sessionIDFromContext(c, in.SessionID)
+		devID := resolveBoundDeviceID(db, c)
+		if devID == "" && sid != "" {
+			devID = resolveDeviceIDBySession(db, sid)
+		}
+		extraJSON := ""
+		if len(in.Extra) > 0 {
+			if b, err := json.Marshal(in.Extra); err == nil {
+				extraJSON = string(b)
+			}
+		}
+		recordTelemetryEvent(db, store.Event{
+			Type:       evType,
+			ProductID:  productID,
+			AppID:      in.AppID,
+			VariantID:  in.VariantID,
+			ReleaseID:  in.ReleaseID,
+			SessionID:  sid,
+			DeviceID:   devID,
+			Status:     in.Status,
+			ErrorCode:  in.ErrorCode,
+			DurationMs: in.DurationMs,
+			IP:         c.ClientIP(),
+			UA:         c.Request.UserAgent(),
+			Extra:      extraJSON,
+			Ts:         time.Now(),
+		})
 		c.JSON(http.StatusCreated, gin.H{"ok": true})
 	}
 }
 
 // eventFilter selects events by exact column values and a YYYY-MM-DD date range.
-type eventFilter struct{ AppID, VariantID, ReleaseID, Type, From, To string }
+type eventFilter struct {
+	ProductID, AppID, VariantID, ReleaseID, SessionID, DeviceID, Type, Status, ErrorCode, From, To string
+}
 
 func eventFilterFromQuery(c *gin.Context) eventFilter {
-	return eventFilter{c.Query("app_id"), c.Query("variant_id"), c.Query("release_id"), c.Query("type"), c.Query("from"), c.Query("to")}
+	return eventFilter{
+		ProductID: c.Query("product_id"),
+		AppID:     c.Query("app_id"),
+		VariantID: c.Query("variant_id"),
+		ReleaseID: c.Query("release_id"),
+		SessionID: c.Query("session_id"),
+		DeviceID:  c.Query("device_id"),
+		Type:      c.Query("type"),
+		Status:    c.Query("status"),
+		ErrorCode: c.Query("error_code"),
+		From:      c.Query("from"),
+		To:        c.Query("to"),
+	}
 }
 
 func eventFilterQuery(db *gorm.DB, f eventFilter) *gorm.DB {
 	q := db.Model(&store.Event{})
-	for _, kv := range [][2]string{{"app_id", f.AppID}, {"variant_id", f.VariantID}, {"release_id", f.ReleaseID}, {"type", f.Type}} {
+	for _, kv := range [][2]string{
+		{"product_id", f.ProductID}, {"app_id", f.AppID}, {"variant_id", f.VariantID}, {"release_id", f.ReleaseID},
+		{"session_id", f.SessionID}, {"device_id", f.DeviceID}, {"type", f.Type}, {"status", f.Status}, {"error_code", f.ErrorCode},
+	} {
 		if kv[1] != "" {
 			q = q.Where(kv[0]+" = ?", kv[1])
 		}
@@ -67,7 +126,12 @@ func listEvents(db *gorm.DB, f eventFilter, limit, offset int) ([]gin.H, int64, 
 	}
 	items := make([]gin.H, 0, len(evs))
 	for _, e := range evs {
-		items = append(items, gin.H{"ts": e.Ts, "type": e.Type, "app_id": e.AppID, "variant_id": e.VariantID, "release_id": e.ReleaseID, "ip": e.IP, "ua": e.UA, "extra": e.Extra})
+		items = append(items, gin.H{
+			"ts": e.Ts, "type": e.Type, "product_id": e.ProductID, "app_id": e.AppID,
+			"variant_id": e.VariantID, "release_id": e.ReleaseID, "session_id": e.SessionID,
+			"device_id": e.DeviceID, "status": e.Status, "error_code": e.ErrorCode,
+			"duration_ms": e.DurationMs, "ip": e.IP, "ua": e.UA, "extra": e.Extra,
+		})
 	}
 	return items, total, nil
 }
@@ -263,13 +327,13 @@ func ExportReleases(db *gorm.DB) gin.HandlerFunc {
 
 func ExportEvents(db *gorm.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		streamCSV(c, "events.csv", []string{"ts", "type", "app_id", "variant_id", "release_id", "ip", "ua", "extra"}, func(write func(...string)) {
+		streamCSV(c, "events.csv", []string{"ts", "type", "app_id", "variant_id", "release_id", "ip", "ua", "extra", "product_id", "session_id", "device_id", "status", "error_code", "duration_ms"}, func(write func(...string)) {
 			if rows, err := eventFilterQuery(db, eventFilterFromQuery(c)).Order("ts desc").Rows(); err == nil {
 				defer rows.Close()
 				for rows.Next() {
 					var e store.Event
 					if db.ScanRows(rows, &e) == nil {
-						write(e.Ts.Format("2006-01-02 15:04:05"), e.Type, e.AppID, e.VariantID, e.ReleaseID, e.IP, e.UA, e.Extra)
+						write(e.Ts.Format("2006-01-02 15:04:05"), e.Type, e.AppID, e.VariantID, e.ReleaseID, e.IP, e.UA, e.Extra, e.ProductID, e.SessionID, e.DeviceID, e.Status, e.ErrorCode, strconv.FormatInt(e.DurationMs, 10))
 					}
 				}
 			}

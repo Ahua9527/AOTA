@@ -66,7 +66,7 @@ func computeManifestMeta(db *gorm.DB, releaseID string) cachedManifest {
 		}
 	}
 	return cachedManifest{status: http.StatusOK, relID: rel.ID, bundleID: bundleID, version: ver, title: ctx.Product.Name,
-		productID: ctx.Product.ID, locked: !isPublicProduct(ctx.Product)}
+		productID: ctx.Product.ID, variantID: rel.VariantID, appID: rel.AppID, locked: !isPublicProduct(ctx.Product)}
 }
 
 func IOSManifest(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
@@ -76,15 +76,38 @@ func IOSManifest(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			c.String(cm.status, cm.errMsg)
 			return
 		}
+		sid := sessionIDFromContext(c, "")
+		devID := resolveBoundDeviceID(db, c)
+		if devID == "" && sid != "" {
+			devID = resolveDeviceIDBySession(db, sid)
+		}
+		recordManifest := func(status, errCode string, extra map[string]any) {
+			recordTelemetryEvent(db, store.Event{
+				Type:      "manifest.fetch",
+				ProductID: cm.productID,
+				AppID:     cm.appID,
+				VariantID: cm.variantID,
+				ReleaseID: cm.relID,
+				SessionID: sid,
+				DeviceID:  devID,
+				Status:    status,
+				ErrorCode: errCode,
+				IP:        c.ClientIP(),
+				UA:        c.Request.UserAgent(),
+				Extra:     encodeExtraJSON(extra),
+			})
+		}
 		if !isIOSManifestUA(c.Request.UserAgent()) {
+			recordManifest("failed", "NON_IOS_UA", nil)
 			c.String(http.StatusForbidden, "This app is only available on iOS devices")
 			return
 		}
+		c.Header("Cache-Control", "private, no-store")
 		dl := resolvePublicDomains(c, db, cfg).DownloadBase + "/d/" + cm.relID
 		lan := c.Query("lan")
-		if cfg.Server.LANCache.Origin != "" && len(lan) > 0 && len(lan) <= 96 && lan != "probe" {
+		useLAN := cfg.Server.LANCache.Origin != "" && len(lan) > 0 && len(lan) <= 96 && lan != "probe"
+		if useLAN {
 			dl += "?lan=" + url.QueryEscape(lan)
-			c.Header("Cache-Control", "private, no-store")
 		}
 		if cm.locked {
 			// iOS fetches the IPA without cookies: sign its URL for this visitor.
@@ -99,6 +122,7 @@ func IOSManifest(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 				return
 			}
 			if !allowed {
+				recordManifest("failed", "ACCESS_DENIED", nil)
 				c.String(http.StatusForbidden, "Open the install page to install this app")
 				return
 			}
@@ -107,22 +131,29 @@ func IOSManifest(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 				c.String(http.StatusInternalServerError, "could not sign the download")
 				return
 			}
-			c.Header("Cache-Control", "no-store")
-			c.Data(http.StatusOK, "application/xml", []byte(plistTemplate(withGrantParam(dl, a), cm.bundleID, cm.version, cm.title)))
+			dl = withGrantParam(dl, a)
+			if sid != "" {
+				dl = withQueryParam(dl, "sid", sid)
+			}
+			recordManifest("ok", "", map[string]any{"lan": useLAN, "locked": true})
+			c.Data(http.StatusOK, "application/xml", []byte(plistTemplate(dl, cm.bundleID, cm.version, cm.title)))
 			return
 		}
+		if sid != "" {
+			dl = withQueryParam(dl, "sid", sid)
+		}
 		if strings.Contains(dl, "?") {
+			recordManifest("ok", "", map[string]any{"lan": useLAN})
 			c.Data(http.StatusOK, "application/xml", []byte(plistTemplate(dl, cm.bundleID, cm.version, cm.title)))
 			return
 		}
 		xKey := "mxml:" + cm.relID + "\x00" + dl
 		xmlBytes, gen, ok := cacheGet[[]byte](db, xKey)
-		if ok {
-			c.Data(http.StatusOK, "application/xml", xmlBytes)
-			return
+		if !ok {
+			xmlBytes = []byte(plistTemplate(dl, cm.bundleID, cm.version, cm.title))
+			cachePut(db, xKey, gen, xmlBytes)
 		}
-		xmlBytes = []byte(plistTemplate(dl, cm.bundleID, cm.version, cm.title))
-		cachePut(db, xKey, gen, xmlBytes)
+		recordManifest("ok", "", map[string]any{"lan": false})
 		c.Data(http.StatusOK, "application/xml", xmlBytes)
 	}
 }
