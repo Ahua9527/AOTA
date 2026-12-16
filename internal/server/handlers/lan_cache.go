@@ -46,7 +46,7 @@ func isOfficeClient(networks []string, clientIP string) bool {
 	return false
 }
 
-func downloadPrivateS3(c *gin.Context, cfg *config.Config, rel store.Release, settings store.SystemSettings, filename string, record func()) {
+func downloadPrivateS3(c *gin.Context, cfg *config.Config, rel store.Release, settings store.SystemSettings, filename string, record func(channel string), recordFail func(code string)) {
 	c.Header("Cache-Control", "private, no-store")
 	c.Header("Referrer-Policy", "no-referrer")
 	cache := cfg.Server.LANCache
@@ -65,11 +65,12 @@ func downloadPrivateS3(c *gin.Context, cfg *config.Config, rel store.Release, se
 		return
 	}
 	if eligible && lancache.ValidTicket(cache.Key, rel.SHA256, name, route, time.Now()) {
-		record()
+		record("lan")
 		c.Redirect(http.StatusFound, lancache.FileURL(cache.Origin, rel.SHA256, name, route))
 		return
 	}
 	if rel.LANOnly {
+		recordFail("LAN_ONLY_UPLOADING")
 		errJSON(c, http.StatusConflict, "UPLOADING", "this version is still uploading and can only be installed in the office for now")
 		return
 	}
@@ -79,12 +80,13 @@ func downloadPrivateS3(c *gin.Context, cfg *config.Config, rel store.Release, se
 		var address string
 		address, err = client.PresignDownload(c.Request.Context(), strings.TrimPrefix(rel.StoragePath, "s3://"), safeContentDisposition(filename), s3DownloadTTL)
 		if err == nil {
-			record()
+			record("s3")
 			c.Redirect(http.StatusFound, address)
 			return
 		}
 	}
 	log.Printf("[download] could not sign S3 download for release %s: %v", rel.ID, err)
+	recordFail("S3_PRESIGN_FAILED")
 	errJSON(c, http.StatusServiceUnavailable, "S3", "could not prepare S3 download")
 }
 

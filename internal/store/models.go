@@ -183,15 +183,21 @@ type AccessTokenProduct struct {
 }
 
 type Event struct {
-	ID        uint      `gorm:"primaryKey"`
-	Ts        time.Time `gorm:"autoCreateTime;index:,sort:desc;index:idx_events_type_ts,priority:2,sort:desc;index:idx_events_var_ts,priority:2,sort:desc;index:idx_events_rel_ts,priority:2,sort:desc;index:idx_events_app_ts,priority:2,sort:desc"`
-	Type      string    `gorm:"size:32;index:idx_events_type_ts,priority:1"`
-	AppID     string    `gorm:"size:64;index:idx_events_app_ts,priority:1"`
-	VariantID string    `gorm:"size:64;index;index:idx_events_var_ts,priority:1"`
-	ReleaseID string    `gorm:"size:64;index:idx_events_rel_ts,priority:1"`
-	IP        string    `gorm:"size:64"`
-	UA        string    `gorm:"size:255"`
-	Extra     string    `gorm:"type:text"`
+	ID         uint      `gorm:"primaryKey"`
+	Ts         time.Time `gorm:"autoCreateTime;index:,sort:desc;index:idx_events_type_ts,priority:2,sort:desc;index:idx_events_var_ts,priority:2,sort:desc;index:idx_events_rel_ts,priority:2,sort:desc;index:idx_events_app_ts,priority:2,sort:desc;index:idx_events_prod_ts,priority:2,sort:desc;index:idx_events_sess_ts,priority:2,sort:desc;index:idx_events_dev_ts,priority:2,sort:desc"`
+	Type       string    `gorm:"size:48;index:idx_events_type_ts,priority:1"`
+	ProductID  string    `gorm:"size:64;index:idx_events_prod_ts,priority:1"`
+	AppID      string    `gorm:"size:64;index:idx_events_app_ts,priority:1"`
+	VariantID  string    `gorm:"size:64;index;index:idx_events_var_ts,priority:1"`
+	ReleaseID  string    `gorm:"size:64;index:idx_events_rel_ts,priority:1"`
+	SessionID  string    `gorm:"size:64;index:idx_events_sess_ts,priority:1"`
+	DeviceID   string    `gorm:"size:64;index:idx_events_dev_ts,priority:1"`
+	Status     string    `gorm:"size:24;index"`
+	ErrorCode  string    `gorm:"size:64;index"`
+	DurationMs int64     `gorm:"default:0"`
+	IP         string    `gorm:"size:64"`
+	UA         string    `gorm:"size:255"`
+	Extra      string    `gorm:"type:text"`
 }
 
 type IOSDevice struct {
@@ -251,6 +257,7 @@ type UDIDNonce struct {
 	ReleaseID        string     `gorm:"size:64" json:"-"`
 	DeviceName       string     `gorm:"size:128" json:"-"` // typed on the install page; iOS no longer sends DEVICE_NAME
 	DeviceID         string     `gorm:"size:64;index" json:"-"`
+	SessionID        string     `gorm:"size:64;index" json:"-"`
 	BrowserTokenHash string     `gorm:"size:64;index;index:idx_nonces_token_used,priority:1" json:"-"`
 	ClaimTokenHash   string     `gorm:"size:64;index" json:"-"`
 	ClaimExpiresAt   *time.Time `json:"-"`

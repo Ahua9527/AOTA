@@ -8,6 +8,7 @@ import { Sheet } from './Sheet'
 import { markProfileStarted, profileStartedRecently, useQrCode, useUdidStatus } from '../hooks'
 import { copyText, lanLink, postEvent, probeLAN, triggerDownload } from '../lib/api'
 import { archLabel, type ClientInfo } from '../lib/platform'
+import { getTelemetrySessionID, trackTelemetry, withSessionParam } from '../lib/telemetry'
 import {
   changelogLines, cleanMinOS, extLabel, firstLine, formatDate, formatReleaseTime,
   isProfileExpired, joinClasses, platformLabel, releaseLabel, releaseMeta, releaseSize,
@@ -15,6 +16,10 @@ import {
 import type { ProductPayload, ReleaseItem, SheetKind, VariantItem } from '../types'
 
 type Phase = 'unbound' | 'profile' | 'waiting' | 'ready' | 'done'
+type FeedbackCode = 'unverified_app' | 'unable_to_install' | 'stuck_downloading' | 'profile_not_found' | 'app_crash' | 'other'
+const FEEDBACK_CODES: FeedbackCode[] = [
+  'unverified_app', 'unable_to_install', 'stuck_downloading', 'profile_not_found', 'app_crash', 'other',
+]
 
 function buildUrl(overrides: Record<string, string | null> = {}, full = false): string {
   const url = new URL(window.location.href)
@@ -113,9 +118,15 @@ export function MobilePage({
   const [officeOnly, setOfficeOnly] = useState(false)
   const [skippedReg, setSkippedReg] = useState(false)
   const [deviceName, setDeviceName] = useState('')
+  const [feedbackCode, setFeedbackCode] = useState<FeedbackCode>('unverified_app')
+  const [feedbackNote, setFeedbackNote] = useState('')
+  const [feedbackSent, setFeedbackSent] = useState<FeedbackCode | ''>('')
   const label = deviceName.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '')
   const validLabel = label !== '' && [...label].length <= 128 && !/\p{Cc}/u.test(label)
   const lanProbe = useRef<AbortController | null>(null)
+  const visitedBuild = useRef('')
+  const blockedBuild = useRef('')
+  const waitingBuild = useRef('')
   const build = `${variant.id}:${release.id}`
   const [shownBuild, setShownBuild] = useState(build)
   if (shownBuild !== build) {
@@ -139,6 +150,69 @@ export function MobilePage({
   const udid = useUdidStatus(needsReg ? variant.id : '', release.id)
   const checkingReg = needsReg && phase === 'unbound' && udid.checking
   useEffect(() => () => lanProbe.current?.abort(), [build])
+
+  useEffect(() => {
+    if (visitedBuild.current === build) return
+    visitedBuild.current = build
+    trackTelemetry({
+      type: 'visit',
+      productID: data.product.id,
+      variantID: variant.id,
+      releaseID: release.id,
+      status: 'ok',
+      extra: {
+        layout: 'mobile',
+        platform: variant.platform,
+        ipad: client.ipad,
+        in_app_browser: client.inAppBrowser || '',
+        needs_reg: needsReg,
+        path: window.location.pathname,
+      },
+    })
+  }, [build, data.product.id, variant.id, variant.platform, release.id, client.ipad, client.inAppBrowser, needsReg])
+
+  const blockReason = webview
+    ? 'webview'
+    : isIOS && !client.ipad && release.device_family === 'ipad'
+      ? 'ipad_only'
+      : expired
+        ? 'profile_expired'
+        : ''
+
+  useEffect(() => {
+    if (!blockReason) return
+    const sig = `${build}:${blockReason}`
+    if (blockedBuild.current === sig) return
+    blockedBuild.current = sig
+    trackTelemetry({
+      type: 'page.blocked',
+      productID: data.product.id,
+      variantID: variant.id,
+      releaseID: release.id,
+      status: 'blocked',
+      errorCode: blockReason,
+      extra: {
+        platform: variant.platform,
+        ipad: client.ipad,
+        in_app_browser: client.inAppBrowser || '',
+        path: window.location.pathname,
+      },
+    })
+  }, [blockReason, build, data.product.id, variant.id, variant.platform, release.id, client.ipad, client.inAppBrowser])
+
+  useEffect(() => {
+    if (phase !== 'waiting') return
+    if (waitingBuild.current === build) return
+    waitingBuild.current = build
+    trackTelemetry({
+      type: 'waiting.entered',
+      productID: data.product.id,
+      variantID: variant.id,
+      releaseID: release.id,
+      status: 'ok',
+      extra: { bound: udid.bound, eligibility: udid.eligibility, platform: variant.platform },
+    })
+  }, [phase, build, data.product.id, variant.id, variant.platform, release.id, udid.bound, udid.eligibility])
 
   useEffect(() => {
     if (!needsReg || skippedReg || expired || webview || phase === 'done' || udid.checking) return
@@ -170,16 +244,55 @@ export function MobilePage({
   ].filter(Boolean)
   const latestLinkRelease = latest && latest.id !== release.id ? latest : null
   const canInstall = Boolean(release.actions.ios_install)
-  const track = (type: string, href: string) =>
-    postEvent(type, variant.id, release.id, { product_id: data.product.id, platform: variant.platform, href, path: window.location.pathname })
+  const track = (
+    type: string,
+    href: string,
+    extra: Record<string, unknown> = {},
+    opts?: { status?: string; errorCode?: string; durationMs?: number },
+  ) =>
+    postEvent(
+      type,
+      variant.id,
+      release.id,
+      { product_id: data.product.id, platform: variant.platform, href, path: window.location.pathname, ...extra },
+      { productID: data.product.id, ...opts },
+    )
   const handleCopy = async (v: string) => { if (await copyText(v)) setCopied(true) }
+  const openFeedback = () => {
+    setFeedbackCode(phase === 'profile' ? 'profile_not_found' : 'unverified_app')
+    setFeedbackNote('')
+    setFeedbackSent('')
+    setSheet('feedback')
+  }
+  const submitFeedback = () => {
+    trackTelemetry({
+      type: 'install.issue_feedback',
+      productID: data.product.id,
+      variantID: variant.id,
+      releaseID: release.id,
+      status: 'feedback',
+      errorCode: feedbackCode,
+      extra: {
+        code: feedbackCode,
+        note: feedbackNote.trim().slice(0, 240),
+        phase,
+        used_lan: usedLAN,
+        skipped_reg: skippedReg,
+        ipad: client.ipad,
+        platform: variant.platform,
+        path: window.location.pathname,
+      },
+    })
+    setFeedbackSent(feedbackCode)
+  }
   const refreshWithProgress = (delay = 600) => {
     const forBuild = build
     setProgressFor(forBuild)
+    track('waiting.recheck', window.location.pathname, { phase }, { status: 'retry' })
     void udid.refresh().finally(() => window.setTimeout(() => setProgressFor((p) => (p === forBuild ? '' : p)), delay))
   }
 
-  function startProfile() {
+  function startProfile(isRedownload = false) {
     if (!validLabel) {
       setPhase('unbound') // Re-downloading after a reload requires a new label.
       return
@@ -187,26 +300,39 @@ export function MobilePage({
     markProfileStarted(); setPhase('profile')
     const p = new URLSearchParams({ variant: variant.id })
     if (release.id) p.set('release', release.id)
+    p.set('sid', getTelemetrySessionID())
     const path = '/udid/profile.mobileconfig'
-    track('bind', path)
+    track(isRedownload ? 'profile.redownload' : 'bind', path, { redownload: isRedownload }, { status: isRedownload ? 'retry' : 'ok' })
     p.set('name', label)
     window.location.href = `${path}?${p.toString()}`
   }
 
-  function downloadAndroid(ticket = '') {
+  function downloadAndroid(ticket = '', mode: 'normal' | 'retry' | 'switch_public' = 'normal') {
     const href = release.actions.download || ''
-    if (href) { track('download', href); setStarted(true); setUsedLAN(Boolean(ticket)); triggerDownload(lanLink(href, ticket)) }
+    if (href) {
+      track('install', href, { used_lan: Boolean(ticket), mode }, { status: 'ok' })
+      if (mode === 'retry') track('install.retry', href, { platform: 'android' }, { status: 'retry' })
+      if (mode === 'switch_public') track('install.switch_public', href, { platform: 'android' }, { status: 'retry' })
+      setStarted(true)
+      setUsedLAN(Boolean(ticket))
+      triggerDownload(withSessionParam(lanLink(href, ticket)))
+    }
   }
 
-  function installIOS(ticket = '') {
+  function installIOS(ticket = '', mode: 'normal' | 'retry' | 'switch_public' = 'normal') {
     const href = release.actions.ios_install || ''
-    const manifest = release.actions.ios_manifest
-    track('install', href)
+    const manifest = release.actions.ios_manifest || ''
+    track('install', href, { used_lan: Boolean(ticket && manifest), skipped_reg: skippedReg, mode }, { status: 'ok' })
+    if (mode === 'retry') track('install.retry', href, { skipped_reg: skippedReg }, { status: 'retry' })
+    if (mode === 'switch_public') track('install.switch_public', href, { skipped_reg: skippedReg }, { status: 'retry' })
     setPhase('done')
     setUsedLAN(Boolean(ticket && manifest))
-    window.location.href = ticket && manifest
-      ? `itms-services://?action=download-manifest&url=${encodeURIComponent(lanLink(manifest, ticket))}`
-      : href
+    if (manifest) {
+      const targetManifest = withSessionParam(ticket ? lanLink(manifest, ticket) : manifest)
+      window.location.href = `itms-services://?action=download-manifest&url=${encodeURIComponent(targetManifest)}`
+      return
+    }
+    window.location.href = href
   }
 
   const sheets = sheet === 'history' ? (
@@ -270,6 +396,51 @@ export function MobilePage({
         {copied ? <CheckDrawIcon size={17} /> : <Icon name="copy" size={16} />}
         <span>{copied ? t('mobile.copiedLink') : t('mobile.copyInstallLink')}</span>
       </button>
+    </Sheet>
+  ) : sheet === 'feedback' ? (
+    <Sheet title={t('mobile.feedbackTitle')} onClose={() => setSheet('')}>
+      {feedbackSent ? (
+        <div className="feedback-done">
+          <div className="status-pill status-pill--ready" role="status">
+            <CheckDrawIcon size={15} />
+            <span>{t('mobile.feedbackSubmittedTitle')}</span>
+          </div>
+          <p className="feedback-tip">{t(`mobile.feedbackTip.${feedbackSent}`)}</p>
+          <button type="button" className="cta cta--primary cta--wide cta-sheen" onClick={() => setSheet('')}>
+            <span>{t('mobile.feedbackDone')}</span>
+          </button>
+        </div>
+      ) : (
+        <div className="feedback-form">
+          <p className="sheet-share-hint">{t('mobile.feedbackDesc')}</p>
+          <div className="feedback-options" role="radiogroup" aria-label={t('mobile.feedbackTitle')}>
+            {FEEDBACK_CODES.map((code) => (
+              <button
+                key={code}
+                type="button"
+                role="radio"
+                aria-checked={feedbackCode === code}
+                className={joinClasses('feedback-option', feedbackCode === code && 'feedback-option--on')}
+                onClick={() => setFeedbackCode(code)}
+              >
+                <span className="feedback-radio" aria-hidden="true" />
+                <span>{t(`mobile.feedbackReason.${code}`)}</span>
+              </button>
+            ))}
+          </div>
+          <input
+            className="gate-input gate-input--compact"
+            value={feedbackNote}
+            onChange={(e) => setFeedbackNote(e.target.value)}
+            maxLength={240}
+            placeholder={t('mobile.feedbackNotePlaceholder')}
+            aria-label={t('mobile.feedbackNotePlaceholder')}
+          />
+          <button type="button" className="cta cta--primary cta--wide cta-sheen" onClick={submitFeedback}>
+            <span>{t('mobile.feedbackSubmit')}</span>
+          </button>
+        </div>
+      )}
     </Sheet>
   ) : null
 
@@ -340,7 +511,12 @@ export function MobilePage({
       <StateBody
         data={data}
         meta={udid.bound ? t('mobile.waitingBoundMeta') : t('mobile.waitingUnavailableMeta')}
-        footer={<a className="foot-link" href={buildUrl({ r: pinned ? release.id : null, platform: 'ios' })}>{t('mobile.backToMain')}</a>}
+        footer={
+          <div className="sub-action-row">
+            <a className="foot-link" href={buildUrl({ r: pinned ? release.id : null, platform: 'ios' })}>{t('mobile.backToMain')}</a>
+            <button type="button" className="foot-link" onClick={openFeedback}>{t('mobile.reportTrouble')}</button>
+          </div>
+        }
       >
         {needsReg ? <IOSStepper phase="waiting" /> : null}
         <div className="status-pill status-pill--warn" role="status" aria-live="polite">
@@ -387,41 +563,53 @@ export function MobilePage({
     )
     const subLabel = isAndroid && started ? t('mobile.redownload') : phase === 'profile' ? t('mobile.redownloadProfile') : phase === 'done' ? t('mobile.retryInstall') : ''
 
-    async function startDownload() {
+    async function startDownload(mode: 'normal' | 'retry' | 'switch_public' = 'normal') {
       const start = isAndroid ? downloadAndroid : installIOS
       if (preparedLAN !== null) {
         setPreparedLAN(null)
-        start(preparedLAN)
+        start(preparedLAN, mode)
         return
       }
       if (!release.lan_cache || !release.actions.download || (isAndroid && started && !release.uploading)) {
-        start()
+        start('', mode)
         return
       }
       const controller = new AbortController()
       lanProbe.current = controller
       setProbingLAN(true)
+      const probeStart = performance.now()
       const ticket = await probeLAN(release.actions.download, controller.signal)
+      const probeMs = Math.round(performance.now() - probeStart)
       if (controller.signal.aborted) return
       lanProbe.current = null
       setProbingLAN(false)
-      setOfficeOnly(Boolean(release.uploading && !ticket))
-      if (release.uploading && !ticket) return
-      if (!isAndroid && navigator.userActivation?.isActive !== true) setPreparedLAN(ticket)
-      else start(ticket)
+      const isOfficeOnly = Boolean(release.uploading && !ticket)
+      setOfficeOnly(isOfficeOnly)
+      track('lan.probe', release.actions.download, { hit: Boolean(ticket), uploading: Boolean(release.uploading) }, {
+        status: ticket ? 'ok' : isOfficeOnly ? 'office_only' : 'miss',
+        durationMs: probeMs,
+      })
+      if (isOfficeOnly) return
+      if (!isAndroid && navigator.userActivation?.isActive !== true) {
+        setPhase('ready')
+        setPreparedLAN(ticket)
+      } else {
+        start(ticket, mode)
+      }
     }
 
     function onCta() {
-      if (isAndroid) { void startDownload(); return }
-      if (phase === 'unbound') startProfile()
+      if (isAndroid) { void startDownload(started ? 'retry' : 'normal'); return }
+      if (phase === 'unbound') startProfile(false)
       else if (phase === 'profile' || phase === 'waiting') refreshWithProgress()
-      else if (phase === 'ready' && canInstall) void startDownload()
+      else if (phase === 'ready' && canInstall) void startDownload('normal')
     }
 
     function startDirectInstall() {
+      track('enroll.skip_direct', window.location.pathname, { platform: variant.platform }, { status: 'ok' })
       setSkippedReg(true)
       setPhase('ready')
-      void startDownload()
+      void startDownload('normal')
     }
 
     function backToEnroll() {
@@ -509,14 +697,16 @@ export function MobilePage({
             ) : (
               <div className="sub-action-row">
                 {usedLAN && isDone && !release.uploading ? (
-                  <button type="button" className="sub-action" onClick={() => (isAndroid ? downloadAndroid() : installIOS())}>
+                  <button type="button" className="sub-action" onClick={() => (isAndroid ? downloadAndroid('', 'switch_public') : installIOS('', 'switch_public'))}>
                     {t('mobile.switchPublicRedownload')}
                   </button>
                 ) : subLabel ? (
                   <button
                     type="button"
                     className="sub-action"
-                    onClick={isAndroid ? () => setStarted(false) : () => (phase === 'done' ? setPhase('ready') : startProfile())}
+                    onClick={isAndroid
+                      ? () => { setStarted(false); void startDownload('retry') }
+                      : () => (phase === 'done' ? void startDownload('retry') : startProfile(true))}
                   >
                     {subLabel}
                   </button>
@@ -524,6 +714,11 @@ export function MobilePage({
                 {isIOS && skippedReg && (phase === 'ready' || phase === 'done') ? (
                   <button type="button" className="sub-action" onClick={backToEnroll}>
                     {t('mobile.cannotInstallEnroll')}
+                  </button>
+                ) : null}
+                {((isIOS && (phase === 'profile' || phase === 'done')) || (isAndroid && started)) ? (
+                  <button type="button" className="sub-action" onClick={openFeedback}>
+                    {t('mobile.reportTrouble')}
                   </button>
                 ) : null}
               </div>

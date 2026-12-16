@@ -8,6 +8,7 @@ import { ThemeToggle } from './ThemeToggle'
 import { useQrCode } from '../hooks'
 import { copyText, lanLink, postEvent, probeLAN, triggerDownload } from '../lib/api'
 import { archLabel, isAppleSiliconArch, isIntelArch, pickVariant, variantMatchesArch, type ClientInfo } from '../lib/platform'
+import { trackTelemetry, withSessionParam } from '../lib/telemetry'
 import {
   changelogLines, extLabel, formatReleaseTime, iosPlatformLabel, isProfileExpired,
   joinClasses, platformLabel, releaseLabel, releaseSize, requirementsLabel,
@@ -151,9 +152,39 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
   const androidUrl = androidVariant ? makeLink(androidRel, 'android') : ''
   const iosQr = useQrCode(iosUrl, 240)
   const androidQr = useQrCode(androidUrl, 240)
-  const track = (v: VariantItem, r: ReleaseItem | null, href: string) => {
-    if (r) postEvent('click', v.id, r.id, { product_id: data.product.id, platform: v.platform, href, path: window.location.pathname })
+  const track = (
+    v: VariantItem,
+    r: ReleaseItem | null,
+    href: string,
+    extra: Record<string, unknown> = {},
+    type = 'click',
+    opts?: { status?: string; durationMs?: number },
+  ) => {
+    if (r) {
+      postEvent(
+        type,
+        v.id,
+        r.id,
+        { product_id: data.product.id, platform: v.platform, href, path: window.location.pathname, ...extra },
+        { productID: data.product.id, status: opts?.status || 'ok', durationMs: opts?.durationMs },
+      )
+    }
   }
+  const visitedProduct = useRef('')
+  useEffect(() => {
+    if (visitedProduct.current === data.product.id) return
+    visitedProduct.current = data.product.id
+    const primaryVariant = pickVariant(variants, (DESKTOP_PLATFORMS.includes(client.platform as Platform) ? client.platform : 'macos') as Platform, client.arch) || variants[0] || null
+    const primaryRel = primaryVariant ? selectedRelease(primaryVariant, active) : null
+    trackTelemetry({
+      type: 'visit',
+      productID: data.product.id,
+      variantID: primaryVariant?.id,
+      releaseID: primaryRel?.id,
+      status: 'ok',
+      extra: { layout: 'desktop', os: client.platform, arch: client.arch, path: window.location.pathname },
+    })
+  }, [data.product.id, variants, client.platform, client.arch, active])
   const [lanAttempt, setLANAttempt] = useState('')
   const lanProbes = useRef(new Map<AbortController, string>())
   useEffect(() => {
@@ -175,11 +206,13 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
   const download = async (v: VariantItem, r: ReleaseItem | null, key: string) => {
     const href = r?.actions.download
     if (!href || !key) return
+    const switchingPublic = Boolean(lanAttempt === r.id && !r.uploading)
     let ticket = ''
     if (r.lan_cache && (r.uploading || lanAttempt !== r.id)) {
       const controller = new AbortController()
       lanProbes.current.set(controller, key)
       setProbingKey(key)
+      const probeStart = performance.now()
       try {
         ticket = await probeLAN(href, controller.signal)
       } finally {
@@ -187,12 +220,19 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
         setProbingKey((cur) => (cur === key ? '' : cur))
       }
       if (controller.signal.aborted) return
+      const probeMs = Math.round(performance.now() - probeStart)
+      const isOfficeOnly = Boolean(r.uploading && !ticket)
+      track(v, r, href, { hit: Boolean(ticket), uploading: Boolean(r.uploading) }, 'lan.probe', {
+        status: ticket ? 'ok' : isOfficeOnly ? 'office_only' : 'miss',
+        durationMs: probeMs,
+      })
     }
     if (r.uploading && !ticket) { setOfficeOnly(key); return }
-    track(v, r, href)
+    track(v, r, href, { used_lan: Boolean(ticket), switch_public: switchingPublic })
+    if (switchingPublic) track(v, r, href, { platform: v.platform }, 'install.switch_public', { status: 'retry' })
     setLANAttempt(ticket && !r.uploading ? r.id : '')
     setDownloaded(key)
-    triggerDownload(lanLink(href, ticket))
+    triggerDownload(withSessionParam(lanLink(href, ticket)))
   }
 
   const recDesktopVariant = useMemo(() => {

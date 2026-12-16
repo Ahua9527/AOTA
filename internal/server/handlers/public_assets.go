@@ -155,6 +155,7 @@ func Download(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 		}
 		ext := coalesceFirstNonEmpty(rel.FileExt, detectFileExt(rel.StoragePath))
 		filename := rel.StoragePath
+		productID := ""
 		if ctx, err := loadReleaseVariantContext(db, rel); err == nil {
 			if !ctx.Product.Published || !ctx.Variant.Published {
 				errJSON(c, http.StatusNotFound, "NOT_FOUND", "variant not published")
@@ -163,6 +164,7 @@ func Download(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			if !requireFileAccess(c, db, ctx.Product) {
 				return
 			}
+			productID = ctx.Product.ID
 			filename = downloadFilename(ctx.Product, ctx.Variant, rel, ext)
 		} else if rel.AppID != "" {
 			var app store.App
@@ -175,27 +177,43 @@ func Download(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			return
 		}
 
-		recordDownload := func() {
+		sid := sessionIDFromContext(c, "")
+		devID := resolveBoundDeviceID(db, c)
+		if devID == "" && sid != "" {
+			devID = resolveDeviceIDBySession(db, sid)
+		}
+		recordDownload := func(channel string) {
+			extra := encodeExtraJSON(map[string]any{"channel": channel, "sha256": rel.SHA256})
 			_ = db.Transaction(func(tx *gorm.DB) error {
 				// Raw SQL on purpose: it skips the cache-invalidation callbacks, so a
 				// download does not flush every cached page. Cached download counts
 				// lag by at most cacheTTL.
 				_ = tx.Exec("UPDATE releases SET download_count = download_count + 1 WHERE id = ?", rel.ID).Error
-				return tx.Create(&store.Event{Type: "download", AppID: rel.AppID, VariantID: rel.VariantID, ReleaseID: rel.ID, IP: c.ClientIP(), UA: c.Request.UserAgent()}).Error
+				return tx.Create(&store.Event{
+					Type: "download", ProductID: productID, AppID: rel.AppID, VariantID: rel.VariantID, ReleaseID: rel.ID,
+					SessionID: sid, DeviceID: devID, Status: "ok", IP: c.ClientIP(), UA: c.Request.UserAgent(), Extra: extra,
+				}).Error
+			})
+		}
+		recordDownloadFailure := func(code string) {
+			recordTelemetryEvent(db, store.Event{
+				Type: "download.failed", ProductID: productID, AppID: rel.AppID, VariantID: rel.VariantID, ReleaseID: rel.ID,
+				SessionID: sid, DeviceID: devID, Status: "failed", ErrorCode: code, IP: c.ClientIP(), UA: c.Request.UserAgent(),
 			})
 		}
 		probe := cfg.Server.LANCache.Origin != "" && c.Query("lan") == "probe"
 		if strings.HasPrefix(rel.StoragePath, "s3://") {
 			settings, _ := getCachedSettings(db)
 			if cfg.Server.PrivateS3 {
-				downloadPrivateS3(c, cfg, rel, settings, filename, recordDownload)
+				downloadPrivateS3(c, cfg, rel, settings, filename, recordDownload, recordDownloadFailure)
 				return
 			}
 			if settings.S3PublicURL == "" {
+				recordDownloadFailure("S3_URL_NOT_CONFIGURED")
 				errJSON(c, http.StatusNotFound, "NOT_FOUND", "S3 public URL not configured")
 				return
 			}
-			recordDownload()
+			recordDownload("s3_public")
 			c.Redirect(http.StatusFound, strings.TrimRight(settings.S3PublicURL, "/")+"/"+strings.TrimPrefix(rel.StoragePath, "s3://"))
 			return
 		}
@@ -205,13 +223,14 @@ func Download(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			return
 		}
 		if _, err := os.Stat(rel.StoragePath); err != nil {
+			recordDownloadFailure("FILE_MISSING")
 			errJSON(c, http.StatusNotFound, "NOT_FOUND", "file missing")
 			return
 		}
 		c.Header("Content-Type", contentTypeForExt(ext))
 		c.Header("Content-Disposition", safeContentDisposition(filename))
-		c.Header("Cache-Control", "no-transform")
-		recordDownload()
+		c.Header("Cache-Control", "no-store, no-transform")
+		recordDownload("local")
 		c.File(rel.StoragePath)
 	}
 }

@@ -10,11 +10,18 @@ import {
 } from '../lib/api'
 import { eventTypeLabel, formatDateTime, formatShortDate, joinClasses, platformLabel } from '../lib/format'
 import { SigningPanel } from './Signing'
+import { TelemetryPanel } from './TelemetryPanel'
+import { TelemetryTraceModal, type TraceTarget } from './TelemetryTraceModal'
 import type { EventItem, IOSDevice, IOSVariantOption, ProductWebhook, SystemSettings, VariantOption, WebhookKind } from '../types'
 
 export type DeviceSettingsView = 'devices' | 'records' | 'settings' | 'signing'
 
-const EVENT_TYPES = ['visit', 'click', 'download', 'install', 'bind', 'upload', 'device.pending', 'resign', 'resign_failed']
+const EVENT_TYPES = [
+  'visit', 'page.blocked', 'bind', 'udid.profile_served', 'udid.callback_ok', 'udid.callback_failed',
+  'udid.claim_ok', 'udid.claim_failed', 'device.pending', 'apple.register_ok', 'apple.register_failed',
+  'resign', 'resign_failed', 'install', 'install.retry', 'install.switch_public', 'manifest.fetch',
+  'download', 'download.failed', 'install.issue_feedback', 'lan.probe', 'click', 'upload',
+]
 const STAT_META = [
   ['visit', 'records.statVisit', 'eye'],
   ['click', 'records.statClick', 'external'],
@@ -66,6 +73,7 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
   const [renaming, setRenaming] = useState<IOSDevice | null>(null)
   const [name, setName] = useState('')
   const [renameError, setRenameError] = useState('')
+  const [traceTarget, setTraceTarget] = useState<TraceTarget | null>(null)
 
   useEffect(() => { listIOSVariants().then(setVariants).catch(() => setVariants([])) }, [])
 
@@ -246,6 +254,7 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
               <div className="device-right">
                 <StatusPill tone={d.apple_registered ? 'ready' : 'warn'} label={d.apple_registered ? t('devices.registeredApple') : t('devices.statusPending')} beacon={!d.apple_registered} />
                 <span className="device-date tabular">{formatShortDate(d.apple_registered_at || d.created_at)}</span>
+                <button type="button" className="btn btn--ghost btn--xs" disabled={busy} onClick={() => setTraceTarget({ deviceID: d.id, title: d.device_name || d.udid })}>{t('devices.traceBtn')}</button>
                 <button type="button" className="btn btn--ghost btn--xs" disabled={busy} onClick={() => { setName(d.device_name); setRenameError(''); setRenaming(d) }}>{t('devices.renameBtn')}</button>
                 {!d.apple_registered ? (
                   <button type="button" className="btn btn--soft btn--xs" disabled={busy} onClick={() => void registerOne(d)}>{t('devices.registerAppleBtn')}</button>
@@ -283,6 +292,7 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
           </form>
         </Modal>
       ) : null}
+      <TelemetryTraceModal target={traceTarget} onClose={() => setTraceTarget(null)} />
     </div>
   )
 }
@@ -290,6 +300,8 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
 function RecordsPanel() {
   const { t } = useTranslation()
   const { notify } = useFeedback()
+  const [tab, setTab] = useState<'funnel' | 'events'>('funnel')
+  const [traceTarget, setTraceTarget] = useState<TraceTarget | null>(null)
   const [variants, setVariants] = useState<VariantOption[]>([])
   const [f, setF] = useState({ type: '', variantID: '', from: '', to: '' })
   const [events, setEvents] = useState<EventItem[]>([])
@@ -306,12 +318,13 @@ function RecordsPanel() {
   }, [])
 
   useEffect(() => {
+    if (tab !== 'events') return
     setLoading(true); setError('')
     listEvents({ type: f.type || undefined, variantID: f.variantID || undefined, from: f.from || undefined, to: f.to || undefined, limit: 200 })
       .then((d) => { setEvents(d.items || []); setTotal(d.total || 0) })
       .catch((e: unknown) => setError(e instanceof Error ? e.message : t('common.loadFailed')))
       .finally(() => setLoading(false))
-  }, [f, t])
+  }, [tab, f, t])
 
   const variantNames = useMemo(
     () => new Map(variants.map((v) => [v.id, `${v.product_name} · ${[platformLabel(v.platform), v.arch, v.installer_type ? `.${v.installer_type}` : ''].filter(Boolean).join(' ')}`])),
@@ -349,6 +362,19 @@ function RecordsPanel() {
     catch (e) { notify(e instanceof Error ? e.message : t('common.exportFailed'), 'danger') }
   }
 
+  const eventBadgeClass = (ev: EventItem) => {
+    if (ev.status === 'failed' || ev.type.endsWith('_failed') || ev.type.endsWith('.failed') || ev.type === 'install.issue_feedback') {
+      return 'event-badge event-badge--tone-danger'
+    }
+    if (ev.status === 'blocked' || ev.status === 'retry' || ev.type === 'page.blocked' || ev.type === 'bind' || ev.type === 'upload') {
+      return 'event-badge event-badge--tone-warn'
+    }
+    if (ev.type === 'download' || ev.type === 'install' || ev.type === 'resign' || ev.type === 'apple.register_ok' || ev.type === 'udid.claim_ok' || ev.type === 'manifest.fetch') {
+      return 'event-badge event-badge--tone-ready'
+    }
+    return joinClasses('event-badge', `event-badge--${ev.type}`)
+  }
+
   return (
     <div className="page-stack">
       <header className="page-header">
@@ -357,6 +383,15 @@ function RecordsPanel() {
           <p className="page-desc">{t('records.desc')}</p>
         </div>
         <div className="row-actions">
+          <SegmentedControl<'funnel' | 'events'>
+            ariaLabel={t('records.title')}
+            value={tab}
+            onChange={setTab}
+            options={[
+              { value: 'funnel', label: t('records.tabFunnel') },
+              { value: 'events', label: t('records.tabEvents') },
+            ]}
+          />
           <button type="button" className="btn btn--soft btn--sm" onClick={() => void exportReleasesCSV()}>
             <Icon name="download" size={14} />
             <span>{t('records.exportReleasesCsv')}</span>
@@ -368,70 +403,96 @@ function RecordsPanel() {
         </div>
       </header>
 
-      <section className="kpi-grid" aria-label={t('records.statsAria')}>
-        {STAT_META.map(([k, labelKey, icon], idx) => (
-          <SpecularCard className="kpi-card stagger-item" style={{ '--i': idx } as React.CSSProperties} key={k}>
-            <div className="kpi-top">
-              <span className="kpi-label">{t(labelKey)}</span>
-              <Icon name={icon} size={15} className="kpi-icon" />
-            </div>
-            <div className="kpi-value">{(stats[k] || 0).toLocaleString()}</div>
-            <div className="kpi-sub">{t('records.statSub')}</div>
-          </SpecularCard>
-        ))}
-      </section>
-
-      <div className="toolbar toolbar--spread">
-        <div className="toolbar-group toolbar-group--wrap">
-          <SelectField
-            compact
-            value={f.type}
-            onChange={(type) => setF({ ...f, type })}
-            options={eventTypeOptions}
-            ariaLabel={t('records.filterTypeAria')}
-          />
-          <SelectField
-            compact
-            value={f.variantID}
-            onChange={(variantID) => setF({ ...f, variantID })}
-            options={variantOptions}
-            ariaLabel={t('records.filterVariantAria')}
-          />
-          <input className="input input--compact" type="date" value={f.from} onChange={(e) => setF({ ...f, from: e.target.value })} aria-label={t('records.dateFromAria')} />
-          <input className="input input--compact" type="date" value={f.to} onChange={(e) => setF({ ...f, to: e.target.value })} aria-label={t('records.dateToAria')} />
-          {(f.type || f.variantID || f.from || f.to) ? (
-            <button type="button" className="btn btn--ghost btn--xs" onClick={() => setF({ type: '', variantID: '', from: '', to: '' })}>{t('common.clearFilters')}</button>
-          ) : null}
-        </div>
-        <span className="muted-text tabular">
-          {t('records.totalCount', { total: total.toLocaleString() })}
-          {events.length ? t('records.recentSuffix', { count: events.length }) : ''}
-        </span>
-      </div>
-
-      {error ? <p className="form-error">{error}</p> : null}
-
-      {loading ? (
-        <div className="skeleton-list" />
-      ) : events.length === 0 ? (
-        <EmptyState icon="activity" title={t('records.emptyTitle')} description={t('records.emptyDesc')} />
+      {tab === 'funnel' ? (
+        <TelemetryPanel variants={variants} onOpenTrace={setTraceTarget} />
       ) : (
-        <div className="surface-list">
-          {events.map((ev, i) => (
-            <div className="event-row" key={`${ev.ts}-${ev.release_id}-${i}`}>
-              <span className="event-time tabular">{formatDateTime(ev.ts)}</span>
-              <span className={joinClasses('event-badge', `event-badge--${ev.type}`)}>{eventTypeLabel(ev.type)}</span>
-              <span className="event-target">{variantNames.get(ev.variant_id) || ev.variant_id || ev.release_id || '—'}</span>
-              <span className="event-ip tabular">{ev.ip || '—'}</span>
-              {ev.type === 'resign_failed' ? (
-                <span className="event-ua text-danger" title={ev.extra}>{ev.extra || t('events.resign_failed')}</span>
-              ) : (
-                <span className="event-ua" title={ev.ua}>{ev.ua || '—'}</span>
-              )}
+        <>
+          <section className="kpi-grid" aria-label={t('records.statsAria')}>
+            {STAT_META.map(([k, labelKey, icon], idx) => (
+              <SpecularCard className="kpi-card stagger-item" style={{ '--i': idx } as React.CSSProperties} key={k}>
+                <div className="kpi-top">
+                  <span className="kpi-label">{t(labelKey)}</span>
+                  <Icon name={icon} size={15} className="kpi-icon" />
+                </div>
+                <div className="kpi-value">{(stats[k] || 0).toLocaleString()}</div>
+                <div className="kpi-sub">{t('records.statSub')}</div>
+              </SpecularCard>
+            ))}
+          </section>
+
+          <div className="toolbar toolbar--spread">
+            <div className="toolbar-group toolbar-group--wrap">
+              <SelectField
+                compact
+                value={f.type}
+                onChange={(type) => setF({ ...f, type })}
+                options={eventTypeOptions}
+                ariaLabel={t('records.filterTypeAria')}
+              />
+              <SelectField
+                compact
+                value={f.variantID}
+                onChange={(variantID) => setF({ ...f, variantID })}
+                options={variantOptions}
+                ariaLabel={t('records.filterVariantAria')}
+              />
+              <input className="input input--compact" type="date" value={f.from} onChange={(e) => setF({ ...f, from: e.target.value })} aria-label={t('records.dateFromAria')} />
+              <input className="input input--compact" type="date" value={f.to} onChange={(e) => setF({ ...f, to: e.target.value })} aria-label={t('records.dateToAria')} />
+              {(f.type || f.variantID || f.from || f.to) ? (
+                <button type="button" className="btn btn--ghost btn--xs" onClick={() => setF({ type: '', variantID: '', from: '', to: '' })}>{t('common.clearFilters')}</button>
+              ) : null}
             </div>
-          ))}
-        </div>
+            <span className="muted-text tabular">
+              {t('records.totalCount', { total: total.toLocaleString() })}
+              {events.length ? t('records.recentSuffix', { count: events.length }) : ''}
+            </span>
+          </div>
+
+          {error ? <p className="form-error">{error}</p> : null}
+
+          {loading ? (
+            <div className="skeleton-list" />
+          ) : events.length === 0 ? (
+            <EmptyState icon="activity" title={t('records.emptyTitle')} description={t('records.emptyDesc')} />
+          ) : (
+            <div className="surface-list">
+              {events.map((ev, i) => (
+                <div className="event-row event-row--trace" key={`${ev.ts}-${ev.release_id}-${i}`}>
+                  <span className="event-time tabular">{formatDateTime(ev.ts)}</span>
+                  <span className={eventBadgeClass(ev)}>{eventTypeLabel(ev.type)}</span>
+                  <span className="event-target">
+                    {variantNames.get(ev.variant_id) || ev.variant_id || ev.release_id || ev.product_id || '—'}
+                    {ev.error_code ? <span className="mini-tag mini-tag--danger" style={{ marginLeft: 6 }}>{ev.error_code}</span> : null}
+                  </span>
+                  <span className="event-ip tabular">{ev.ip || '—'}</span>
+                  {ev.status === 'failed' || ev.type === 'resign_failed' || ev.type === 'install.issue_feedback' ? (
+                    <span className="event-ua text-danger" title={ev.extra}>{ev.extra || ev.error_code || eventTypeLabel(ev.type)}</span>
+                  ) : (
+                    <span className="event-ua" title={ev.ua}>{ev.ua || '—'}</span>
+                  )}
+                  <span className="event-trace-col">
+                    {(ev.session_id || ev.device_id) ? (
+                      <button
+                        type="button"
+                        className="btn btn--ghost btn--xs"
+                        onClick={() => setTraceTarget({
+                          sessionID: ev.session_id,
+                          deviceID: ev.device_id,
+                          title: ev.device_id || ev.session_id,
+                        })}
+                      >
+                        {t('records.traceAction')}
+                      </button>
+                    ) : null}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </>
       )}
+
+      <TelemetryTraceModal target={traceTarget} onClose={() => setTraceTarget(null)} />
     </div>
   )
 }

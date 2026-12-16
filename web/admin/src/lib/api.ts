@@ -2,7 +2,8 @@ import i18n from '../i18n'
 import type {
   AccessMode, AccessToken, AdminRelease, AdminVariant, BackupResult, BatchRegisterResult, EventItem,
   IOSDevice, IOSVariantOption, ManualResignResult, ProductDetail, ProductSummary, ProductWebhook,
-  ReleaseUpdateInput, ShareLink, SigningSecret, SystemSettings, VariantOption, VariantSigning, WebhookKind, WhoAmI,
+  ReleaseUpdateInput, ShareLink, SigningSecret, SystemSettings, TelemetrySummary, TelemetryTrace,
+  VariantOption, VariantSigning, WebhookKind, WhoAmI,
 } from '../types'
 
 const TOKEN_KEY = 'aota_admin_token'
@@ -170,15 +171,61 @@ export const addIOSDevice = (input: { udid: string; device_name: string; variant
   jsonReq<{ id: string; apple_device_id?: string; resigning?: number }>('/admin/api/ios_devices', 'POST', input)
 export const registerDevicesBatch = (ids: string[]) => jsonReq<{ success_count: number; fail_count: number; results: BatchRegisterResult[]; resigning?: number }>('/admin/api/devices/register-apple', 'POST', { device_ids: ids })
 
-export interface EventFilters { type?: string; variantID?: string; limit?: number; offset?: number; from?: string; to?: string }
+export interface EventFilters {
+  type?: string
+  productID?: string
+  variantID?: string
+  sessionID?: string
+  deviceID?: string
+  status?: string
+  limit?: number
+  offset?: number
+  from?: string
+  to?: string
+}
 export const listEvents = (f: EventFilters = {}) => {
   const q = new URLSearchParams({ limit: String(f.limit || 200) })
   if (f.type) q.set('type', f.type)
+  if (f.productID) q.set('product_id', f.productID)
   if (f.variantID) q.set('variant_id', f.variantID)
+  if (f.sessionID) q.set('session_id', f.sessionID)
+  if (f.deviceID) q.set('device_id', f.deviceID)
+  if (f.status) q.set('status', f.status)
   if (f.from) q.set('from', f.from)
   if (f.to) q.set('to', f.to)
   if (f.offset) q.set('offset', String(f.offset))
   return api<{ items: EventItem[]; total: number }>(`/admin/api/events?${q}`)
+}
+
+export interface TelemetrySummaryFilters {
+  productID?: string
+  variantID?: string
+  releaseID?: string
+  platform?: string
+  days?: string
+  from?: string
+  to?: string
+}
+export const getTelemetrySummary = (f: TelemetrySummaryFilters = {}) => {
+  const q = new URLSearchParams()
+  if (f.productID) q.set('product_id', f.productID)
+  if (f.variantID) q.set('variant_id', f.variantID)
+  if (f.releaseID) q.set('release_id', f.releaseID)
+  if (f.platform) q.set('platform', f.platform)
+  if (f.days) q.set('days', f.days)
+  if (f.from) q.set('from', f.from)
+  if (f.to) q.set('to', f.to)
+  const qs = q.toString()
+  return api<TelemetrySummary>(`/admin/api/telemetry/summary${qs ? `?${qs}` : ''}`)
+}
+
+export const getTelemetryTrace = (p: { sessionID?: string; deviceID?: string; udid?: string; limit?: number }) => {
+  const q = new URLSearchParams()
+  if (p.sessionID) q.set('session_id', p.sessionID)
+  if (p.deviceID) q.set('device_id', p.deviceID)
+  if (p.udid) q.set('udid', p.udid)
+  if (p.limit) q.set('limit', String(p.limit))
+  return api<TelemetryTrace>(`/admin/api/telemetry/trace?${q}`)
 }
 
 export const whoAmI = () => api<WhoAmI>('/api/whoami')

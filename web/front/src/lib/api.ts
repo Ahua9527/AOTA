@@ -1,4 +1,5 @@
 import i18n from '../i18n'
+import { trackTelemetry } from './telemetry'
 import type { AccessMode, ProductInfo, ProductPayload, UdidStatus } from '../types'
 
 interface ApiEnvelope<T> { ok: boolean; data?: T; error?: { code?: string; message?: string; mode?: AccessMode; product?: ProductInfo } }
@@ -48,12 +49,23 @@ export function fetchUdidStatus(variantID: string, releaseID: string, nonce: str
   return request<UdidStatus>(`/udid/status?${p.toString()}`, { cache: 'no-store' }, 'common.udidQueryFailed')
 }
 
-export function postEvent(type: string, variantID: string, releaseID: string, extra: Record<string, unknown>) {
-  const body = JSON.stringify({ type, variant_id: variantID, release_id: releaseID, extra })
-  try {
-    if (navigator.sendBeacon) { navigator.sendBeacon('/events', new Blob([body], { type: 'application/json' })); return }
-  } catch { /* fallback */ }
-  fetch('/events', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body, keepalive: true }).catch(() => {})
+export function postEvent(
+  type: string,
+  variantID: string,
+  releaseID: string,
+  extra: Record<string, unknown>,
+  opts?: { productID?: string; status?: string; errorCode?: string; durationMs?: number },
+) {
+  trackTelemetry({
+    type,
+    productID: opts?.productID || (typeof extra.product_id === 'string' ? extra.product_id : undefined),
+    variantID,
+    releaseID,
+    status: opts?.status,
+    errorCode: opts?.errorCode,
+    durationMs: opts?.durationMs,
+    extra,
+  })
 }
 
 export function triggerDownload(href: string) {

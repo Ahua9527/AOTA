@@ -219,11 +219,12 @@ func (a *App) runEvent(ctx context.Context, args []string) error {
 
 func (a *App) runEventList(ctx context.Context, args []string) error {
 	if a.Global.Help {
-		fmt.Fprintln(a.Stdout, "Usage: aota event list [--type <t>] [--variant <id>] [--release <id>] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--limit <n>] [--offset <n>]")
+		fmt.Fprintln(a.Stdout, "Usage: aota event list [--type <t>] [--product <id>] [--variant <id>] [--release <id>] [--session <id>] [--device <id>] [--status <s>] [--error-code <c>] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--limit <n>] [--offset <n>]")
 		return nil
 	}
 	fs := flag.NewFlagSet("event list", flag.ContinueOnError)
-	evType, variantID, releaseID := fs.String("type", "", ""), fs.String("variant", "", ""), fs.String("release", "", "")
+	evType, productID, variantID, releaseID := fs.String("type", "", ""), fs.String("product", "", ""), fs.String("variant", "", ""), fs.String("release", "", "")
+	sessionID, deviceID, status, errCode := fs.String("session", "", ""), fs.String("device", "", ""), fs.String("status", "", ""), fs.String("error-code", "", "")
 	from, to, limit, offset := fs.String("from", "", ""), fs.String("to", "", ""), fs.Int("limit", 100, ""), fs.Int("offset", 0, "")
 	if _, err := parseFlagsInterspersed(fs, args); err != nil {
 		return err
@@ -232,15 +233,22 @@ func (a *App) runEventList(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	data, err := c.ListEvents(ctx, client.ListEventsOptions{Type: *evType, VariantID: *variantID, ReleaseID: *releaseID, From: *from, To: *to, Limit: *limit, Offset: *offset})
+	data, err := c.ListEvents(ctx, client.ListEventsOptions{
+		Type: *evType, ProductID: *productID, VariantID: *variantID, ReleaseID: *releaseID,
+		SessionID: *sessionID, DeviceID: *deviceID, Status: *status, ErrorCode: *errCode,
+		From: *from, To: *to, Limit: *limit, Offset: *offset,
+	})
 	if err != nil {
 		return err
 	}
 	rows := make([][]any, 0, len(data.Items))
 	for _, ev := range data.Items {
-		rows = append(rows, []any{ev.Ts.Format("2006-01-02 15:04:05"), ev.Type, valueOrDash(ev.VariantID), valueOrDash(ev.ReleaseID), valueOrDash(ev.IP)})
+		rows = append(rows, []any{
+			ev.Ts.Format("2006-01-02 15:04:05"), ev.Type, valueOrDash(ev.Status), valueOrDash(ev.ErrorCode),
+			valueOrDash(ev.VariantID), valueOrDash(firstNonEmpty(ev.DeviceID, ev.SessionID)), valueOrDash(ev.IP),
+		})
 	}
-	return a.emitTable(data, "No events found.", "TIME\tTYPE\tVARIANT\tRELEASE\tIP", rows, "%s\t%s\t%s\t%s\t%s")
+	return a.emitTable(data, "No events found.", "TIME\tTYPE\tSTATUS\tCODE\tVARIANT\tACTOR\tIP", rows, "%s\t%s\t%s\t%s\t%s\t%s\t%s")
 }
 
 func (a *App) runEventExport(ctx context.Context, args []string) error {

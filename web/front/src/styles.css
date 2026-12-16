@@ -1047,6 +1047,67 @@ select:focus, select:focus-visible { outline: none; }
 .text-danger { color: var(--danger) !important; }
 .ver-row--on .text-danger { color: #fca5a5 !important; }
 
+/* Install Issue Feedback Sheet */
+.feedback-form, .feedback-done { display: flex; flex-direction: column; gap: 12px; }
+.feedback-done { align-items: center; text-align: center; padding-top: 4px; }
+.feedback-tip {
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: var(--bg-surface);
+  border: 1px solid var(--hairline);
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--ink-2);
+  text-align: left;
+  width: 100%;
+}
+.feedback-options { display: flex; flex-direction: column; gap: 7px; }
+.feedback-option {
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 14px;
+  border: 1px solid var(--hairline);
+  border-radius: 13px;
+  background: var(--bg-surface);
+  color: var(--ink-1);
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 520;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease, transform 140ms var(--ease-spring);
+}
+.feedback-option:hover { background: var(--bg-surface-hover); border-color: var(--border-strong); }
+.feedback-option:active { transform: scale(0.985); }
+.feedback-option--on {
+  border-color: var(--obsidian);
+  background: var(--bg-elevated);
+  font-weight: 600;
+}
+.feedback-radio {
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  border: 1.5px solid var(--border-strong);
+  flex-shrink: 0;
+  position: relative;
+}
+.feedback-option--on .feedback-radio {
+  border-color: var(--obsidian);
+  background: var(--obsidian);
+}
+.feedback-option--on .feedback-radio::after {
+  content: '';
+  position: absolute;
+  inset: 4px;
+  border-radius: 999px;
+  background: var(--on-obsidian);
+}
+
 /* Loading & Error Panels */
 .state-panel {
   min-height: 100vh;

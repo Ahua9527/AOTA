@@ -254,18 +254,152 @@ type BatchRegisterResult struct {
 	Results      []BatchRegisterDeviceItem `json:"results"`
 }
 type EventItem struct {
-	Ts        time.Time `json:"ts"`
-	Type      string    `json:"type"`
-	AppID     string    `json:"app_id,omitempty"`
-	VariantID string    `json:"variant_id,omitempty"`
-	ReleaseID string    `json:"release_id,omitempty"`
-	IP        string    `json:"ip,omitempty"`
-	UA        string    `json:"ua,omitempty"`
-	Extra     string    `json:"extra,omitempty"`
+	Ts         time.Time `json:"ts"`
+	Type       string    `json:"type"`
+	ProductID  string    `json:"product_id,omitempty"`
+	AppID      string    `json:"app_id,omitempty"`
+	VariantID  string    `json:"variant_id,omitempty"`
+	ReleaseID  string    `json:"release_id,omitempty"`
+	SessionID  string    `json:"session_id,omitempty"`
+	DeviceID   string    `json:"device_id,omitempty"`
+	Status     string    `json:"status,omitempty"`
+	ErrorCode  string    `json:"error_code,omitempty"`
+	DurationMs int64     `json:"duration_ms,omitempty"`
+	IP         string    `json:"ip,omitempty"`
+	UA         string    `json:"ua,omitempty"`
+	Extra      string    `json:"extra,omitempty"`
 }
 type EventListData struct {
 	Items []EventItem `json:"items"`
 	Total int64       `json:"total"`
+}
+
+type TelemetryWindow struct {
+	From          string `json:"from,omitempty"`
+	To            string `json:"to,omitempty"`
+	Days          int    `json:"days"`
+	TotalEvents   int    `json:"total_events"`
+	TotalSessions int    `json:"total_sessions"`
+	Truncated     bool   `json:"truncated,omitempty"`
+}
+
+type TelemetryFunnelStep struct {
+	Key           string  `json:"key"`
+	IOSOnly       bool    `json:"ios_only,omitempty"`
+	Sessions      int     `json:"sessions"`
+	Events        int     `json:"events"`
+	RateFromStart float64 `json:"rate_from_start"`
+	RateFromPrev  float64 `json:"rate_from_prev"`
+}
+
+type TelemetryLatencyStat struct {
+	Samples  int   `json:"samples"`
+	MedianMs int64 `json:"median_ms"`
+	P90Ms    int64 `json:"p90_ms"`
+}
+
+type TelemetryLatencies struct {
+	ProfileInstall    TelemetryLatencyStat `json:"profile_install"`
+	AdminApproval     TelemetryLatencyStat `json:"admin_approval"`
+	Resign            TelemetryLatencyStat `json:"resign"`
+	InstallToDownload TelemetryLatencyStat `json:"install_to_download"`
+	LANProbe          TelemetryLatencyStat `json:"lan_probe"`
+}
+
+type TelemetryBucket struct {
+	Code     string `json:"code"`
+	Type     string `json:"type,omitempty"`
+	Count    int    `json:"count"`
+	Sessions int    `json:"sessions"`
+}
+
+type TelemetryFeedbackItem struct {
+	Ts         time.Time `json:"ts"`
+	Code       string    `json:"code"`
+	Note       string    `json:"note,omitempty"`
+	Phase      string    `json:"phase,omitempty"`
+	ProductID  string    `json:"product_id,omitempty"`
+	VariantID  string    `json:"variant_id,omitempty"`
+	ReleaseID  string    `json:"release_id,omitempty"`
+	SessionID  string    `json:"session_id,omitempty"`
+	DeviceID   string    `json:"device_id,omitempty"`
+	DeviceName string    `json:"device_name,omitempty"`
+	Model      string    `json:"model,omitempty"`
+	ModelName  string    `json:"model_name,omitempty"`
+	OSVersion  string    `json:"os_version,omitempty"`
+	IP         string    `json:"ip,omitempty"`
+	UA         string    `json:"ua,omitempty"`
+}
+
+type TelemetryFeedbackSummary struct {
+	Total  int                     `json:"total"`
+	ByCode []TelemetryBucket       `json:"by_code"`
+	Recent []TelemetryFeedbackItem `json:"recent"`
+}
+
+type TelemetrySessionSummary struct {
+	SessionID   string    `json:"session_id,omitempty"`
+	DeviceID    string    `json:"device_id,omitempty"`
+	DeviceName  string    `json:"device_name,omitempty"`
+	Model       string    `json:"model,omitempty"`
+	ModelName   string    `json:"model_name,omitempty"`
+	OSVersion   string    `json:"os_version,omitempty"`
+	ProductID   string    `json:"product_id,omitempty"`
+	ProductName string    `json:"product_name,omitempty"`
+	VariantID   string    `json:"variant_id,omitempty"`
+	ReleaseID   string    `json:"release_id,omitempty"`
+	Platform    string    `json:"platform,omitempty"`
+	LastStage   string    `json:"last_stage"`
+	Outcome     string    `json:"outcome"`
+	IssueCode   string    `json:"issue_code,omitempty"`
+	RetryCount  int       `json:"retry_count"`
+	EventCount  int       `json:"event_count"`
+	StartedAt   time.Time `json:"started_at"`
+	LastSeenAt  time.Time `json:"last_seen_at"`
+	IP          string    `json:"ip,omitempty"`
+}
+
+type TelemetrySummaryData struct {
+	Window         TelemetryWindow           `json:"window"`
+	Funnel         []TelemetryFunnelStep     `json:"funnel"`
+	Latencies      TelemetryLatencies        `json:"latencies"`
+	Blockers       []TelemetryBucket         `json:"blockers"`
+	Failures       []TelemetryBucket         `json:"failures"`
+	Friction       []TelemetryBucket         `json:"friction"`
+	Feedback       TelemetryFeedbackSummary  `json:"feedback"`
+	RecentSessions []TelemetrySessionSummary `json:"recent_sessions"`
+}
+
+type TelemetryTraceEvent struct {
+	ID           uint      `json:"id"`
+	Ts           time.Time `json:"ts"`
+	Type         string    `json:"type"`
+	ProductID    string    `json:"product_id,omitempty"`
+	ProductName  string    `json:"product_name,omitempty"`
+	AppID        string    `json:"app_id,omitempty"`
+	VariantID    string    `json:"variant_id,omitempty"`
+	Platform     string    `json:"platform,omitempty"`
+	ReleaseID    string    `json:"release_id,omitempty"`
+	ReleaseLabel string    `json:"release_label,omitempty"`
+	SessionID    string    `json:"session_id,omitempty"`
+	DeviceID     string    `json:"device_id,omitempty"`
+	Status       string    `json:"status,omitempty"`
+	ErrorCode    string    `json:"error_code,omitempty"`
+	DurationMs   int64     `json:"duration_ms,omitempty"`
+	IP           string    `json:"ip,omitempty"`
+	UA           string    `json:"ua,omitempty"`
+	Extra        string    `json:"extra,omitempty"`
+}
+
+type TelemetryTraceData struct {
+	SessionID       string                `json:"session_id,omitempty"`
+	LinkedSessions  []string              `json:"linked_sessions"`
+	Device          *IOSDevice            `json:"device,omitempty"`
+	Total           int                   `json:"total"`
+	RetryCount      int                   `json:"retry_count"`
+	FeedbackCodes   []string              `json:"feedback_codes,omitempty"`
+	TotalDurationMs int64                 `json:"total_duration_ms"`
+	Events          []TelemetryTraceEvent `json:"events"`
 }
 
 type SystemSettings struct {

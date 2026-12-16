@@ -69,6 +69,7 @@ func checkLANResign(db *gorm.DB, cfg *config.Config, id string) {
 		delete(lanResign.jobs, id)
 		lanResign.Unlock()
 		takeResignNotifyDevices(id)
+		takeResignDurationMs(id)
 		return
 	}
 	wait := lanResignClaimWait - time.Since(job.queued)
