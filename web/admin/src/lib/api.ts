@@ -139,6 +139,7 @@ export interface UploadResponse {
 }
 
 export async function uploadRelease(form: FormData, onProgress: (percent: number) => void): Promise<UploadResponse> {
+  if (!form.has('client_source')) form.append('client_source', 'admin_web')
   const base = await uploadBase()
   return new Promise((resolve, reject) => {
     const req = new XMLHttpRequest()

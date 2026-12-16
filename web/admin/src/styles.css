@@ -1602,6 +1602,99 @@ select.input {
 .journey-stage { flex-direction: row; align-items: center; gap: 6px; flex-wrap: wrap; color: var(--ink-2); }
 .journey-action { display: flex; justify-content: flex-end; }
 
+/* ── Upload/Storage/Download Delivery Telemetry ── */
+.delivery-topology {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+.topology-cell {
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1px solid var(--hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.topology-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-3);
+  letter-spacing: 0.02em;
+}
+.topology-val {
+  font-size: 13.5px;
+  font-weight: 620;
+  color: var(--ink-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.topology-pills { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.delivery-subcard {
+  padding: 16px;
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  border: 1px solid var(--hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.delivery-subcard-title { margin: 0; font-size: 14px; font-weight: 640; color: var(--ink-1); }
+.upload-perf-strip {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.upload-perf-metric {
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  border: 1px solid var(--hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.upload-perf-metric strong { font-size: 13.5px; color: var(--ink-1); }
+.upload-perf-metric .muted-text { font-weight: 500; font-size: 12px; }
+.delivery-sync-note {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  border: 1px solid var(--hairline);
+  font-size: 12.5px;
+  color: var(--ink-2);
+}
+.delivery-recent-wrap { display: flex; flex-direction: column; gap: 10px; }
+.upload-delivery-head,
+.upload-delivery-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 0.95fr) minmax(0, 0.9fr) minmax(0, 1.1fr) minmax(0, 1.05fr) minmax(0, 0.9fr) 118px;
+  gap: 10px;
+  align-items: center;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--hairline);
+}
+.upload-delivery-head {
+  font-size: 11.5px;
+  font-weight: 620;
+  color: var(--ink-3);
+  background: var(--bg-surface);
+  letter-spacing: 0.02em;
+}
+.upload-delivery-row { font-size: 13px; }
+.upload-delivery-row:last-child { border-bottom: 0; }
+.upload-delivery-row:hover { background: var(--bg-elevated-hover); }
+.upload-delivery-app { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.upload-delivery-cell { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+
 .trace-stack { display: flex; flex-direction: column; gap: 14px; max-height: 68vh; overflow-y: auto; padding-right: 4px; }
 .trace-device-card {
   display: flex;
@@ -2193,6 +2286,9 @@ select.input {
   .event-target { grid-column: 1 / -1; }
   .event-ip, .event-ua { display: none; }
   .telemetry-grid-2 { grid-template-columns: 1fr; }
+  .delivery-topology { grid-template-columns: 1fr; }
+  .upload-delivery-head { display: none; }
+  .upload-delivery-row { grid-template-columns: 1fr; gap: 8px; }
   .journey-row { grid-template-columns: 1fr auto; gap: 6px 10px; }
   .journey-stage { grid-column: 1 / -1; }
   .trace-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -2214,6 +2310,7 @@ select.input {
   .kpi-card { padding: 15px 16px; gap: 8px; }
   .kpi-top { flex-wrap: wrap; gap: 6px; }
   .kpi-value { font-size: 26px; }
+  .upload-perf-strip { grid-template-columns: 1fr; }
 }
 
 @media (prefers-reduced-motion: reduce) {

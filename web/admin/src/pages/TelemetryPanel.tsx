@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next'
 import { Icon } from '../components/Icon'
 import { EmptyState, SegmentedControl, SelectField, SpecularCard, StatusPill } from '../components/Primitives'
 import { getTelemetrySummary } from '../lib/api'
-import { formatDateTime, formatDurationMs, joinClasses, platformLabel } from '../lib/format'
+import { formatBytes, formatDateTime, formatDurationMs, formatSpeedBps, joinClasses, platformLabel } from '../lib/format'
 import type { TelemetryBucket, TelemetrySummary, VariantOption } from '../types'
 import type { TraceTarget } from './TelemetryTraceModal'
 
@@ -69,6 +69,42 @@ export function TelemetryPanel({
     const key = `telemetry.issueCode.${code}`
     return i18n.exists(key) ? t(key) : code
   }
+
+  const dictLabel = (group: 'uploadChannel' | 'uploadSource' | 'storageTarget' | 'storageState' | 'downloadChannel', code: string) => {
+    const key = `telemetry.${group}.${code}`
+    return i18n.exists(key) ? t(key) : code
+  }
+
+  const downloadSourceTone = (src: string): string => {
+    if (src === 'lan' || src === 'lan_cache') return 'mini-tag--signal'
+    if (src === 's3' || src === 's3_public') return 'mini-tag--ready'
+    return ''
+  }
+
+  const storageStateTone = (state: string): string => {
+    if (state === 'lan_cache_only') return 'mini-tag--warn'
+    if (state === 's3_and_lan_cache' || state === 's3') return 'mini-tag--ready'
+    if (state === 'deleted') return 'mini-tag--danger'
+    return ''
+  }
+
+  const delivery = data?.delivery
+  const uploadChannelPerfMap = useMemo(() => {
+    const m = new Map<string, { durationMs: number; speedBps: number }>()
+    for (const p of delivery?.uploads.by_channel_perf || []) {
+      m.set(p.code, { durationMs: p.duration.median_ms, speedBps: p.speed.median_bps })
+    }
+    return m
+  }, [delivery])
+  const storageModeLabel = (() => {
+    const cfg = delivery?.config
+    if (!cfg) return '—'
+    if (cfg.storage_type === 's3') {
+      const base = cfg.private_s3 ? t('telemetry.topologyStorageS3Private') : t('telemetry.topologyStorageS3Public')
+      return cfg.s3_bucket ? `${base} · ${cfg.s3_bucket}` : base
+    }
+    return t('telemetry.topologyStorageLocal')
+  })()
 
   const stepMap = useMemo(() => {
     const m = new Map<string, { sessions: number; events: number }>()
@@ -330,6 +366,283 @@ export function TelemetryPanel({
             </div>
           </section>
 
+          {delivery ? (
+            <>
+              <section className="panel-card">
+                <div className="panel-card-head">
+                  <div>
+                    <h2 className="panel-card-title">{t('telemetry.deliveryTitle')}</h2>
+                    <p className="panel-card-desc">{t('telemetry.deliveryDesc')}</p>
+                  </div>
+                </div>
+                <div className="delivery-topology">
+                  <div className="topology-cell">
+                    <span className="topology-label">{t('telemetry.topologyStorage')}</span>
+                    <strong className="topology-val">{storageModeLabel}</strong>
+                  </div>
+                  <div className="topology-cell">
+                    <span className="topology-label">{t('telemetry.topologyLanCache')}</span>
+                    <strong className="topology-val">
+                      {delivery.config.lan_cache_enabled
+                        ? t('telemetry.topologyLanEnabled', { origin: delivery.config.lan_cache_origin })
+                        : t('telemetry.topologyLanDisabled')}
+                    </strong>
+                  </div>
+                  <div className="topology-cell">
+                    <span className="topology-label">{t('telemetry.topologyDefaultDownload')}</span>
+                    <div className="topology-pills">
+                      {delivery.config.default_download_sources.length > 0 ? (
+                        delivery.config.default_download_sources.map((src) => (
+                          <span key={src} className={joinClasses('mini-tag', downloadSourceTone(src))}>
+                            {dictLabel('downloadChannel', src)}
+                          </span>
+                        ))
+                      ) : (
+                        <span className="mini-tag mini-tag--danger">{t('telemetry.topologyNoSource')}</span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="telemetry-grid-2">
+                  <div className="delivery-subcard">
+                    <div className="panel-card-head">
+                      <h3 className="delivery-subcard-title">{t('telemetry.uploadsCardTitle')}</h3>
+                      <span className="mini-tag tabular">{delivery.uploads.total}</span>
+                    </div>
+                    {delivery.uploads.total === 0 ? (
+                      <p className="muted-text">{t('telemetry.uploadsEmpty')}</p>
+                    ) : (
+                      <div className="diag-stack">
+                        {(delivery.uploads.duration?.samples || delivery.uploads.speed?.samples) ? (
+                          <div className="upload-perf-strip">
+                            {delivery.uploads.duration && delivery.uploads.duration.samples > 0 ? (
+                              <div className="upload-perf-metric">
+                                <span className="topology-label">{t('telemetry.uploadPerfDuration')}</span>
+                                <strong className="tabular">
+                                  {formatDurationMs(delivery.uploads.duration.median_ms)}
+                                  <span className="muted-text"> / {formatDurationMs(delivery.uploads.duration.p90_ms)}</span>
+                                </strong>
+                              </div>
+                            ) : null}
+                            {delivery.uploads.speed && delivery.uploads.speed.samples > 0 ? (
+                              <div className="upload-perf-metric">
+                                <span className="topology-label">{t('telemetry.uploadPerfSpeed')}</span>
+                                <strong className="tabular">
+                                  {formatSpeedBps(delivery.uploads.speed.median_bps)}
+                                  <span className="muted-text"> / {formatSpeedBps(delivery.uploads.speed.avg_bps)}</span>
+                                </strong>
+                              </div>
+                            ) : null}
+                          </div>
+                        ) : null}
+                        {(delivery.uploads.s3_synced > 0 || delivery.uploads.lan_only_pending > 0) ? (
+                          <div className="delivery-sync-note">
+                            <span>{t('telemetry.uploadSyncSummary', { synced: delivery.uploads.s3_synced, pending: delivery.uploads.lan_only_pending })}</span>
+                            {delivery.uploads.s3_sync_latency.samples > 0 ? (
+                              <span className="mini-tag tabular">
+                                {t('telemetry.uploadSyncMedian', { dur: formatDurationMs(delivery.uploads.s3_sync_latency.median_ms) })}
+                                {delivery.uploads.s3_sync_speed && delivery.uploads.s3_sync_speed.samples > 0
+                                  ? ` · ${formatSpeedBps(delivery.uploads.s3_sync_speed.median_bps)}`
+                                  : ''}
+                              </span>
+                            ) : null}
+                          </div>
+                        ) : null}
+                        <div className="diag-group">
+                          <div className="diag-group-title">{t('telemetry.uploadGroupChannel')}</div>
+                          <div className="diag-list">
+                            {delivery.uploads.by_channel.map((b) => {
+                              const pct = delivery.uploads.total > 0 ? Math.round((b.count / delivery.uploads.total) * 1000) / 10 : 0
+                              const perf = uploadChannelPerfMap.get(b.code)
+                              return (
+                                <div className="diag-row" key={`up-ch-${b.code}`}>
+                                  <span className="diag-code">{dictLabel('uploadChannel', b.code)}</span>
+                                  <span className="diag-counts tabular">
+                                    {perf && perf.durationMs > 0 ? (
+                                      <span className="muted-text">{formatDurationMs(perf.durationMs)}</span>
+                                    ) : null}
+                                    {perf && perf.speedBps > 0 ? (
+                                      <span className="mini-tag">{formatSpeedBps(perf.speedBps)}</span>
+                                    ) : null}
+                                    <span className={joinClasses('mini-tag', b.code === 'lan_cache' && 'mini-tag--signal', b.code === 'direct_s3' && 'mini-tag--ready')}>
+                                      {b.count}
+                                    </span>
+                                    <span className="muted-text">{pct}%</span>
+                                  </span>
+                                </div>
+                              )
+                            })}
+                          </div>
+                        </div>
+                        <div className="diag-group">
+                          <div className="diag-group-title">{t('telemetry.uploadGroupStorageTarget')}</div>
+                          <div className="diag-list">
+                            {delivery.uploads.by_storage_target.map((b) => {
+                              const pct = delivery.uploads.total > 0 ? Math.round((b.count / delivery.uploads.total) * 1000) / 10 : 0
+                              return (
+                                <div className="diag-row" key={`up-st-${b.code}`}>
+                                  <span className="diag-code">{dictLabel('storageTarget', b.code)}</span>
+                                  <span className="diag-counts tabular">
+                                    <span className={joinClasses('mini-tag', b.code === 'lan_cache' && 'mini-tag--signal', b.code === 's3' && 'mini-tag--ready')}>
+                                      {b.count}
+                                    </span>
+                                    <span className="muted-text">{pct}%</span>
+                                  </span>
+                                </div>
+                              )
+                            })}
+                          </div>
+                        </div>
+                        {delivery.uploads.by_source.length > 0 ? (
+                          <div className="diag-group">
+                            <div className="diag-group-title">{t('telemetry.uploadGroupSource')}</div>
+                            <div className="topology-pills">
+                              {delivery.uploads.by_source.map((b) => (
+                                <span key={`up-src-${b.code}`} className="mini-tag tabular">
+                                  {dictLabel('uploadSource', b.code)} · {b.count}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                        ) : null}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="delivery-subcard">
+                    <div className="panel-card-head">
+                      <h3 className="delivery-subcard-title">{t('telemetry.downloadsCardTitle')}</h3>
+                      <span className="mini-tag tabular">{t('telemetry.downloadsTotalTag', { count: delivery.downloads.total })}</span>
+                    </div>
+                    {delivery.downloads.total === 0 ? (
+                      <p className="muted-text">{t('telemetry.downloadsEmpty')}</p>
+                    ) : (
+                      <div className="funnel-list">
+                        {delivery.downloads.by_channel.map((b) => {
+                          const pct = delivery.downloads.total > 0 ? Math.round((b.count / delivery.downloads.total) * 1000) / 10 : 0
+                          const widthPct = b.count > 0 ? Math.max(4, Math.round((b.count / delivery.downloads.total) * 100)) : 0
+                          return (
+                            <div className="funnel-row" key={`dl-ch-${b.code}`}>
+                              <div className="funnel-meta">
+                                <span className="funnel-stage-name">
+                                  <span className={joinClasses('mini-tag', downloadSourceTone(b.code))}>
+                                    {dictLabel('downloadChannel', b.code)}
+                                  </span>
+                                </span>
+                                <span className="funnel-nums tabular">
+                                  <strong>{b.count.toLocaleString()}</strong>
+                                  <span className="funnel-rate">{pct}%</span>
+                                  <span className="muted-text">{t('telemetry.sessionsSuffix', { count: b.sessions })}</span>
+                                </span>
+                              </div>
+                              <div className="funnel-bar-track">
+                                <div className="funnel-bar-fill" style={{ width: `${widthPct}%` }} />
+                              </div>
+                            </div>
+                          )
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {delivery.uploads.recent.length > 0 ? (
+                  <div className="delivery-recent-wrap">
+                    <div className="panel-card-head">
+                      <h3 className="delivery-subcard-title">{t('telemetry.recentUploadsTitle')}</h3>
+                      <span className="muted-text tabular">{delivery.uploads.recent.length}</span>
+                    </div>
+                    <div className="surface-list surface-list--embedded">
+                      <div className="upload-delivery-head">
+                        <span>{t('telemetry.colTarget')}</span>
+                        <span>{t('telemetry.colUploadVia')}</span>
+                        <span>{t('telemetry.colUploadPerf')}</span>
+                        <span>{t('telemetry.colStorageState')}</span>
+                        <span>{t('telemetry.colDownloadableFrom')}</span>
+                        <span>{t('telemetry.colActualDownloads')}</span>
+                        <span>{t('telemetry.colTime')}</span>
+                      </div>
+                      {delivery.uploads.recent.map((u, idx) => {
+                        const dlEntries = Object.entries(u.downloads_by_channel || {}).sort((a, b) => b[1] - a[1])
+                        return (
+                          <div className="upload-delivery-row" key={`${u.release_id || u.ts}-${idx}`}>
+                            <div className="upload-delivery-app">
+                              <div className="data-row-title-line">
+                                <span className="data-row-title">{u.product_name || u.product_id || u.release_id}</span>
+                                {u.platform ? <span className="mini-tag">{platformLabel(u.platform)}</span> : null}
+                              </div>
+                              <span className="muted-text tabular">
+                                {u.version ? `v${u.version}` : u.release_id}
+                                {u.build ? ` (${u.build})` : ''}
+                                {u.size_bytes ? ` · ${formatBytes(u.size_bytes)}` : ''}
+                              </span>
+                            </div>
+                            <div className="upload-delivery-cell">
+                              <span className="diag-code">{dictLabel('uploadChannel', u.upload_channel)}</span>
+                              <span className="mini-tag">{dictLabel('uploadSource', u.upload_source)}</span>
+                            </div>
+                            <div className="upload-delivery-cell tabular">
+                              {u.duration_ms ? (
+                                <>
+                                  <strong>{formatDurationMs(u.duration_ms)}</strong>
+                                  {u.speed_bps ? (
+                                    <span className="mini-tag mini-tag--signal">{formatSpeedBps(u.speed_bps)}</span>
+                                  ) : null}
+                                </>
+                              ) : (
+                                <span className="muted-text">—</span>
+                              )}
+                            </div>
+                            <div className="upload-delivery-cell">
+                              <span className={joinClasses('mini-tag', storageStateTone(u.storage_state))}>
+                                {dictLabel('storageState', u.storage_state)}
+                              </span>
+                              {u.s3_synced && u.s3_sync_ms ? (
+                                <span className="muted-text tabular">
+                                  {t('telemetry.syncedTag', { dur: formatDurationMs(u.s3_sync_ms) })}
+                                  {u.s3_sync_speed_bps ? ` · ${formatSpeedBps(u.s3_sync_speed_bps)}` : ''}
+                                </span>
+                              ) : null}
+                            </div>
+                            <div className="upload-delivery-cell">
+                              {u.deleted ? (
+                                <span className="mini-tag mini-tag--danger">{t('telemetry.deletedTag')}</span>
+                              ) : u.download_sources.length > 0 ? (
+                                u.download_sources.map((src) => (
+                                  <span key={src} className={joinClasses('mini-tag', downloadSourceTone(src))}>
+                                    {dictLabel('downloadChannel', src)}
+                                  </span>
+                                ))
+                              ) : (
+                                <span className="mini-tag mini-tag--danger">{t('telemetry.topologyNoSource')}</span>
+                              )}
+                            </div>
+                            <div className="upload-delivery-cell tabular">
+                              {u.downloads_total > 0 ? (
+                                <>
+                                  <strong>{u.downloads_total}</strong>
+                                  {dlEntries.map(([ch, cnt]) => (
+                                    <span key={ch} className={joinClasses('mini-tag', downloadSourceTone(ch))}>
+                                      {dictLabel('downloadChannel', ch)} {cnt}
+                                    </span>
+                                  ))}
+                                </>
+                              ) : (
+                                <span className="muted-text">{t('telemetry.noDownloadsYet')}</span>
+                              )}
+                            </div>
+                            <span className="event-time tabular">{formatDateTime(u.ts)}</span>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  </div>
+                ) : null}
+              </section>
+            </>
+          ) : null}
+
           <section className="panel-card">
             <div className="panel-card-head">
               <h2 className="panel-card-title">{t('telemetry.journeysTitle')}</h2>
@@ -355,6 +668,11 @@ export function TelemetryPanel({
                     </div>
                     <div className="journey-stage">
                       <span>{stageLabel(s.last_stage)}</span>
+                      {s.download_channel ? (
+                        <span className={joinClasses('mini-tag', downloadSourceTone(s.download_channel))}>
+                          {dictLabel('downloadChannel', s.download_channel)}
+                        </span>
+                      ) : null}
                       {s.issue_code ? <span className="mini-tag mini-tag--danger">{issueLabel(s.issue_code)}</span> : null}
                     </div>
                     <StatusPill

@@ -205,12 +205,91 @@ export interface TelemetrySessionSummary {
   platform?: string
   last_stage: string
   outcome: 'completed' | 'waiting' | 'blocked' | 'issue' | 'dropped' | string
+  download_channel?: string
   issue_code?: string
   retry_count: number
   event_count: number
   started_at: string
   last_seen_at: string
   ip?: string
+}
+
+export interface TelemetryDeliveryConfig {
+  storage_type: string
+  private_s3: boolean
+  s3_bucket?: string
+  s3_public_url_set?: boolean
+  lan_cache_enabled: boolean
+  lan_cache_origin?: string
+  office_networks_count?: number
+  default_download_sources: string[]
+}
+
+export interface TelemetrySpeedStat {
+  samples: number
+  median_bps: number
+  p90_bps: number
+  avg_bps: number
+}
+
+export interface TelemetryChannelPerf {
+  code: string
+  count: number
+  duration: TelemetryLatencyStat
+  speed: TelemetrySpeedStat
+}
+
+export interface TelemetryUploadRecord {
+  ts: string
+  release_id: string
+  product_id?: string
+  product_name?: string
+  variant_id?: string
+  platform?: string
+  version?: string
+  build?: number
+  size_bytes?: number
+  duration_ms?: number
+  transfer_ms?: number
+  speed_bps?: number
+  transfer_speed_bps?: number
+  upload_channel: string
+  upload_source: string
+  upload_mode?: string
+  storage_target: string
+  storage_state: string
+  s3_synced?: boolean
+  s3_synced_at?: string
+  s3_sync_ms?: number
+  s3_sync_speed_bps?: number
+  deleted?: boolean
+  download_sources: string[]
+  downloads_total: number
+  downloads_by_channel?: Record<string, number>
+  ip?: string
+}
+
+export interface TelemetryDeliverySummary {
+  config: TelemetryDeliveryConfig
+  uploads: {
+    total: number
+    s3_synced: number
+    lan_only_pending: number
+    duration?: TelemetryLatencyStat
+    speed?: TelemetrySpeedStat
+    s3_sync_latency: TelemetryLatencyStat
+    s3_sync_speed?: TelemetrySpeedStat
+    by_channel: TelemetryBucket[]
+    by_channel_perf?: TelemetryChannelPerf[]
+    by_source: TelemetryBucket[]
+    by_storage_target: TelemetryBucket[]
+    by_current_storage: TelemetryBucket[]
+    recent: TelemetryUploadRecord[]
+  }
+  downloads: {
+    total: number
+    by_channel: TelemetryBucket[]
+  }
 }
 
 export interface TelemetrySummary {
@@ -238,6 +317,7 @@ export interface TelemetrySummary {
     by_code: TelemetryBucket[]
     recent: TelemetryFeedbackItem[]
   }
+  delivery?: TelemetryDeliverySummary
   recent_sessions: TelemetrySessionSummary[]
 }
 

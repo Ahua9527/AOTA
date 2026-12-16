@@ -49,6 +49,55 @@ type uploadParams struct {
 	HasIcon    bool
 	// Receipt is recorded with the release when the client sent a request key.
 	Receipt *store.UploadReceipt
+	// Telemetry metadata describing how and where the package was uploaded.
+	UploadChannel    string // "lan_cache" | "direct_s3" | "server"
+	UploadSource     string // "cli" | "admin_web" | "api"
+	UploadMode       string // "smart" | "plain"
+	StorageTarget    string // "s3" | "lan_cache" | "local"
+	S3Bucket         string
+	Signed           bool
+	DownloadSources  []string
+	UploadStartedAt  time.Time
+	UploadDurationMs int64 // pre-measured duration (e.g. from LAN cache) added to server commit time
+	TransferMs       int64 // client-to-ingest transfer duration when measurable
+}
+
+func computeSpeedBps(sizeBytes, durationMs int64) int64 {
+	if sizeBytes <= 0 || durationMs <= 0 {
+		return 0
+	}
+	return int64(float64(sizeBytes) * 1000.0 / float64(durationMs))
+}
+
+func detectUploadSourceFromUA(ua string) string {
+	lower := strings.ToLower(strings.TrimSpace(ua))
+	switch {
+	case strings.HasPrefix(lower, "aota-cli"):
+		return "cli"
+	case strings.Contains(lower, "mozilla/") && (strings.Contains(lower, "applewebkit/") || strings.Contains(lower, "gecko/")):
+		return "admin_web"
+	default:
+		return "api"
+	}
+}
+
+func detectUploadSource(c *gin.Context) string {
+	if c == nil {
+		return "api"
+	}
+	for _, raw := range []string{c.GetHeader("X-AOTA-Client"), c.PostForm("client_source")} {
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "cli", "admin_web", "api":
+			return strings.ToLower(strings.TrimSpace(raw))
+		}
+	}
+	if src := detectUploadSourceFromUA(c.Request.UserAgent()); src != "api" {
+		return src
+	}
+	if ref := strings.ToLower(c.GetHeader("Referer")); strings.Contains(ref, "/admin") {
+		return "admin_web"
+	}
+	return "api"
 }
 
 func parseUploadFormTarget(c *gin.Context, db *gorm.DB, cfg *config.Config) (uploadTarget, *multipart.FileHeader, string, bool) {
@@ -155,10 +204,12 @@ func smartUploadFilename(original, version, ext string) string {
 
 func Upload(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		startedAt := time.Now()
 		target, file, _, ok := parseUploadFormTarget(c, db, cfg)
 		if !ok {
 			return
 		}
+		transferMs := time.Since(startedAt).Milliseconds()
 		receipt, err := formUploadRequest(c, false).receipt(target.Variant.ID)
 		if err != nil {
 			errJSON(c, http.StatusBadRequest, "BAD_REQUEST", err.Error())
@@ -166,16 +217,23 @@ func Upload(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 		}
 		p := plainUploadParams(target, formUploadFields(c))
 		p.Receipt = receipt
+		p.UploadChannel = "server"
+		p.UploadSource = detectUploadSource(c)
+		p.UploadMode = "plain"
+		p.UploadStartedAt = startedAt
+		p.TransferMs = transferMs
 		doUpload(c, db, cfg, file, p)
 	}
 }
 
 func SmartUpload(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		startedAt := time.Now()
 		target, file, ext, ok := parseUploadFormTarget(c, db, cfg)
 		if !ok {
 			return
 		}
+		transferMs := time.Since(startedAt).Milliseconds()
 		receipt, err := formUploadRequest(c, true).receipt(target.Variant.ID)
 		if err != nil {
 			errJSON(c, http.StatusBadRequest, "BAD_REQUEST", err.Error())
@@ -217,6 +275,11 @@ func SmartUpload(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 		p.SavedFilePath = origPath
 		p.Filename = smartUploadFilename(file.Filename, p.Version, ext)
 		p.Receipt = receipt
+		p.UploadChannel = "server"
+		p.UploadSource = detectUploadSource(c)
+		p.UploadMode = "smart"
+		p.UploadStartedAt = startedAt
+		p.TransferMs = transferMs
 		doUpload(c, db, cfg, file, p)
 	}
 }
@@ -418,6 +481,15 @@ func finishUpload(ctx context.Context, db *gorm.DB, cfg *config.Config, p upload
 		uploadedS3, uploadedS3Key, release.StoragePath = s3c, s3Key, "s3://"+s3Key
 	}
 
+	p.Signed = signed
+	if uploadedS3 != nil {
+		p.StorageTarget = "s3"
+		p.S3Bucket = uploadedS3.Bucket()
+	} else {
+		p.StorageTarget = "local"
+	}
+	p.DownloadSources = availableDownloadSources(cfg, settings, *release)
+
 	if err := recordRelease(db, p, release, profile, iconData, ip, ua, onCommit); err != nil {
 		// The key belongs to this attempt's release ID alone. Bytes that were
 		// already in S3 are deleted by the caller from the store holding them,
@@ -499,7 +571,54 @@ func recordRelease(db *gorm.DB, p uploadParams, release *store.Release, profile 
 				}
 			}
 		}
-		_ = db.Create(&store.Event{Type: "upload", AppID: p.LegacyAppID, VariantID: p.VariantID, ReleaseID: release.ID, IP: ip, UA: ua}).Error
+		uploadExtra := map[string]any{
+			"upload_channel": coalesceFirstNonEmpty(p.UploadChannel, "server"),
+			"upload_source":  coalesceFirstNonEmpty(p.UploadSource, detectUploadSourceFromUA(ua)),
+			"upload_mode":    coalesceFirstNonEmpty(p.UploadMode, "plain"),
+			"storage_target": coalesceFirstNonEmpty(p.StorageTarget, func() string {
+				if release.LANOnly {
+					return "lan_cache"
+				}
+				if strings.HasPrefix(release.StoragePath, "s3://") {
+					return "s3"
+				}
+				return "local"
+			}()),
+			"lan_only":   release.LANOnly,
+			"size_bytes": release.SizeBytes,
+			"signed":     p.Signed,
+		}
+		if p.S3Bucket != "" {
+			uploadExtra["s3_bucket"] = p.S3Bucket
+		}
+		if len(p.DownloadSources) > 0 {
+			uploadExtra["download_sources"] = p.DownloadSources
+		}
+		durMs := p.UploadDurationMs
+		if !p.UploadStartedAt.IsZero() {
+			elapsed := time.Since(p.UploadStartedAt).Milliseconds()
+			if elapsed > 0 {
+				durMs += elapsed
+			} else if durMs == 0 {
+				durMs = 1
+			}
+		}
+		if durMs > 0 {
+			uploadExtra["duration_ms"] = durMs
+			if speedBps := computeSpeedBps(release.SizeBytes, durMs); speedBps > 0 {
+				uploadExtra["speed_bps"] = speedBps
+			}
+		}
+		if p.TransferMs > 0 {
+			uploadExtra["transfer_ms"] = p.TransferMs
+			if transferSpeed := computeSpeedBps(release.SizeBytes, p.TransferMs); transferSpeed > 0 {
+				uploadExtra["transfer_speed_bps"] = transferSpeed
+			}
+		}
+		_ = db.Create(&store.Event{
+			Type: "upload", ProductID: p.ProductID, AppID: p.LegacyAppID, VariantID: p.VariantID,
+			ReleaseID: release.ID, Status: "ok", DurationMs: durMs, IP: ip, UA: ua, Extra: encodeExtraJSON(uploadExtra),
+		}).Error
 	}
 	if dc != nil {
 		dc.writeMu.Unlock()
