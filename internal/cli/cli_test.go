@@ -572,17 +572,71 @@ func TestSkillInstallAutoDetectsExistingAgentHomes(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(home, ".cursor", "skills", "aota", "SKILL.md")); err == nil {
 		t.Fatalf("did not expect .cursor skill dir to be created when ~/.cursor does not exist")
 	}
+	if _, err := os.Stat(filepath.Join(home, ".config", "magpie", "library", "skills", "aota", "SKILL.md")); err == nil {
+		t.Fatalf("did not expect magpie skill dir to be created when ~/.config/magpie does not exist")
+	}
 	dirs := env["data"].(map[string]any)["installed_dirs"].([]any)
 	if len(dirs) != 3 {
 		t.Fatalf("installed_dirs = %v, want 3 entries", dirs)
+	}
+
+	// Creating ~/.config/magpie causes --target auto to pick up ~/.config/magpie/library/skills/aota.
+	if err := os.MkdirAll(filepath.Join(home, ".config", "magpie"), 0o755); err != nil {
+		t.Fatal(err)
 	}
 
 	// Re-running without --force fails with ExitUsage, with --force succeeds.
 	if code, _, _, _ := runCLI(t, "", "skill", "install", "--target", "auto", "--json"); code != client.ExitUsage {
 		t.Fatalf("duplicate auto install without --force: exit %d, want %d", code, client.ExitUsage)
 	}
-	if code, _, _, stderr := runCLI(t, "", "skill", "install", "--target", "auto", "--force", "--json"); code != client.ExitOK {
+	code, env, _, stderr = runCLI(t, "", "skill", "install", "--target", "auto", "--force", "--json")
+	if code != client.ExitOK {
 		t.Fatalf("auto install with --force failed: code=%d stderr=%s", code, stderr)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".config", "magpie", "library", "skills", "aota", "SKILL.md")); err != nil {
+		t.Fatalf("expected SKILL.md installed under ~/.config/magpie/library/skills/aota: %v", err)
+	}
+	dirs = env["data"].(map[string]any)["installed_dirs"].([]any)
+	if len(dirs) != 4 {
+		t.Fatalf("installed_dirs after adding ~/.config/magpie = %v, want 4 entries", dirs)
+	}
+}
+
+func TestSkillInstallMagpieAndAllTargets(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	code, env, _, stderr := runCLI(t, "", "skill", "install", "--target", "magpie", "--json")
+	if code != client.ExitOK {
+		t.Fatalf("skill install --target magpie failed: code=%d stderr=%s", code, stderr)
+	}
+	magpieSkill := filepath.Join(home, ".config", "magpie", "library", "skills", "aota", "SKILL.md")
+	if _, err := os.Stat(magpieSkill); err != nil {
+		t.Fatalf("expected SKILL.md at %s: %v", magpieSkill, err)
+	}
+	dirs := env["data"].(map[string]any)["installed_dirs"].([]any)
+	if len(dirs) != 1 || dirs[0] != filepath.Join(home, ".config", "magpie", "library", "skills", "aota") {
+		t.Fatalf("installed_dirs = %v, want single magpie path", dirs)
+	}
+
+	code, env, _, stderr = runCLI(t, "", "skill", "install", "--target", "all", "--force", "--json")
+	if code != client.ExitOK {
+		t.Fatalf("skill install --target all failed: code=%d stderr=%s", code, stderr)
+	}
+	dirs = env["data"].(map[string]any)["installed_dirs"].([]any)
+	if len(dirs) != 5 {
+		t.Fatalf("installed_dirs for --target all = %v, want 5 entries", dirs)
+	}
+	for _, p := range []string{
+		filepath.Join(home, ".agents", "skills", "aota", "SKILL.md"),
+		filepath.Join(home, ".claude", "skills", "aota", "SKILL.md"),
+		filepath.Join(home, ".codex", "skills", "aota", "SKILL.md"),
+		filepath.Join(home, ".cursor", "skills", "aota", "SKILL.md"),
+		magpieSkill,
+	} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("expected SKILL.md at %s: %v", p, err)
+		}
 	}
 }
 

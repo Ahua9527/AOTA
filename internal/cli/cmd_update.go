@@ -26,7 +26,7 @@ const defaultUpdateRepo = "Ahua9527/AOTA"
 const defaultUpdateBaseURL = "https://github.com"
 
 func (a *App) runUpdate(ctx context.Context, args []string) error {
-	const usage = "aota update [--version <vX.Y.Z|latest>] [--check] [--force] [--skip-skill] [--skill-target auto|agents|claude|codex|cursor|all] [--skill-dir <path>] [--repo <owner/repo>] [--json]"
+	const usage = "aota update [--version <vX.Y.Z|latest>] [--check] [--force] [--skip-skill] [--skill-target auto|agents|claude|codex|cursor|magpie|all] [--skill-dir <path>] [--repo <owner/repo>] [--json]"
 	if a.Global.Help {
 		fmt.Fprintln(a.Stdout, "Usage: "+usage)
 		return nil

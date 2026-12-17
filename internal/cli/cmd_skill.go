@@ -40,7 +40,7 @@ func (a *App) runSkillPrint(args []string) error {
 
 func (a *App) runSkillInstall(args []string) error {
 	if a.Global.Help {
-		fmt.Fprintln(a.Stdout, "Usage: aota skill install [--target auto|agents|claude|codex|cursor|all] [--dir <path>] [--force]")
+		fmt.Fprintln(a.Stdout, "Usage: aota skill install [--target auto|agents|claude|codex|cursor|magpie|all] [--dir <path>] [--force]")
 		return nil
 	}
 	fsFlags := flag.NewFlagSet("skill install", flag.ContinueOnError)
@@ -71,6 +71,27 @@ func (a *App) runSkillInstall(args []string) error {
 	return a.emit(payload, "Installed AOTA skill to %s (%d files)\n", strings.Join(destDirs, ", "), len(written))
 }
 
+type skillTargetSpec struct {
+	name       string
+	detectRel  []string
+	installRel []string
+}
+
+var skillTargets = []skillTargetSpec{
+	{name: "agents", installRel: []string{".agents", "skills", "aota"}},
+	{name: "claude", detectRel: []string{".claude"}, installRel: []string{".claude", "skills", "aota"}},
+	{name: "codex", detectRel: []string{".codex"}, installRel: []string{".codex", "skills", "aota"}},
+	{name: "cursor", detectRel: []string{".cursor"}, installRel: []string{".cursor", "skills", "aota"}},
+	{name: "magpie", detectRel: []string{".config", "magpie"}, installRel: []string{".config", "magpie", "library", "skills", "aota"}},
+}
+
+func joinHomePath(home string, elems []string) string {
+	parts := make([]string, 0, len(elems)+1)
+	parts = append(parts, home)
+	parts = append(parts, elems...)
+	return filepath.Join(parts...)
+}
+
 func resolveSkillInstallDirs(target, dir string) ([]string, error) {
 	if destDir := strings.TrimSpace(dir); destDir != "" {
 		return []string{destDir}, nil
@@ -79,35 +100,33 @@ func resolveSkillInstallDirs(target, dir string) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("resolve home directory: %w", err)
 	}
-	targetMap := map[string]string{
-		"agents": ".agents",
-		"claude": ".claude",
-		"codex":  ".codex",
-		"cursor": ".cursor",
-	}
 	t := strings.ToLower(strings.TrimSpace(target))
 	if t == "" || t == "auto" {
-		dirs := []string{filepath.Join(home, ".agents", "skills", "aota")}
-		for _, sub := range []string{".claude", ".codex", ".cursor"} {
-			if st, err := os.Stat(filepath.Join(home, sub)); err == nil && st.IsDir() {
-				dirs = append(dirs, filepath.Join(home, sub, "skills", "aota"))
+		var dirs []string
+		for _, spec := range skillTargets {
+			if len(spec.detectRel) == 0 {
+				dirs = append(dirs, joinHomePath(home, spec.installRel))
+				continue
+			}
+			if st, err := os.Stat(joinHomePath(home, spec.detectRel)); err == nil && st.IsDir() {
+				dirs = append(dirs, joinHomePath(home, spec.installRel))
 			}
 		}
 		return dirs, nil
 	}
 	if t == "all" {
-		return []string{
-			filepath.Join(home, ".agents", "skills", "aota"),
-			filepath.Join(home, ".claude", "skills", "aota"),
-			filepath.Join(home, ".codex", "skills", "aota"),
-			filepath.Join(home, ".cursor", "skills", "aota"),
-		}, nil
+		dirs := make([]string, 0, len(skillTargets))
+		for _, spec := range skillTargets {
+			dirs = append(dirs, joinHomePath(home, spec.installRel))
+		}
+		return dirs, nil
 	}
-	sub, ok := targetMap[t]
-	if !ok {
-		return nil, &UsageError{Code: "INVALID_TARGET", Message: fmt.Sprintf("unknown --target %q", target)}
+	for _, spec := range skillTargets {
+		if spec.name == t {
+			return []string{joinHomePath(home, spec.installRel)}, nil
+		}
 	}
-	return []string{filepath.Join(home, sub, "skills", "aota")}, nil
+	return nil, &UsageError{Code: "INVALID_TARGET", Message: fmt.Sprintf("unknown --target %q", target)}
 }
 
 func writeEmbeddedSkill(destDir string) ([]string, error) {
