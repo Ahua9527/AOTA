@@ -412,3 +412,78 @@ func TestSmartUploadIconPolicyAndEndpoints(t *testing.T) {
 		t.Fatalf("after refresh: expected 128x128 blue icon, custom=false, owner=%s, new ETag; got len=%d custom=%v owner=%q", vIOS.ID, len(gotBytes), p.IconCustom, p.IconVariantID)
 	}
 }
+
+func makeNoisyPNG(t *testing.T, w, h int) []byte {
+	t.Helper()
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.SetNRGBA(x, y, color.NRGBA{
+				R: uint8((x*37 + y*17) ^ (x >> 1)),
+				G: uint8((x*13 + y*53) ^ (y >> 1)),
+				B: uint8((x*29 + y*41) & 0xff),
+				A: 255,
+			})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("encode noisy png: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestOversizedIconDownscaledOnWriteAndServe(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	withUploadWorkdir(t)
+
+	// 1. Direct normalization downscales 1024x1024 -> 256x256 and 1024x512 -> 256x128.
+	large := makeNoisyPNG(t, 1024, 1024)
+	out, w, h, ok := normalizeRasterIconPNG(large)
+	if !ok || w != maxProductIconDim || h != maxProductIconDim {
+		t.Fatalf("expected 256x256 normalized icon, got ok=%v %dx%d", ok, w, h)
+	}
+	if len(out) >= len(large)/4 {
+		t.Fatalf("expected downscaled icon to be much smaller than %d bytes, got %d", len(large), len(out))
+	}
+	rect := makeNoisyPNG(t, 1024, 512)
+	_, rw, rh, rok := normalizeRasterIconPNG(rect)
+	if !rok || rw != maxProductIconDim || rh != maxProductIconDim/2 {
+		t.Fatalf("expected 256x128 aspect-preserved icon, got ok=%v %dx%d", rok, rw, rh)
+	}
+
+	// 2. Legacy oversized icon already stored on disk is downscaled on serve.
+	db := openHandlerTestDB(t)
+	product := store.Product{
+		ID:        "prd_bigicon",
+		Slug:      "big-icon",
+		Name:      "Big Icon",
+		IconPath:  filepath.ToSlash(filepath.Join("uploads", "prd_bigicon", "icon.png")),
+		Published: true,
+	}
+	if err := db.Create(&product).Error; err != nil {
+		t.Fatalf("create product: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(product.IconPath), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(product.IconPath, large, 0o644); err != nil {
+		t.Fatalf("write legacy icon: %v", err)
+	}
+
+	r := gin.New()
+	r.GET("/icon/products/:productID", ProductIcon(db))
+
+	rr := httptest.NewRecorder()
+	r.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/icon/products/"+product.ID, nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rr.Code)
+	}
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(rr.Body.Bytes()))
+	if err != nil || format != "png" || cfg.Width != maxProductIconDim || cfg.Height != maxProductIconDim {
+		t.Fatalf("expected served icon to be 256x256 png, got format=%s cfg=%+v err=%v", format, cfg, err)
+	}
+	if rr.Body.Len() >= len(large)/4 {
+		t.Fatalf("expected served icon to be much smaller than %d bytes, got %d", len(large), rr.Body.Len())
+	}
+}

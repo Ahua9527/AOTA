@@ -29,6 +29,7 @@ export function AppIcon({
             ref={imgRef}
             src={product.icon_url}
             alt={product.name}
+            fetchPriority="high"
             onLoad={(e) => onLoad(e.currentTarget)}
             onError={onError}
           />
