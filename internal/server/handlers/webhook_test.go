@@ -430,4 +430,17 @@ func TestDingTalkCardMergesPlatformChangelogs(t *testing.T) {
 		btns[1]["actionURL"] != dingTalkExternalURL("https://ota.example.com/p?r=and") {
 		t.Fatalf("Android should link to its install page: %s %v", text, btns)
 	}
+
+	// Overlapping prefix/suffix on a shorter release must not duplicate shared lines.
+	overlap := dingTalkActionCard(webhookPayload{
+		Event:   webhookEventRelease,
+		Product: webhookProduct{Name: "iSlate", URL: "https://ota.example.com/products/islate"},
+		Releases: []webhookRelease{
+			{Platform: "ios", Version: "0.3.1", Build: 70, Changelog: "通用说明\n补充\n通用说明", PageURL: "https://ota.example.com/p?r=ios"},
+			{Platform: "android", Version: "0.3.1", Build: 70, Changelog: "通用说明", PageURL: "https://ota.example.com/p?r=and"},
+		},
+	})["actionCard"].(gin.H)["text"].(string)
+	if strings.Count(overlap, "通用说明") != 1 {
+		t.Fatalf("overlapping prefix/suffix duplicated line:\n%s", overlap)
+	}
 }

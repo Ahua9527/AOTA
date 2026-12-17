@@ -304,8 +304,9 @@ func dingTalkActionCard(pl webhookPayload) gin.H {
 	}
 	if len(notes) > 0 {
 		first := notes[0].lines
-		pre, suf := len(first), len(first)
+		pre, suf, minLen := len(first), len(first), len(first)
 		for _, n := range notes[1:] {
+			minLen = min(minLen, len(n.lines))
 			i := 0
 			for i < pre && i < len(n.lines) && n.lines[i] == first[i] {
 				i++
@@ -317,8 +318,9 @@ func dingTalkActionCard(pl webhookPayload) gin.H {
 			}
 			suf = j
 		}
-		// The suffix may not reuse lines already counted in the prefix.
-		shared := append(append([]string(nil), first[:pre]...), first[max(len(first)-suf, pre):]...)
+		// Never let the suffix reuse lines already counted in the prefix of any release.
+		suf = min(suf, minLen-pre)
+		shared := append(append([]string(nil), first[:pre]...), first[len(first)-suf:]...)
 		if len(shared) > 0 {
 			b.WriteString("\n**更新内容**\n\n" + dingTalkList(shared))
 		} else { // Nothing in common: each platform's changelog in full.
@@ -588,6 +590,10 @@ func dingTalkList(lines []string) string {
 	var b strings.Builder
 	left := webhookChangelogMax
 	for _, line := range lines {
+		if left == 0 {
+			b.WriteString("…\n")
+			break
+		}
 		r := []rune(line)
 		if len(r) > left {
 			b.WriteString("- " + string(r[:left]) + "…\n")
