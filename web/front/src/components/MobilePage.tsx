@@ -147,7 +147,7 @@ export function MobilePage({
   const expired = isIOS && isProfileExpired(release.provisioning_profile)
   const webview = isIOS && Boolean(client.inAppBrowser)
   const needsReg = isIOS && !release.provisioning_profile?.provisions_all_devices
-  const udid = useUdidStatus(needsReg ? variant.id : '', release.id)
+  const udid = useUdidStatus(needsReg && !webview ? variant.id : '', release.id)
   const checkingReg = needsReg && phase === 'unbound' && udid.checking
   useEffect(() => () => lanProbe.current?.abort(), [build])
 
@@ -447,27 +447,7 @@ export function MobilePage({
   let isStatePage = false
   let body: ReactNode
 
-  if (webview) {
-    isStatePage = true
-    body = (
-      <StateBody
-        data={data}
-        meta={releaseMeta(release)}
-        topRight={
-          <span className="safari-cue">
-            <span>{t('mobile.safariCue')}</span>
-            <Icon name="arrow-up-right" size={15} />
-          </span>
-        }
-      >
-        <p className="state-hint">{t('mobile.webviewHint')}</p>
-        <button type="button" className={joinClasses('cta', copied ? 'cta--done' : 'cta--primary', 'cta--wide cta-sheen')} onClick={() => void handleCopy(shareUrl)}>
-          {copied ? <CheckDrawIcon size={17} /> : <Icon name="copy" size={16} />}
-          <span>{copied ? t('mobile.copiedInstallLink') : t('mobile.copyInstallLink')}</span>
-        </button>
-      </StateBody>
-    )
-  } else if (isIOS && !client.ipad && release.device_family === 'ipad') {
+  if (!webview && isIOS && !client.ipad && release.device_family === 'ipad') {
     isStatePage = true
     body = (
       <StateBody data={data} meta={releaseMeta(release)}>
@@ -481,7 +461,7 @@ export function MobilePage({
         </button>
       </StateBody>
     )
-  } else if (expired) {
+  } else if (!webview && expired) {
     isStatePage = true
     const fb = variant.releases.find((i) => !isProfileExpired(i.provisioning_profile)) || variant.releases[0] || null
     const href = fb && fb.id !== latest?.id ? buildUrl({ r: fb.id }) : buildUrl({ r: null })
@@ -505,7 +485,7 @@ export function MobilePage({
         </a>
       </StateBody>
     )
-  } else if (isIOS && phase === 'waiting') {
+  } else if (!webview && isIOS && phase === 'waiting') {
     isStatePage = true
     body = (
       <StateBody
@@ -530,7 +510,7 @@ export function MobilePage({
       </StateBody>
     )
   } else {
-    const isDone = (!isAndroid && phase === 'done') || (isAndroid && started)
+    const isDone = !webview && ((!isAndroid && phase === 'done') || (isAndroid && started))
     const statusText = officeOnly && release.uploading
       ? t('mobile.officeOnlyStatus')
       : isAndroid
@@ -631,14 +611,23 @@ export function MobilePage({
             <span className="wordmark">AOTA</span>
           </span>
           <div className="m-top-right">
-            {pinned && latestLinkRelease ? (
-              <a className="latest-pill" href={buildUrl({ r: null })}>{t('mobile.latestPill', { version: latestLinkRelease.version })}</a>
-            ) : null}
-            <ThemeToggle variant="icon" />
-            <LanguageToggle variant="icon" />
-            <button type="button" className="icon-btn" onClick={() => setSheet('share')} aria-label={t('mobile.shareAria')}>
-              <Icon name="share" size={18} />
-            </button>
+            {webview ? (
+              <span className="safari-cue">
+                <span>{t('mobile.safariCue')}</span>
+                <Icon name="arrow-up-right" size={15} />
+              </span>
+            ) : (
+              <>
+                {pinned && latestLinkRelease ? (
+                  <a className="latest-pill" href={buildUrl({ r: null })}>{t('mobile.latestPill', { version: latestLinkRelease.version })}</a>
+                ) : null}
+                <ThemeToggle variant="icon" />
+                <LanguageToggle variant="icon" />
+                <button type="button" className="icon-btn" onClick={() => setSheet('share')} aria-label={t('mobile.shareAria')}>
+                  <Icon name="share" size={18} />
+                </button>
+              </>
+            )}
           </div>
         </header>
 
@@ -649,11 +638,14 @@ export function MobilePage({
           <div className="m-meta-row">
             {pinned ? <span className="mini-badge mini-badge--signal">{t('desktop.pinnedVersion')}</span> : null}
             <span className="m-meta">{metaParts.join(' · ')}</span>
+            {webview && pinned && latestLinkRelease ? (
+              <a className="latest-pill" href={buildUrl({ r: null })}>{t('mobile.latestPill', { version: latestLinkRelease.version })}</a>
+            ) : null}
           </div>
 
-          {needsReg ? <IOSStepper phase={phase} /> : null}
+          {needsReg && !webview ? <IOSStepper phase={phase} /> : null}
 
-          {statusText ? (
+          {!webview && statusText ? (
             <div className={joinClasses('status-pill', `status-pill--${statusTone}`)} role="status" aria-live="polite">
               <span className="dot-beacon">
                 <span className="dot" />
@@ -664,64 +656,80 @@ export function MobilePage({
           ) : null}
 
           <div className="m-action-area">
-            {isIOS && phase === 'unbound' && (!checkingReg || deviceName) ? (
+            {webview ? (
               <>
-                <input
-                  className="gate-input gate-input--compact"
-                  value={deviceName}
-                  onChange={(e) => setDeviceName(e.target.value)}
-                  required
-                  placeholder={t('mobile.deviceNamePlaceholder')}
-                  aria-label={t('mobile.deviceNameAria')}
-                  aria-invalid={!!deviceName && !validLabel}
-                  autoComplete="off"
-                />
-                {deviceName && !validLabel ? <p className="gate-error" role="alert">{t('mobile.deviceNameInvalid')}</p> : null}
+                <p className="webview-hint" role="status">{t('mobile.webviewHint')}</p>
+                <button
+                  type="button"
+                  className={joinClasses('cta', copied ? 'cta--done' : 'cta--primary', 'cta--wide cta-sheen')}
+                  onClick={() => void handleCopy(shareUrl)}
+                >
+                  {copied ? <CheckDrawIcon size={17} /> : <Icon name="copy" size={16} />}
+                  <span>{copied ? t('mobile.copiedInstallLink') : t('mobile.copyInstallLink')}</span>
+                </button>
               </>
-            ) : null}
-
-            <button
-              type="button"
-              className={ctaClass}
-              onClick={onCta}
-              disabled={probingLAN || checkingReg || (isIOS && phase === 'unbound' && !validLabel) || (!isAndroid && (phase === 'done' || (phase === 'ready' && !canInstall)))}
-            >
-              {isDone ? <CheckDrawIcon size={18} /> : !probingLAN && !checkingReg && (isAndroid || phase === 'ready') ? <Icon name="download" size={17} /> : null}
-              <span>{ctaLabel}</span>
-            </button>
-
-            {isIOS && phase === 'unbound' && !checkingReg && canInstall ? (
-              <button type="button" className="sub-action" onClick={startDirectInstall}>
-                {t('mobile.alreadyRegisteredInstall')}
-              </button>
             ) : (
-              <div className="sub-action-row">
-                {usedLAN && isDone && !release.uploading ? (
-                  <button type="button" className="sub-action" onClick={() => (isAndroid ? downloadAndroid('', 'switch_public') : installIOS('', 'switch_public'))}>
-                    {t('mobile.switchPublicRedownload')}
-                  </button>
-                ) : subLabel ? (
-                  <button
-                    type="button"
-                    className="sub-action"
-                    onClick={isAndroid
-                      ? () => { setStarted(false); void startDownload('retry') }
-                      : () => (phase === 'done' ? void startDownload('retry') : startProfile(true))}
-                  >
-                    {subLabel}
-                  </button>
+              <>
+                {isIOS && phase === 'unbound' && (!checkingReg || deviceName) ? (
+                  <>
+                    <input
+                      className="gate-input gate-input--compact"
+                      value={deviceName}
+                      onChange={(e) => setDeviceName(e.target.value)}
+                      required
+                      placeholder={t('mobile.deviceNamePlaceholder')}
+                      aria-label={t('mobile.deviceNameAria')}
+                      aria-invalid={!!deviceName && !validLabel}
+                      autoComplete="off"
+                    />
+                    {deviceName && !validLabel ? <p className="gate-error" role="alert">{t('mobile.deviceNameInvalid')}</p> : null}
+                  </>
                 ) : null}
-                {isIOS && skippedReg && (phase === 'ready' || phase === 'done') ? (
-                  <button type="button" className="sub-action" onClick={backToEnroll}>
-                    {t('mobile.cannotInstallEnroll')}
+
+                <button
+                  type="button"
+                  className={ctaClass}
+                  onClick={onCta}
+                  disabled={probingLAN || checkingReg || (isIOS && phase === 'unbound' && !validLabel) || (!isAndroid && (phase === 'done' || (phase === 'ready' && !canInstall)))}
+                >
+                  {isDone ? <CheckDrawIcon size={18} /> : !probingLAN && !checkingReg && (isAndroid || phase === 'ready') ? <Icon name="download" size={17} /> : null}
+                  <span>{ctaLabel}</span>
+                </button>
+
+                {isIOS && phase === 'unbound' && !checkingReg && canInstall ? (
+                  <button type="button" className="sub-action" onClick={startDirectInstall}>
+                    {t('mobile.alreadyRegisteredInstall')}
                   </button>
-                ) : null}
-                {((isIOS && (phase === 'profile' || phase === 'done')) || (isAndroid && started)) ? (
-                  <button type="button" className="sub-action" onClick={openFeedback}>
-                    {t('mobile.reportTrouble')}
-                  </button>
-                ) : null}
-              </div>
+                ) : (
+                  <div className="sub-action-row">
+                    {usedLAN && isDone && !release.uploading ? (
+                      <button type="button" className="sub-action" onClick={() => (isAndroid ? downloadAndroid('', 'switch_public') : installIOS('', 'switch_public'))}>
+                        {t('mobile.switchPublicRedownload')}
+                      </button>
+                    ) : subLabel ? (
+                      <button
+                        type="button"
+                        className="sub-action"
+                        onClick={isAndroid
+                          ? () => { setStarted(false); void startDownload('retry') }
+                          : () => (phase === 'done' ? void startDownload('retry') : startProfile(true))}
+                      >
+                        {subLabel}
+                      </button>
+                    ) : null}
+                    {isIOS && skippedReg && (phase === 'ready' || phase === 'done') ? (
+                      <button type="button" className="sub-action" onClick={backToEnroll}>
+                        {t('mobile.cannotInstallEnroll')}
+                      </button>
+                    ) : null}
+                    {((isIOS && (phase === 'profile' || phase === 'done')) || (isAndroid && started)) ? (
+                      <button type="button" className="sub-action" onClick={openFeedback}>
+                        {t('mobile.reportTrouble')}
+                      </button>
+                    ) : null}
+                  </div>
+                )}
+              </>
             )}
           </div>
         </section>
@@ -759,7 +767,7 @@ export function MobilePage({
     <div className={joinClasses('m-page', isStatePage && 'state-page', tablet && 'm-page--tablet')}>
       <div className="ambient-glow" aria-hidden="true" />
       {body}
-      {!webview ? sheets : null}
+      {sheets}
     </div>
   )
 }
