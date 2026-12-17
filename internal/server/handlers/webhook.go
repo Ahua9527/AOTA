@@ -290,8 +290,8 @@ func dingTalkActionCard(pl webhookPayload) gin.H {
 		btns = append(btns, gin.H{"title": label(r) + " " + action, "actionURL": dingTalkExternalURL(link)})
 	}
 	// One upload per platform usually shares the changelog except for a line
-	// or two (such as a "(ios)" header), so the leading and trailing lines
-	// common to all are shown once and only the differing middle per platform.
+	// or two (such as a "(ios)" header), so only the leading and trailing lines
+	// common to all are shown; platform-specific notes are the publisher's job.
 	type note struct {
 		label string
 		lines []string
@@ -317,27 +317,14 @@ func dingTalkActionCard(pl webhookPayload) gin.H {
 			}
 			suf = j
 		}
-		var differ []note
-		for _, n := range notes {
-			// The suffix may not reuse lines already counted in the prefix.
-			end := max(len(n.lines)-suf, pre)
-			if mid := n.lines[pre:end]; len(mid) > 0 {
-				differ = append(differ, note{n.label, mid})
-			}
-		}
+		// The suffix may not reuse lines already counted in the prefix.
 		shared := append(append([]string(nil), first[:pre]...), first[max(len(first)-suf, pre):]...)
-		switch {
-		case len(differ) == 0:
+		if len(shared) > 0 {
 			b.WriteString("\n**更新内容**\n\n" + dingTalkList(shared))
-		case len(shared) == 0:
+		} else { // Nothing in common: each platform's changelog in full.
 			for _, n := range notes {
 				b.WriteString("\n**" + n.label + " 更新内容**\n\n" + dingTalkList(n.lines))
 			}
-		default:
-			for _, n := range differ {
-				b.WriteString("\n**" + n.label + " 更新内容**\n\n" + dingTalkList(n.lines))
-			}
-			b.WriteString("\n**共同更新内容**\n\n" + dingTalkList(shared))
 		}
 	}
 	btns = append(btns, gin.H{"title": "打开安装页", "actionURL": dingTalkExternalURL(pl.Product.URL)})

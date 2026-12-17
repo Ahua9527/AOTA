@@ -409,7 +409,7 @@ func TestAdminWebhookCRUDAndTest(t *testing.T) {
 }
 
 // Same build on iOS and Android: changelogs differ only in a platform header
-// line, so the shared body appears once and Android links to its install page.
+// line, so only the shared body is shown, once, and Android links to its install page.
 func TestDingTalkCardMergesPlatformChangelogs(t *testing.T) {
 	body := "【优化】\n- 新快捷键\n\n【修复】\n- 修复亮度滑块"
 	card := dingTalkActionCard(webhookPayload{
@@ -421,9 +421,8 @@ func TestDingTalkCardMergesPlatformChangelogs(t *testing.T) {
 		},
 	})["actionCard"].(gin.H)
 	text := card["text"].(string)
-	if strings.Count(text, "修复亮度滑块") != 1 || !strings.Contains(text, "**共同更新内容**") ||
-		!strings.Contains(text, "**iOS 更新内容**\n\n- iSlate 0.3.1 (69)（ios）\n") ||
-		!strings.Contains(text, "**Android 更新内容**\n\n- iSlate 0.3.1 (69)（android）\n") {
+	if strings.Count(text, "修复亮度滑块") != 1 || !strings.Contains(text, "**更新内容**\n\n- 【优化】") ||
+		strings.Contains(text, "（ios）") || strings.Contains(text, "iOS 更新内容") {
 		t.Fatalf("changelog not merged:\n%s", text)
 	}
 	btns := card["btns"].([]gin.H)
