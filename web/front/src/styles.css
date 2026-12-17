@@ -723,13 +723,30 @@ select:focus, select:focus-visible { outline: none; }
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 6px 12px;
+  padding: 6px 11px;
   border-radius: 9999px;
   background: var(--obsidian);
   color: var(--on-obsidian);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 600;
+  white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
   animation: cueFloat 2s ease-in-out infinite;
+}
+.safari-cue > span { overflow: hidden; text-overflow: ellipsis; }
+.safari-cue > svg { flex-shrink: 0; }
+.webview-hint {
+  margin: 0;
+  padding: 9px 14px;
+  border-radius: 14px;
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 13px;
+  font-weight: 540;
+  line-height: 1.45;
+  text-align: center;
+  width: 100%;
 }
 
 .gate-shell { min-height: 100vh; min-height: 100dvh; display: flex; flex-direction: column; position: relative; }
@@ -1141,6 +1158,7 @@ select:focus, select:focus-visible { outline: none; }
   .m-page--tablet .m-hero { align-items: flex-start; text-align: left; padding-block: 18px; overflow-y: auto; }
   .m-page--tablet .m-meta-row { justify-content: flex-start; }
   .m-page--tablet .m-action-area { align-items: flex-start; max-width: 300px; }
+  .m-page--tablet .webview-hint { text-align: left; }
   .m-page--tablet .sub-action-row { justify-content: flex-start; }
   .m-page--tablet .stepper { margin-inline: 0; }
   .m-page--tablet .m-foot { justify-content: flex-start; }

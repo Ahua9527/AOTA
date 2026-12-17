@@ -1087,10 +1087,14 @@ func AdminRefreshProductIcon(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			if p.LegacyAppID != nil {
 				legacyAppID = *p.LegacyAppID
 			}
-			_, w, h, err := writeProductIcon(db, p.ID, legacyAppID, rel.VariantID, false, iconData)
+			iconPath, w, h, err := writeProductIcon(db, p.ID, legacyAppID, rel.VariantID, false, iconData)
 			if err != nil {
 				errJSON(c, http.StatusInternalServerError, "IO", err.Error())
 				return
+			}
+			storedSize := int64(len(iconData))
+			if fi, statErr := os.Stat(iconPath); statErr == nil {
+				storedSize = fi.Size()
 			}
 			okJSON(c, http.StatusOK, gin.H{
 				"icon_url":    "/icon/products/" + p.ID,
@@ -1102,7 +1106,7 @@ func AdminRefreshProductIcon(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 				"build":       rel.Build,
 				"width":       w,
 				"height":      h,
-				"size_bytes":  len(iconData),
+				"size_bytes":  storedSize,
 			})
 			return
 		}

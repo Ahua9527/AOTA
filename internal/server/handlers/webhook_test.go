@@ -407,3 +407,40 @@ func TestAdminWebhookCRUDAndTest(t *testing.T) {
 		t.Fatalf("DELETE failed: %d %s", w.Code, w.Body.String())
 	}
 }
+
+// Same build on iOS and Android: changelogs differ only in a platform header
+// line, so only the shared body is shown, once, and Android links to its install page.
+func TestDingTalkCardMergesPlatformChangelogs(t *testing.T) {
+	body := "【优化】\n- 新快捷键\n\n【修复】\n- 修复亮度滑块"
+	card := dingTalkActionCard(webhookPayload{
+		Event:   webhookEventRelease,
+		Product: webhookProduct{Name: "iSlate", URL: "https://ota.example.com/products/islate"},
+		Releases: []webhookRelease{
+			{Platform: "ios", Version: "0.3.1", Build: 69, Changelog: "iSlate 0.3.1 (69)（ios）\n" + body, PageURL: "https://ota.example.com/p?r=ios", DownloadURL: "https://ota.example.com/d/ios"},
+			{Platform: "android", Version: "0.3.1", Build: 69, Changelog: "iSlate 0.3.1 (69)（android）\n" + body, PageURL: "https://ota.example.com/p?r=and", DownloadURL: "https://ota.example.com/d/and"},
+		},
+	})["actionCard"].(gin.H)
+	text := card["text"].(string)
+	if strings.Count(text, "修复亮度滑块") != 1 || !strings.Contains(text, "**更新内容**\n\n- 【优化】") ||
+		strings.Contains(text, "（ios）") || strings.Contains(text, "iOS 更新内容") {
+		t.Fatalf("changelog not merged:\n%s", text)
+	}
+	btns := card["btns"].([]gin.H)
+	if !strings.Contains(text, "[安装](https://ota.example.com/p?r=and)") || btns[1]["title"] != "Android 安装" ||
+		btns[1]["actionURL"] != dingTalkExternalURL("https://ota.example.com/p?r=and") {
+		t.Fatalf("Android should link to its install page: %s %v", text, btns)
+	}
+
+	// Overlapping prefix/suffix on a shorter release must not duplicate shared lines.
+	overlap := dingTalkActionCard(webhookPayload{
+		Event:   webhookEventRelease,
+		Product: webhookProduct{Name: "iSlate", URL: "https://ota.example.com/products/islate"},
+		Releases: []webhookRelease{
+			{Platform: "ios", Version: "0.3.1", Build: 70, Changelog: "通用说明\n补充\n通用说明", PageURL: "https://ota.example.com/p?r=ios"},
+			{Platform: "android", Version: "0.3.1", Build: 70, Changelog: "通用说明", PageURL: "https://ota.example.com/p?r=and"},
+		},
+	})["actionCard"].(gin.H)["text"].(string)
+	if strings.Count(overlap, "通用说明") != 1 {
+		t.Fatalf("overlapping prefix/suffix duplicated line:\n%s", overlap)
+	}
+}

@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -332,8 +333,14 @@ func validateRasterIcon(data []byte) bool {
 	return err == nil
 }
 
-// normalizeRasterIconPNG validates a raster image (PNG, JPEG, GIF, or WebP)
-// and returns clean PNG bytes along with its pixel dimensions.
+// maxProductIconDim caps stored and served product icons to 256px on the
+// longest edge (~3x Retina for the 88-92px hero tile) so 1024px App Store
+// assets extracted from IPAs/APKs do not stream hundreds of kilobytes per load.
+const maxProductIconDim = 256
+
+// normalizeRasterIconPNG validates a raster image (PNG, JPEG, GIF, or WebP),
+// downscales oversized icons to fit within maxProductIconDim (preserving aspect
+// ratio), and returns clean PNG bytes along with its pixel dimensions.
 func normalizeRasterIconPNG(data []byte) ([]byte, int, int, bool) {
 	if len(data) == 0 || len(data) > 5<<20 {
 		return nil, 0, 0, false
@@ -347,14 +354,30 @@ func normalizeRasterIconPNG(data []byte) ([]byte, int, int, bool) {
 	if err != nil {
 		return nil, 0, 0, false
 	}
-	if format == "png" {
-		return data, cfg.Width, cfg.Height, true
+	w, h := cfg.Width, cfg.Height
+	resized := false
+	if w > maxProductIconDim || h > maxProductIconDim {
+		if w >= h {
+			h = max(1, (h*maxProductIconDim+w/2)/w)
+			w = maxProductIconDim
+		} else {
+			w = max(1, (w*maxProductIconDim+h/2)/h)
+			h = maxProductIconDim
+		}
+		dst := image.NewNRGBA(image.Rect(0, 0, w, h))
+		draw.CatmullRom.Scale(dst, dst.Bounds(), img, img.Bounds(), draw.Over, nil)
+		img = dst
+		resized = true
+	}
+	if format == "png" && !resized {
+		return data, w, h, true
 	}
 	var buf bytes.Buffer
-	if err := png.Encode(&buf, img); err != nil {
+	enc := png.Encoder{CompressionLevel: png.BestCompression}
+	if err := enc.Encode(&buf, img); err != nil {
 		return nil, 0, 0, false
 	}
-	return buf.Bytes(), cfg.Width, cfg.Height, true
+	return buf.Bytes(), w, h, true
 }
 
 // writeProductIcon atomically writes PNG bytes to uploads/<productID>/icon.png

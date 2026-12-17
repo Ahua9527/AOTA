@@ -32,7 +32,7 @@ const (
 	webhookQuietPeriod  = 2 * time.Minute
 	webhookPollInterval = 30 * time.Second
 	webhookMaxBackoff   = time.Hour
-	webhookChangelogMax = 1500 // runes of each changelog shown in a DingTalk card
+	webhookChangelogMax = 1500 // runes of each changelog section shown in a DingTalk card
 
 	adminDeviceWebhookID = "device_pending"
 
@@ -254,12 +254,8 @@ func dingTalkActionCard(pl webhookPayload) gin.H {
 		title = "[测试] " + title
 	}
 	perPlatform := map[string]int{}
-	changelogs := map[string]bool{}
 	for _, r := range pl.Releases {
 		perPlatform[r.Platform]++
-		if r.Changelog != "" {
-			changelogs[r.Changelog] = true
-		}
 	}
 	label := func(r webhookRelease) string {
 		name := platformNames[r.Platform]
@@ -284,21 +280,52 @@ func dingTalkActionCard(pl webhookPayload) gin.H {
 			version += fmt.Sprintf(" (%d)", r.Build)
 		}
 		action, link := "下载", r.DownloadURL
-		if r.Platform == "ios" { // An IPA link does nothing on an iPhone; the page installs it.
+		// Phones go to the install page: an IPA link does nothing on an iPhone,
+		// and a bare APK download skips the page's install guidance.
+		if r.Platform == "ios" || r.Platform == "android" {
 			action, link = "安装", r.PageURL
 		}
 		// Text links also open where card buttons are blocked.
 		fmt.Fprintf(&b, "- **%s** %s · [%s](%s)\n", label(r), version, action, link)
 		btns = append(btns, gin.H{"title": label(r) + " " + action, "actionURL": dingTalkExternalURL(link)})
 	}
-	if len(changelogs) == 1 {
-		for c := range changelogs {
-			b.WriteString("\n**更新内容**\n\n" + dingTalkList(c))
+	// One upload per platform usually shares the changelog except for a line
+	// or two (such as a "(ios)" header), so only the leading and trailing lines
+	// common to all are shown; platform-specific notes are the publisher's job.
+	type note struct {
+		label string
+		lines []string
+	}
+	var notes []note
+	for _, r := range pl.Releases {
+		if lines := changelogLines(r.Changelog); len(lines) > 0 {
+			notes = append(notes, note{label(r), lines})
 		}
-	} else if len(changelogs) > 1 {
-		for _, r := range pl.Releases {
-			if r.Changelog != "" {
-				b.WriteString("\n**" + label(r) + " 更新内容**\n\n" + dingTalkList(r.Changelog))
+	}
+	if len(notes) > 0 {
+		first := notes[0].lines
+		pre, suf, minLen := len(first), len(first), len(first)
+		for _, n := range notes[1:] {
+			minLen = min(minLen, len(n.lines))
+			i := 0
+			for i < pre && i < len(n.lines) && n.lines[i] == first[i] {
+				i++
+			}
+			pre = i
+			j := 0
+			for j < suf && j < len(n.lines) && n.lines[len(n.lines)-1-j] == first[len(first)-1-j] {
+				j++
+			}
+			suf = j
+		}
+		// Never let the suffix reuse lines already counted in the prefix of any release.
+		suf = min(suf, minLen-pre)
+		shared := append(append([]string(nil), first[:pre]...), first[len(first)-suf:]...)
+		if len(shared) > 0 {
+			b.WriteString("\n**更新内容**\n\n" + dingTalkList(shared))
+		} else { // Nothing in common: each platform's changelog in full.
+			for _, n := range notes {
+				b.WriteString("\n**" + n.label + " 更新内容**\n\n" + dingTalkList(n.lines))
 			}
 		}
 	}
@@ -547,16 +574,33 @@ func dingTalkExternalURL(link string) string {
 	return "dingtalk://dingtalkclient/page/link?url=" + url.QueryEscape(link) + "&pc_slide=false"
 }
 
-// dingTalkList turns changelog lines into a markdown list, cut to webhookChangelogMax runes.
-func dingTalkList(changelog string) string {
-	if r := []rune(changelog); len(r) > webhookChangelogMax {
-		changelog = string(r[:webhookChangelogMax]) + "…"
-	}
-	var b strings.Builder
+// changelogLines splits a changelog into its non-empty lines without list markers.
+func changelogLines(changelog string) []string {
+	var out []string
 	for _, line := range strings.Split(changelog, "\n") {
 		if line = strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(line), "-*•")); line != "" {
-			b.WriteString("- " + line + "\n")
+			out = append(out, line)
 		}
+	}
+	return out
+}
+
+// dingTalkList renders lines as a markdown list, cut to webhookChangelogMax runes.
+func dingTalkList(lines []string) string {
+	var b strings.Builder
+	left := webhookChangelogMax
+	for _, line := range lines {
+		if left == 0 {
+			b.WriteString("…\n")
+			break
+		}
+		r := []rune(line)
+		if len(r) > left {
+			b.WriteString("- " + string(r[:left]) + "…\n")
+			break
+		}
+		left -= len(r)
+		b.WriteString("- " + line + "\n")
 	}
 	return b.String()
 }

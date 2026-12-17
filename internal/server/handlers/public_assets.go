@@ -1,6 +1,8 @@
 package handlers
 
 import (
+	"bytes"
+	"image"
 	"mime"
 	"net/http"
 	"os"
@@ -87,6 +89,14 @@ func serveCachedIcon(c *gin.Context, db *gorm.DB, key string, resolve func() (st
 		if err != nil {
 			c.Status(http.StatusNotFound)
 			return
+		}
+		// Downscale legacy oversized icons (e.g. 1024x1024) on cache fill so
+		// existing products benefit immediately without re-uploading.
+		if cfg, _, decErr := image.DecodeConfig(bytes.NewReader(b)); decErr == nil &&
+			(cfg.Width > maxProductIconDim || cfg.Height > maxProductIconDim) {
+			if shrunk, _, _, ok := normalizeRasterIconPNG(b); ok && len(shrunk) < len(b) {
+				b = shrunk
+			}
 		}
 		ci = cachedIcon{data: b, contentType: safeIconContentType(b), etag: sha256ETag(b)}
 		cachePut(db, key, gen, ci)
