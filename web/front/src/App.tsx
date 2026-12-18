@@ -99,23 +99,10 @@ export function App() {
       return
     }
     if (data) {
-      if (!hasAvailableRelease(data.variants)) {
-        const sig = `norel:${data.product.id}:all`
-        if (trackedBlocked.current !== sig) {
-          trackedBlocked.current = sig
-          trackTelemetry({
-            type: 'page.blocked',
-            productID: data.product.id,
-            status: 'blocked',
-            errorCode: 'no_release',
-            extra: { layout: desktopLayout ? 'desktop' : 'mobile', path: window.location.pathname },
-          })
-        }
-        return
-      }
       const isDesktopReq = reqPlatform === 'macos' || reqPlatform === 'windows' || reqPlatform === 'linux'
       const mv = chooseMobileVariant(data.variants, client, reqPlatform)
-      if (!((!(client.ios || client.android) && desktopLayout) || isDesktopReq || !mv)) {
+      const mobileFlow = !((!(client.ios || client.android) && desktopLayout) || isDesktopReq || !mv)
+      if (mobileFlow) {
         const latestRel = mv.latest_release || mv.releases[0] || null
         const rel = (releaseParam && mv.releases.find((r) => r.id === releaseParam)) || latestRel
         if (!rel) {
@@ -131,6 +118,18 @@ export function App() {
               extra: { platform: mv.platform, path: window.location.pathname },
             })
           }
+        }
+      } else if (!hasAvailableRelease(data.variants)) {
+        const sig = `norel:${data.product.id}:all`
+        if (trackedBlocked.current !== sig) {
+          trackedBlocked.current = sig
+          trackTelemetry({
+            type: 'page.blocked',
+            productID: data.product.id,
+            status: 'blocked',
+            errorCode: 'no_release',
+            extra: { layout: desktopLayout ? 'desktop' : 'mobile', path: window.location.pathname },
+          })
         }
       }
     }

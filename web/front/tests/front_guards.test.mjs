@@ -46,13 +46,48 @@ test('matchesReleaseKey never matches empty keys (prevents "" === "" false probi
   assert.equal(matchesReleaseKey('macos-v1:rel1', 'macos-v1:rel1'), true)
 })
 
-test('App.tsx checks hasAvailableRelease before rendering DesktopPage', () => {
+test('App.tsx render branch checks hasAvailableRelease before rendering DesktopPage', () => {
   const appSource = readFront('src/App.tsx')
-  const guardIdx = appSource.indexOf('if (!hasAvailableRelease(data.variants))')
-  const desktopIdx = appSource.indexOf('<DesktopPage')
+  const renderAnchor = 'if (error || !data) {'
+  const renderStart = appSource.indexOf(renderAnchor)
+  assert.notEqual(renderStart, -1, 'Expected render error check in App.tsx')
+  const renderSection = appSource.slice(renderStart)
+  const guardIdx = renderSection.indexOf('if (!hasAvailableRelease(data.variants))')
+  const desktopIdx = renderSection.indexOf('<DesktopPage')
   assert.ok(
     guardIdx !== -1 && desktopIdx !== -1 && guardIdx < desktopIdx,
-    'App.tsx must guard zero-release products with hasAvailableRelease(data.variants) before rendering <DesktopPage /> so desktop shows the no-release error card instead of empty download rows.',
+    'App.tsx render branch must guard zero-release products with hasAvailableRelease(data.variants) before rendering <DesktopPage />.',
+  )
+  const guardBlock = renderSection.slice(guardIdx, desktopIdx)
+  assert.match(
+    guardBlock,
+    /<ErrorShell[\s\S]*common\.noReleaseTitle/,
+    'App.tsx zero-release render branch must render <ErrorShell> with common.noReleaseTitle.',
+  )
+})
+
+test('App.tsx telemetry effect preserves mobile variant no_release attribution before product-level fallback', () => {
+  const appSource = readFront('src/App.tsx')
+  const effectStart = appSource.indexOf('if (data) {')
+  const effectEnd = appSource.indexOf('}, [loading, gate, shareInvalid, error, data,', effectStart)
+  assert.ok(effectStart !== -1 && effectEnd !== -1, 'Expected telemetry useEffect data branch in App.tsx')
+  const telemetryDataBlock = appSource.slice(effectStart, effectEnd)
+
+  const chooseIdx = telemetryDataBlock.indexOf('chooseMobileVariant(')
+  const variantTelemetryIdx = telemetryDataBlock.indexOf('variantID: mv.id')
+  const fallbackIdx = telemetryDataBlock.indexOf('else if (!hasAvailableRelease(data.variants))')
+  const earlyCheckIdx = telemetryDataBlock.indexOf('if (!hasAvailableRelease(data.variants))')
+
+  assert.ok(chooseIdx !== -1, 'Expected chooseMobileVariant() in telemetry effect')
+  assert.ok(variantTelemetryIdx !== -1, 'Expected mobile variantID telemetry attribution in telemetry effect')
+  assert.ok(fallbackIdx !== -1, 'Expected product-level else if (!hasAvailableRelease(data.variants)) fallback in telemetry effect')
+  assert.ok(
+    chooseIdx < variantTelemetryIdx && variantTelemetryIdx < fallbackIdx,
+    'Telemetry effect must evaluate mobile flow and emit variantID: mv.id before falling back to product-level no_release.',
+  )
+  assert.ok(
+    earlyCheckIdx > chooseIdx,
+    'Telemetry effect must not short-circuit on !hasAvailableRelease(data.variants) before chooseMobileVariant().',
   )
 })
 
