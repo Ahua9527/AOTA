@@ -64,30 +64,31 @@ export function FeedbackProvider({ children }: { children: ReactNode }) {
             className: 'aota-toast',
             duration: 3000,
           }}
-          richColors
         />
 
         <AlertDialog.Root open={Boolean(confirmOpt)} onOpenChange={(open) => { if (!open) finish(false) }}>
           <AlertDialog.Portal>
             <AlertDialog.Overlay className="modal-mask" />
             <AlertDialog.Content className="modal modal--confirm modal--portal">
-              <div className="modal-head">
-                <AlertDialog.Title className="modal-title">{confirmOpt?.title}</AlertDialog.Title>
-                <AlertDialog.Cancel asChild>
-                  <button type="button" className="icon-close" aria-label={t('common.close')}>
-                    <Icon name="x" size={16} />
-                  </button>
-                </AlertDialog.Cancel>
+              <div className="modal-confirm-body">
+                {confirmOpt?.danger ? (
+                  <span className="modal-confirm-icon" aria-hidden="true">
+                    <Icon name="alert" size={16} />
+                  </span>
+                ) : null}
+                <div className="modal-confirm-copy">
+                  <AlertDialog.Title className="modal-title">{confirmOpt?.title}</AlertDialog.Title>
+                  <AlertDialog.Description className="modal-text">{confirmOpt?.message}</AlertDialog.Description>
+                </div>
               </div>
-              <AlertDialog.Description className="modal-text">{confirmOpt?.message}</AlertDialog.Description>
               <div className="modal-actions">
                 <AlertDialog.Cancel asChild>
-                  <button type="button" className="btn btn--soft">{confirmOpt?.cancelText || t('common.cancel')}</button>
+                  <button type="button" className="btn btn--outline btn--sm">{confirmOpt?.cancelText || t('common.cancel')}</button>
                 </AlertDialog.Cancel>
                 <AlertDialog.Action asChild>
                   <button
                     type="button"
-                    className={joinClasses('btn', confirmOpt?.danger ? 'btn--danger' : 'btn--primary')}
+                    className={joinClasses('btn btn--sm', confirmOpt?.danger ? 'btn--danger' : 'btn--primary')}
                     onClick={() => finish(true)}
                   >
                     {confirmOpt?.confirmText || t('common.confirm')}
@@ -128,7 +129,7 @@ export function Modal({
             </div>
             <Dialog.Close asChild>
               <button type="button" className="icon-close" aria-label={t('common.close')}>
-                <Icon name="x" size={16} />
+                <Icon name="x" size={14} />
               </button>
             </Dialog.Close>
           </div>

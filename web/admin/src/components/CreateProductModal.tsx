@@ -58,8 +58,8 @@ export function CreateProductModal({
         </Field>
         {error ? <p className="form-error" role="alert">{error}</p> : null}
         <div className="modal-actions">
-          <button type="button" className="btn btn--soft" onClick={onClose} disabled={saving}>{t('common.cancel')}</button>
-          <button type="submit" className="btn btn--primary cta-sheen" disabled={saving}>{saving ? t('createProduct.creating') : t('createProduct.submit')}</button>
+          <button type="button" className="btn btn--outline btn--sm" onClick={onClose} disabled={saving}>{t('common.cancel')}</button>
+          <button type="submit" className="btn btn--primary btn--sm" disabled={saving}>{saving ? t('createProduct.creating') : t('createProduct.submit')}</button>
         </div>
       </form>
     </Modal>

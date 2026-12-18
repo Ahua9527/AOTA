@@ -12,12 +12,9 @@ export function LoginPage({ onLogin, notice }: { onLogin: () => void; notice?: s
   const [revealed, setRevealed] = useState(false)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
-  const [shake, setShake] = useState(false)
 
   function fail(msg: string) {
     setError(msg)
-    setShake(true)
-    window.setTimeout(() => setShake(false), 380)
   }
 
   async function pasteToken() {
@@ -55,28 +52,28 @@ export function LoginPage({ onLogin, notice }: { onLogin: () => void; notice?: s
 
   return (
     <div className="login-page">
-      <div className="login-ambient" aria-hidden="true" />
-      <header className="login-top">
-        <div className="brand-lockup">
-          <BrandMark size={24} />
-          <span className="brand-name">AOTA</span>
-        </div>
-        <div className="login-top-right">
-          <span className="login-top-badge">{t('login.badge')}</span>
-          <ThemeMenu compact />
-          <LanguageMenu compact />
-        </div>
-      </header>
+      <div className="login-top-bar">
+        <header className="login-top">
+          <div className="brand-lockup">
+            <BrandMark size={24} />
+            <span className="brand-name">AOTA</span>
+          </div>
+          <div className="login-top-right">
+            <span className="plat-chip">{t('login.badge')}</span>
+            <ThemeMenu compact />
+            <LanguageMenu compact />
+          </div>
+        </header>
+      </div>
       <main className="login-main">
-        <section className={joinClasses('login-card', shake && 'anim-shake')}>
+        <section className="login-card">
           <div className="login-card-head">
-            <span className="login-eyebrow">{t('login.eyebrow')}</span>
             <h1 className="login-title">{t('login.title')}</h1>
             <p className="login-sub">{t('login.subtitle')}</p>
           </div>
           {notice ? (
-            <div className="callout callout--warn" role="status">
-              <Icon name="alert" size={15} />
+            <div className="callout callout--warn callout--compact" role="status">
+              <Icon name="alert" size={14} />
               <span>{notice}</span>
             </div>
           ) : null}
@@ -117,17 +114,17 @@ export function LoginPage({ onLogin, notice }: { onLogin: () => void; notice?: s
                       aria-label={revealed ? t('login.hideToken') : t('login.showToken')}
                       aria-pressed={revealed}
                     >
-                      <Icon name={revealed ? 'eye-off' : 'eye'} size={16} />
+                      <Icon name={revealed ? 'eye-off' : 'eye'} size={14} />
                     </button>
                   ) : null}
-                  <button type="button" className="token-action token-action--paste" onClick={() => void pasteToken()}>
+                  <button type="button" className="token-action" onClick={() => void pasteToken()}>
                     {t('login.paste')}
                   </button>
                 </div>
               </div>
+              {error ? <p className="form-error" id="login-error" role="alert">{error}</p> : null}
             </div>
-            {error ? <p className="form-error" id="login-error" role="alert">{error}</p> : null}
-            <button type="submit" className="btn btn--primary btn--lg btn--wide cta-sheen" disabled={busy}>
+            <button type="submit" className="btn btn--primary btn--lg btn--wide" disabled={busy}>
               <span>{busy ? t('login.verifying') : t('login.continue')}</span>
               {!busy ? <Icon name="chevron-right" size={16} /> : null}
             </button>

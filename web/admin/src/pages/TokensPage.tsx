@@ -77,8 +77,8 @@ export function TokensPage({ products }: { products: ProductSummary[] }) {
           <h1 className="page-title">{t('tokens.title')}</h1>
           <p className="page-desc">{t('tokens.desc')}</p>
         </div>
-        <button type="button" className="btn btn--primary cta-sheen" onClick={() => setEditing({ mode: 'create' })}>
-          <Icon name="plus" size={15} />
+        <button type="button" className="btn btn--primary btn--sm" onClick={() => setEditing({ mode: 'create' })}>
+          <Icon name="plus" size={14} />
           <span>{t('tokens.newToken')}</span>
         </button>
       </header>
@@ -93,16 +93,16 @@ export function TokensPage({ products }: { products: ProductSummary[] }) {
           title={t('tokens.emptyTitle')}
           description={t('tokens.emptyDesc')}
           action={
-            <button type="button" className="btn btn--primary cta-sheen" onClick={() => setEditing({ mode: 'create' })}>
-              <Icon name="plus" size={15} />
+            <button type="button" className="btn btn--primary" onClick={() => setEditing({ mode: 'create' })}>
+              <Icon name="plus" size={14} />
               <span>{t('tokens.issueFirst')}</span>
             </button>
           }
         />
       ) : (
         <div className="surface-list">
-          {tokens.map((tok, idx) => (
-            <div className="data-row stagger-item" style={{ '--i': Math.min(idx, 7) } as React.CSSProperties} key={tok.id}>
+          {tokens.map((tok) => (
+            <div className="data-row" key={tok.id}>
               <div className="data-row-main">
                 <div className="data-row-title-line">
                   <span className="data-row-title">{tok.name}</span>
@@ -121,13 +121,13 @@ export function TokensPage({ products }: { products: ProductSummary[] }) {
 
               <div className="row-actions">
                 {tok.copyable ? (
-                  <button type="button" className="btn btn--soft btn--xs" onClick={() => void copyStored(tok)}>
-                    <Icon name="copy" size={13} />
+                  <button type="button" className="btn btn--outline btn--xs" onClick={() => void copyStored(tok)}>
+                    <Icon name="copy" size={14} />
                     <span>{t('common.copy')}</span>
                   </button>
                 ) : null}
-                <button type="button" className="btn btn--ghost btn--xs" onClick={() => setEditing({ mode: 'edit', token: tok })}>{t('common.edit')}</button>
-                <button type="button" className="btn btn--ghost btn--xs" onClick={() => void rotate(tok)}>{t('tokens.rotateBtn')}</button>
+                <button type="button" className="btn btn--outline btn--xs" onClick={() => setEditing({ mode: 'edit', token: tok })}>{t('common.edit')}</button>
+                <button type="button" className="btn btn--outline btn--xs" onClick={() => void rotate(tok)}>{t('tokens.rotateBtn')}</button>
                 <button type="button" className="btn btn--ghost btn--xs btn--danger-text" onClick={() => void revoke(tok)}>{t('tokens.revokeBtn')}</button>
               </div>
             </div>
@@ -216,8 +216,8 @@ function TokenForm({
         </div>
         {error ? <p className="form-error">{error}</p> : null}
         <div className="modal-actions">
-          <button type="button" className="btn btn--soft" onClick={onClose}>{t('common.cancel')}</button>
-          <button type="submit" className="btn btn--primary cta-sheen" disabled={busy}>{initial ? t('common.saveChanges') : t('tokens.generateBtn')}</button>
+          <button type="button" className="btn btn--outline btn--sm" onClick={onClose}>{t('common.cancel')}</button>
+          <button type="submit" className="btn btn--primary btn--sm" disabled={busy}>{initial ? t('common.saveChanges') : t('tokens.generateBtn')}</button>
         </div>
       </form>
     </Modal>
@@ -234,7 +234,7 @@ function SecretModal({ token, kind, onClose }: { token: AccessToken; kind: 'crea
     <Modal title={title} size="wide" onClose={onClose}>
       <div className="form-stack">
         <div className="callout callout--warn">
-          <Icon name="alert" size={15} />
+          <Icon name="alert" size={14} />
           <span>
             {kind === 'stored' ? t('tokens.secretStoredLead', { name: token.name }) : t('tokens.secretNewLead', { name: token.name })}
             {kind === 'rotated' ? t('tokens.secretOldInvalid') : ''}
@@ -260,7 +260,7 @@ function SecretModal({ token, kind, onClose }: { token: AccessToken; kind: 'crea
         </p>
 
         <div className="modal-actions">
-          <button type="button" className="btn btn--primary cta-sheen" onClick={onClose}>{t('tokens.savedCloseBtn')}</button>
+          <button type="button" className="btn btn--primary btn--sm" onClick={onClose}>{t('tokens.savedCloseBtn')}</button>
         </div>
       </div>
     </Modal>

@@ -96,7 +96,7 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
   }, [load, query])
 
   const variantNames = useMemo(
-    () => new Map(variants.map((v) => [v.id, v.display_name && v.display_name !== v.product_name ? `${v.product_name} · ${v.display_name}` : v.product_name])),
+    () => new Map(variants.map((v) => [v.id, v.display_name && v.display_name !== v.product_name ? `${v.product_name} (${v.display_name})` : v.product_name])),
     [variants],
   )
 
@@ -181,7 +181,7 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
         <div className="row-actions">
           <button
             type="button"
-            className="btn btn--soft btn--sm"
+            className="btn btn--outline btn--sm"
             onClick={async () => {
               try {
                 await downloadWithToken(`/admin/exports/ios_devices.csv${variantFilter ? `?variant_id=${encodeURIComponent(variantFilter)}` : ''}`, 'ios_devices.csv')
@@ -194,7 +194,7 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
             <Icon name="download" size={14} />
             <span>{t('devices.exportCsv')}</span>
           </button>
-          <button type="button" className="btn btn--primary btn--sm cta-sheen" disabled={busy} onClick={() => { setAddError(''); setAdding(true) }}>
+          <button type="button" className="btn btn--primary btn--sm" disabled={busy} onClick={() => { setAddError(''); setAdding(true) }}>
             <Icon name="plus" size={14} />
             <span>{t('devices.addDevice')}</span>
           </button>
@@ -204,7 +204,7 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
       <div className="toolbar toolbar--spread">
         <div className="toolbar-group toolbar-group--wrap">
           <div className="search-wrap">
-            <Icon name="search" size={15} className="search-icon" />
+            <Icon name="search" size={14} className="search-icon" />
             <input className="input input--search" type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder={t('devices.searchPlaceholder')} aria-label={t('devices.searchAria')} />
           </div>
           <SelectField
@@ -235,8 +235,8 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
         <EmptyState icon="smartphone" title={t('devices.emptyTitle')} description={t('devices.emptyDesc')} />
       ) : (
         <div className="surface-list">
-          {visible.map((d, idx) => (
-            <div className="data-row stagger-item" style={{ '--i': Math.min(idx, 7) } as React.CSSProperties} key={d.id}>
+          {visible.map((d) => (
+            <div className="data-row" key={d.id}>
               <div className="device-left">
                 <div className="data-row-main">
                   <div className="data-row-title-line">
@@ -252,12 +252,12 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
               </div>
 
               <div className="device-right">
-                <StatusPill tone={d.apple_registered ? 'ready' : 'warn'} label={d.apple_registered ? t('devices.registeredApple') : t('devices.statusPending')} beacon={!d.apple_registered} />
+                <StatusPill tone={d.apple_registered ? 'ready' : 'warn'} label={d.apple_registered ? t('devices.registeredApple') : t('devices.statusPending')} />
                 <span className="device-date tabular">{formatShortDate(d.apple_registered_at || d.created_at)}</span>
                 <button type="button" className="btn btn--ghost btn--xs" disabled={busy} onClick={() => setTraceTarget({ deviceID: d.id, title: d.device_name || d.udid })}>{t('devices.traceBtn')}</button>
                 <button type="button" className="btn btn--ghost btn--xs" disabled={busy} onClick={() => { setName(d.device_name); setRenameError(''); setRenaming(d) }}>{t('devices.renameBtn')}</button>
                 {!d.apple_registered ? (
-                  <button type="button" className="btn btn--soft btn--xs" disabled={busy} onClick={() => void registerOne(d)}>{t('devices.registerAppleBtn')}</button>
+                  <button type="button" className="btn btn--outline btn--xs" disabled={busy} onClick={() => void registerOne(d)}>{t('devices.registerAppleBtn')}</button>
                 ) : null}
               </div>
             </div>
@@ -273,8 +273,8 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
             </Field>
             {renameError ? <p className="form-error" role="alert">{renameError}</p> : null}
             <div className="modal-actions">
-              <button type="button" className="btn btn--soft" disabled={busy} onClick={() => setRenaming(null)}>{t('common.cancel')}</button>
-              <button type="submit" className="btn btn--primary cta-sheen" disabled={busy || !name.trim()}>{busy ? t('common.saving') : t('common.save')}</button>
+              <button type="button" className="btn btn--outline btn--sm" disabled={busy} onClick={() => setRenaming(null)}>{t('common.cancel')}</button>
+              <button type="submit" className="btn btn--primary btn--sm" disabled={busy || !name.trim()}>{busy ? t('common.saving') : t('common.save')}</button>
             </div>
           </form>
         </Modal>
@@ -288,7 +288,7 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
               <SelectField value={addVariant} onChange={setAddVariant} options={[{ value: '', label: t('devices.variantOptional') }, ...variantOptions.slice(1)]} ariaLabel={t('devices.variantFilterAria')} />
             </Field>
             {addError ? <p className="form-error" role="alert">{addError}</p> : null}
-            <div className="modal-actions"><button type="button" className="btn btn--soft" disabled={busy} onClick={() => setAdding(false)}>{t('common.cancel')}</button><button type="submit" className="btn btn--primary" disabled={busy || !addUdid.trim() || !addName.trim()}>{busy ? t('common.saving') : t('devices.addAndRegister')}</button></div>
+            <div className="modal-actions"><button type="button" className="btn btn--outline btn--sm" disabled={busy} onClick={() => setAdding(false)}>{t('common.cancel')}</button><button type="submit" className="btn btn--primary btn--sm" disabled={busy || !addUdid.trim() || !addName.trim()}>{busy ? t('common.saving') : t('devices.addAndRegister')}</button></div>
           </form>
         </Modal>
       ) : null}
@@ -327,7 +327,7 @@ function RecordsPanel() {
   }, [tab, f, t])
 
   const variantNames = useMemo(
-    () => new Map(variants.map((v) => [v.id, `${v.product_name} · ${[platformLabel(v.platform), v.arch, v.installer_type ? `.${v.installer_type}` : ''].filter(Boolean).join(' ')}`])),
+    () => new Map(variants.map((v) => [v.id, `${v.product_name} (${[platformLabel(v.platform), v.arch, v.installer_type ? `.${v.installer_type}` : ''].filter(Boolean).join(' ')})`])),
     [variants],
   )
 
@@ -392,11 +392,11 @@ function RecordsPanel() {
               { value: 'events', label: t('records.tabEvents') },
             ]}
           />
-          <button type="button" className="btn btn--soft btn--sm" onClick={() => void exportReleasesCSV()}>
+          <button type="button" className="btn btn--outline btn--sm" onClick={() => void exportReleasesCSV()}>
             <Icon name="download" size={14} />
             <span>{t('records.exportReleasesCsv')}</span>
           </button>
-          <button type="button" className="btn btn--soft btn--sm" onClick={() => void exportEventsCSV()}>
+          <button type="button" className="btn btn--outline btn--sm" onClick={() => void exportEventsCSV()}>
             <Icon name="download" size={14} />
             <span>{t('records.exportEventsCsv')}</span>
           </button>
@@ -408,11 +408,11 @@ function RecordsPanel() {
       ) : (
         <>
           <section className="kpi-grid" aria-label={t('records.statsAria')}>
-            {STAT_META.map(([k, labelKey, icon], idx) => (
-              <SpecularCard className="kpi-card stagger-item" style={{ '--i': idx } as React.CSSProperties} key={k}>
+            {STAT_META.map(([k, labelKey, icon]) => (
+              <SpecularCard className="kpi-card" key={k}>
                 <div className="kpi-top">
                   <span className="kpi-label">{t(labelKey)}</span>
-                  <Icon name={icon} size={15} className="kpi-icon" />
+                  <Icon name={icon} size={16} className="kpi-icon" />
                 </div>
                 <div className="kpi-value">{(stats[k] || 0).toLocaleString()}</div>
                 <div className="kpi-sub">{t('records.statSub')}</div>
@@ -461,8 +461,8 @@ function RecordsPanel() {
                   <span className="event-time tabular">{formatDateTime(ev.ts)}</span>
                   <span className={eventBadgeClass(ev)}>{eventTypeLabel(ev.type)}</span>
                   <span className="event-target">
-                    {variantNames.get(ev.variant_id) || ev.variant_id || ev.release_id || ev.product_id || '—'}
-                    {ev.error_code ? <span className="mini-tag mini-tag--danger" style={{ marginLeft: 6 }}>{ev.error_code}</span> : null}
+                    <span>{variantNames.get(ev.variant_id) || ev.variant_id || ev.release_id || ev.product_id || '—'}</span>
+                    {ev.error_code ? <span className="mini-tag mini-tag--danger">{ev.error_code}</span> : null}
                   </span>
                   <span className="event-ip tabular">{ev.ip || '—'}</span>
                   {ev.status === 'failed' || ev.type === 'resign_failed' || ev.type === 'install.issue_feedback' ? (
@@ -619,13 +619,13 @@ function SettingsPanel() {
           </div>
           <div className="row-actions">
             {saveMessage ? <StatusPill tone="ready" label={saveMessage} /> : null}
-            <button type="submit" className="btn btn--primary cta-sheen" disabled={saving}>
+            <button type="submit" className="btn btn--primary btn--sm" disabled={saving}>
               {saving ? t('common.saving') : t('settings.saveAll')}
             </button>
           </div>
         </header>
 
-        {error ? <div className="callout callout--danger" role="alert"><Icon name="alert" size={15} /><span>{error}</span></div> : null}
+        {error ? <div className="callout callout--danger" role="alert"><Icon name="alert" size={16} /><span>{error}</span></div> : null}
 
         <div className="bento-2">
           <section className="panel-card">
@@ -691,7 +691,6 @@ function SettingsPanel() {
               <StatusPill
                 tone={appleStatus ? (appleStatus.connected ? 'ready' : 'danger') : flags.applePrivateKeySet ? 'signal' : 'muted'}
                 label={appleStatus ? appleStatus.message : flags.applePrivateKeySet ? t('settings.appleConfigured') : t('settings.appleUnconfigured')}
-                beacon={Boolean(appleStatus?.connected)}
               />
             </div>
             <div className="form-stack">
@@ -714,7 +713,7 @@ function SettingsPanel() {
                 />
               </Field>
               <div className="row-actions">
-                <button type="button" className="btn btn--soft btn--sm" onClick={() => void testApple()} disabled={testingApple}>
+                <button type="button" className="btn btn--outline btn--sm" onClick={() => void testApple()} disabled={testingApple}>
                   <Icon name="apple" size={14} />
                   <span>{testingApple ? t('settings.testingApple') : t('settings.testAppleBtn')}</span>
                 </button>
@@ -728,7 +727,7 @@ function SettingsPanel() {
                 <h2 className="panel-title">{t('settings.backupCardTitle')}</h2>
                 <p className="panel-desc">{t('settings.backupCardDesc')}</p>
               </div>
-              <button type="button" className="btn btn--soft btn--sm" onClick={() => void backupNow()} disabled={backingUp || !flags.s3Configured}>
+              <button type="button" className="btn btn--outline btn--sm" onClick={() => void backupNow()} disabled={backingUp || !flags.s3Configured}>
                 <Icon name="cloud" size={14} />
                 <span>{backingUp ? t('settings.backingUp') : t('settings.backupNow')}</span>
               </button>
@@ -757,7 +756,7 @@ function SettingsPanel() {
 
         <div className="settings-footer-bar">
           <span className="muted-text">{saveMessage || t('settings.footerHint')}</span>
-          <button type="submit" className="btn btn--primary cta-sheen" disabled={saving}>
+          <button type="submit" className="btn btn--primary" disabled={saving}>
             {saving ? t('common.saving') : t('settings.saveAll')}
           </button>
         </div>
@@ -876,10 +875,10 @@ function AdminWebhookCard() {
         </div>
         {error ? <p className="form-error">{error}</p> : null}
         <div className="row-actions">
-          <button type="submit" className="btn btn--primary btn--sm cta-sheen" disabled={busy}>{busy ? t('common.saving') : t('workbench.saveWebhookBtn')}</button>
+          <button type="submit" className="btn btn--primary btn--sm" disabled={busy}>{busy ? t('common.saving') : t('workbench.saveWebhookBtn')}</button>
           {configured ? (
             <>
-              <button type="button" className="btn btn--soft btn--sm" disabled={busy} onClick={() => void test()}>
+              <button type="button" className="btn btn--outline btn--sm" disabled={busy} onClick={() => void test()}>
                 <Icon name="external" size={14} />
                 <span>{t('workbench.testWebhookBtn')}</span>
               </button>

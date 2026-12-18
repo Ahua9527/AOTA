@@ -31,11 +31,11 @@ export function CommandPalette({
       open={open}
       onOpenChange={(v) => { if (!v) onClose() }}
       label={t('palette.aria')}
-      overlayClassName="modal-mask modal-mask--palette"
+      overlayClassName="modal-mask"
       contentClassName="palette palette--cmdk"
     >
       <div className="palette-input-row">
-        <Icon name="search" size={17} className="palette-search-icon" />
+        <Icon name="search" size={16} className="palette-search-icon" />
         <Command.Input
           className="palette-input"
           placeholder={t('palette.placeholder')}
@@ -53,7 +53,7 @@ export function CommandPalette({
             className="palette-row"
             onSelect={() => run(onCreateProduct)}
           >
-            <span className="palette-row-icon"><Icon name="plus" size={15} /></span>
+            <span className="palette-row-icon"><Icon name="plus" size={16} /></span>
             <span className="palette-row-label">{t('palette.newProduct')}</span>
             <span className="palette-row-hint">{t('palette.newProductHint')}</span>
           </Command.Item>
@@ -65,7 +65,7 @@ export function CommandPalette({
             className="palette-row"
             onSelect={() => run(() => navigate('/products'))}
           >
-            <span className="palette-row-icon"><Icon name="grid" size={15} /></span>
+            <span className="palette-row-icon"><Icon name="grid" size={16} /></span>
             <span className="palette-row-label">{t('nav.products')}</span>
             <span className="palette-row-hint">{t('palette.productsCount', { count: products.length })}</span>
           </Command.Item>
@@ -78,7 +78,7 @@ export function CommandPalette({
               className="palette-row"
               onSelect={() => run(() => navigate('/devices'))}
             >
-              <span className="palette-row-icon"><Icon name="smartphone" size={15} /></span>
+              <span className="palette-row-icon"><Icon name="smartphone" size={16} /></span>
               <span className="palette-row-label">{t('palette.devicesLabel')}</span>
               <span className="palette-row-hint">{t('palette.devicesHint')}</span>
             </Command.Item>
@@ -87,7 +87,7 @@ export function CommandPalette({
               className="palette-row"
               onSelect={() => run(() => navigate('/signing'))}
             >
-              <span className="palette-row-icon"><Icon name="shield" size={15} /></span>
+              <span className="palette-row-icon"><Icon name="shield" size={16} /></span>
               <span className="palette-row-label">{t('nav.signing')}</span>
               <span className="palette-row-hint">{t('palette.signingHint')}</span>
             </Command.Item>
@@ -96,7 +96,7 @@ export function CommandPalette({
               className="palette-row"
               onSelect={() => run(() => navigate('/records'))}
             >
-              <span className="palette-row-icon"><Icon name="activity" size={15} /></span>
+              <span className="palette-row-icon"><Icon name="activity" size={16} /></span>
               <span className="palette-row-label">{t('nav.records')}</span>
               <span className="palette-row-hint">{t('palette.recordsHint')}</span>
             </Command.Item>
@@ -105,7 +105,7 @@ export function CommandPalette({
               className="palette-row"
               onSelect={() => run(() => navigate('/tokens'))}
             >
-              <span className="palette-row-icon"><Icon name="key" size={15} /></span>
+              <span className="palette-row-icon"><Icon name="key" size={16} /></span>
               <span className="palette-row-label">{t('nav.tokens')}</span>
               <span className="palette-row-hint">{t('palette.tokensHint')}</span>
             </Command.Item>
@@ -114,7 +114,7 @@ export function CommandPalette({
               className="palette-row"
               onSelect={() => run(() => navigate('/settings'))}
             >
-              <span className="palette-row-icon"><Icon name="settings" size={15} /></span>
+              <span className="palette-row-icon"><Icon name="settings" size={16} /></span>
               <span className="palette-row-label">{t('nav.settings')}</span>
               <span className="palette-row-hint">{t('palette.settingsHint')}</span>
             </Command.Item>
@@ -130,7 +130,7 @@ export function CommandPalette({
                 className="palette-row"
                 onSelect={() => run(() => navigate(`/products/${p.id}`))}
               >
-                <span className="palette-row-icon"><Icon name="box" size={15} /></span>
+                <span className="palette-row-icon"><Icon name="box" size={16} /></span>
                 <span className="palette-row-label">{p.name}</span>
                 <span className="palette-row-hint">
                   {p.latest_version ? `v${p.latest_version}` : (p.published ? t('library.filterPublished') : t('library.filterDraft'))}
@@ -146,7 +146,7 @@ export function CommandPalette({
             className="palette-row"
             onSelect={() => run(() => setMode(nextTheme))}
           >
-            <span className="palette-row-icon"><Icon name={resolved === 'dark' ? 'sun' : 'moon'} size={15} /></span>
+            <span className="palette-row-icon"><Icon name={resolved === 'dark' ? 'sun' : 'moon'} size={16} /></span>
             <span className="palette-row-label">{resolved === 'dark' ? t('palette.switchToLight') : t('palette.switchToDark')}</span>
             <span className="palette-row-hint">{resolved === 'dark' ? t('common.themeDark') : t('common.themeLight')}</span>
           </Command.Item>
@@ -155,7 +155,7 @@ export function CommandPalette({
             className="palette-row"
             onSelect={() => run(() => setLocale(nextLocale))}
           >
-            <span className="palette-row-icon"><Icon name="globe" size={15} /></span>
+            <span className="palette-row-icon"><Icon name="globe" size={16} /></span>
             <span className="palette-row-label">{t('palette.switchLang')}</span>
             <span className="palette-row-hint">{t('palette.switchLangHint')}</span>
           </Command.Item>
@@ -164,7 +164,7 @@ export function CommandPalette({
             className="palette-row"
             onSelect={() => run(onLogout)}
           >
-            <span className="palette-row-icon"><Icon name="logout" size={15} /></span>
+            <span className="palette-row-icon"><Icon name="logout" size={16} /></span>
             <span className="palette-row-label">{t('nav.logout')}</span>
             <span className="palette-row-hint">{t('palette.logoutHint')}</span>
           </Command.Item>

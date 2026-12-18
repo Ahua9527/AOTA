@@ -6,7 +6,7 @@ import { FeedbackProvider } from './components/Feedback'
 import { BrandMark, Icon, type IconName } from './components/Icon'
 import { AccountMenu, ProductIcon, RailPreferences, Tooltip } from './components/Primitives'
 import { AUTH_ERROR_EVENT, clearToken, getToken, listIOSDevices, listProducts, whoAmI } from './lib/api'
-import { glyphColor, joinClasses } from './lib/format'
+import { joinClasses } from './lib/format'
 import { navigate, parseRoute, useHashRoute } from './lib/router'
 import { DeviceSettingsPage, type DeviceSettingsView } from './pages/DeviceSettingsPage'
 import { LibraryPage } from './pages/LibraryPage'
@@ -151,7 +151,7 @@ export function App() {
         <aside className={joinClasses('rail', mobileNavOpen && 'rail--mobile-open')} aria-label={t('nav.mainAria')}>
           <div className="rail-top">
             <a className="brand-lockup" href="#/products">
-              <BrandMark size={22} />
+              <BrandMark size={24} />
               <span className="brand-name">AOTA</span>
             </a>
             <Tooltip content={sidebarCollapsed ? t('nav.expandSidebar') : t('nav.collapseSidebar')}>
@@ -190,14 +190,16 @@ export function App() {
                         className={joinClasses('rail-subitem', active && 'rail-subitem--active')}
                         title={p.name}
                       >
-                        <span className="rail-prod-dot" style={{ background: p.published ? '#13804b' : '#b8bac2' }} aria-hidden="true" />
+                        <span
+                          className={joinClasses('rail-prod-dot', p.published ? 'rail-prod-dot--live' : 'rail-prod-dot--muted')}
+                          aria-hidden="true"
+                        />
                         <ProductIcon
                           src={p.icon_url}
                           cacheKey={p.updated_at}
                           name={p.name}
                           alt=""
                           className="rail-prod-avatar"
-                          style={{ color: glyphColor(p.name) }}
                         />
                         <span className="rail-item-text">{p.name}</span>
                       </a>
@@ -253,7 +255,7 @@ export function App() {
                 onClick={() => setMobileNavOpen(true)}
                 aria-label={t('nav.openMenu')}
               >
-                <Icon name="sidebar" size={17} />
+                <Icon name="sidebar" size={16} />
               </button>
               {activeProduct ? (
                 <nav className="crumb" aria-label={t('nav.breadcrumbAria')}>
@@ -276,7 +278,7 @@ export function App() {
             </button>
 
             <div className="topbar-right">
-              <button type="button" className="btn btn--primary btn--sm cta-sheen" onClick={() => setCreatingProduct(true)}>
+              <button type="button" className="btn btn--primary btn--sm" onClick={() => setCreatingProduct(true)}>
                 <Icon name="plus" size={14} />
                 <span>{t('nav.newProduct')}</span>
               </button>
