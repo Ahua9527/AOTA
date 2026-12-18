@@ -10,12 +10,15 @@ import type { AccessMode, ProductSummary } from '../types'
 type Filter = 'all' | 'published' | 'draft'
 
 export function LibraryPage({
-  products, loading, isAdmin, pendingDevices, onCreateProduct,
+  products, loaded, loading, error, isAdmin, pendingDevices, onRetry, onCreateProduct,
 }: {
   products: ProductSummary[]
+  loaded: boolean
   loading: boolean
+  error: string
   isAdmin: boolean
   pendingDevices: number
+  onRetry: () => void
   onCreateProduct: () => void
 }) {
   const { t } = useTranslation()
@@ -29,6 +32,8 @@ export function LibraryPage({
     password: t('library.accessPassword'),
     link: t('library.accessLink'),
   }
+
+  const loadFailed = Boolean(error) && !loaded
 
   const stats = useMemo(() => {
     const published = products.filter((p) => p.published).length
@@ -61,17 +66,21 @@ export function LibraryPage({
             <span className="kpi-label">{t('library.kpiTotal')}</span>
             <Icon name="box" size={16} className="kpi-icon" />
           </div>
-          <div className="kpi-value">{stats.total}</div>
-          <div className="kpi-sub">{t('library.kpiVariants', { count: stats.variants })}</div>
+          <div className="kpi-value">{loadFailed ? '—' : stats.total}</div>
+          <div className="kpi-sub">{loadFailed ? t('library.loadFailedSub') : t('library.kpiVariants', { count: stats.variants })}</div>
         </SpecularCard>
 
         <SpecularCard className="kpi-card">
           <div className="kpi-top">
             <span className="kpi-label">{t('library.kpiPublished')}</span>
-            <StatusPill tone={stats.published > 0 ? 'ready' : 'muted'} label={stats.published > 0 ? t('library.kpiOnline') : t('library.kpiPendingPublish')} />
+            {loadFailed ? (
+              <Icon name="globe" size={16} className="kpi-icon" />
+            ) : (
+              <StatusPill tone={stats.published > 0 ? 'ready' : 'muted'} label={stats.published > 0 ? t('library.kpiOnline') : t('library.kpiPendingPublish')} />
+            )}
           </div>
-          <div className="kpi-value">{stats.published}</div>
-          <div className="kpi-sub">{t('library.kpiDraftCount', { count: stats.draft })}</div>
+          <div className="kpi-value">{loadFailed ? '—' : stats.published}</div>
+          <div className="kpi-sub">{loadFailed ? t('library.loadFailedSub') : t('library.kpiDraftCount', { count: stats.draft })}</div>
         </SpecularCard>
 
         <SpecularCard className="kpi-card">
@@ -79,8 +88,8 @@ export function LibraryPage({
             <span className="kpi-label">{t('library.kpiDownloads')}</span>
             <Icon name="download" size={16} className="kpi-icon" />
           </div>
-          <div className="kpi-value">{stats.downloads.toLocaleString()}</div>
-          <div className="kpi-sub">{t('library.kpiDownloadsSub')}</div>
+          <div className="kpi-value">{loadFailed ? '—' : stats.downloads.toLocaleString()}</div>
+          <div className="kpi-sub">{loadFailed ? t('library.loadFailedSub') : t('library.kpiDownloadsSub')}</div>
         </SpecularCard>
 
         {isAdmin ? (
@@ -123,18 +132,30 @@ export function LibraryPage({
           value={filter}
           onChange={setFilter}
           options={[
-            { value: 'all', label: t('common.all'), count: stats.total },
-            { value: 'published', label: t('library.filterPublished'), count: stats.published },
-            { value: 'draft', label: t('library.filterDraft'), count: stats.draft },
+            { value: 'all', label: t('common.all'), count: loadFailed ? undefined : stats.total },
+            { value: 'published', label: t('library.filterPublished'), count: loadFailed ? undefined : stats.published },
+            { value: 'draft', label: t('library.filterDraft'), count: loadFailed ? undefined : stats.draft },
           ]}
         />
       </div>
 
-      {loading && products.length === 0 ? (
+      {error ? (
+        <div className="callout callout--danger callout--compact callout--action" role="alert">
+          <span className="callout-main">
+            <Icon name="alert" size={16} />
+            <span>{t('library.loadFailedBanner', { error })}</span>
+          </span>
+          <button type="button" className="btn btn--soft btn--sm" onClick={onRetry} disabled={loading}>
+            {loading ? t('common.loading') : t('library.reload')}
+          </button>
+        </div>
+      ) : null}
+
+      {(loading || (!loaded && !error)) && products.length === 0 ? (
         <div className="prod-grid">
           {[0, 1, 2].map((i) => <div key={i} className="skeleton-card" />)}
         </div>
-      ) : filtered.length === 0 ? (
+      ) : error && products.length === 0 ? null : filtered.length === 0 ? (
         <EmptyState
           icon="box"
           title={products.length === 0 ? t('library.emptyTitle') : t('library.emptyMatchTitle')}

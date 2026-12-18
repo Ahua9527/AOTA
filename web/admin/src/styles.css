@@ -430,6 +430,7 @@ select:focus, select:focus-visible,
   color: var(--ink-1);
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
   cursor: pointer;
 }
 .topbar-title-group { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }
@@ -451,7 +452,7 @@ select:focus, select:focus-visible,
   display: inline-flex;
   align-items: center;
 }
-.crumb { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }
+.crumb { display: flex; align-items: center; gap: var(--space-2); min-width: 0; flex: 1; }
 .crumb-parent {
   border: 0;
   background: transparent;
@@ -460,6 +461,9 @@ select:focus, select:focus-visible,
   color: var(--ink-3);
   font-size: 14px;
   font-weight: 400;
+  line-height: 1.4;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
   transition: background var(--duration-fast) var(--ease-out), color var(--duration-fast) var(--ease-out);
 }
@@ -469,6 +473,7 @@ select:focus, select:focus-visible,
   font-size: 14px;
   font-weight: 600;
   color: var(--ink-1);
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -853,12 +858,26 @@ select.input {
   line-height: 1.5;
 }
 .callout--compact { padding: 10px var(--space-3); font-size: 12px; }
+.callout--action {
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+.callout-main {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  flex: 1 1 220px;
+}
 .callout svg { flex-shrink: 0; margin-top: 3px; }
 .callout--compact svg { margin-top: 2px; }
+.callout--action svg { margin-top: 0; }
 .callout--info { background: var(--accent-soft); color: var(--accent-ink); border-color: var(--accent-border); }
 .callout--warn { background: var(--warn-soft); color: var(--warn); }
 .callout--ready { background: var(--ready-soft); color: var(--ready); }
-.callout--danger { background: var(--danger-soft); color: var(--danger); }
+.callout--danger { background: var(--danger-soft); color: var(--danger); border-color: var(--danger-border); }
 
 /* ── Product Cards Grid ── */
 .prod-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(320px, 100%), 1fr)); gap: var(--space-4); }
@@ -1022,10 +1041,11 @@ select.input {
   box-shadow: var(--shadow-none);
 }
 .wb-hero-main { display: flex; align-items: center; justify-content: space-between; gap: var(--space-5); flex-wrap: wrap; }
-.wb-identity { display: flex; align-items: center; gap: var(--space-4); min-width: 0; flex: 1; }
+.wb-identity { display: flex; align-items: center; gap: var(--space-4); min-width: 0; flex: 1 1 280px; }
 .wb-identity-copy { min-width: 0; display: flex; flex-direction: column; gap: 6px; }
-.wb-title-row { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
-.wb-desc { margin: 0; font-size: 14px; line-height: 1.55; color: var(--ink-2); }
+.wb-title-row { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; min-width: 0; }
+.wb-title-row .page-title { min-width: 0; overflow-wrap: anywhere; }
+.wb-desc { margin: 0; font-size: 14px; line-height: 1.55; color: var(--ink-2); overflow-wrap: anywhere; }
 .wb-meta-line {
   display: flex;
   align-items: center;
@@ -2452,7 +2472,8 @@ code.drawer-kv-val { display: block; }
 
 @media (max-width: 560px) {
   .topbar { padding: 0 var(--space-3); gap: var(--space-2); }
-  .topbar-left { gap: var(--space-2); overflow: hidden; }
+  .topbar-left { flex: 1; min-width: 0; gap: var(--space-2); overflow: hidden; }
+  .crumb { gap: var(--space-1); }
   .topbar-title { overflow: hidden; text-overflow: ellipsis; }
   .topbar-count { display: none; }
   .topbar-right { gap: 6px; }
@@ -2466,6 +2487,8 @@ code.drawer-kv-val { display: block; }
   .kpi-top { flex-wrap: wrap; gap: 6px; }
   .upload-perf-strip { grid-template-columns: 1fr; }
   .wb-hero { padding: var(--space-4); }
+  .wb-hero-main { flex-direction: column; align-items: stretch; gap: var(--space-4); }
+  .wb-identity { flex: 0 1 auto; align-items: flex-start; }
   .panel-card { padding: var(--space-4); }
 }
 

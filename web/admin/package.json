@@ -4,7 +4,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && vite build",
+    "check:guards": "node scripts/check-guards.mjs",
+    "build": "node scripts/check-guards.mjs && tsc --noEmit && vite build",
     "preview": "vite preview"
   },
   "dependencies": {
