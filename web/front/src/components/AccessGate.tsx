@@ -24,7 +24,6 @@ export function AccessGate({
   const [revealed, setRevealed] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const [shake, setShake] = useState(false)
 
   async function submit(e: FormEvent) {
     e.preventDefault()
@@ -38,8 +37,6 @@ export function AccessGate({
       trackTelemetry({ type: 'gate.unlock_failed', productID: product.id, status: 'failed', errorCode: 'UNLOCK_FAILED', extra: { mode } })
       setError(err instanceof Error ? err.message : t('common.verifyFailedRetry'))
       setBusy(false)
-      setShake(true)
-      window.setTimeout(() => setShake(false), 380)
     }
   }
 
@@ -48,15 +45,14 @@ export function AccessGate({
 
   return (
     <div className="gate-shell">
-      <div className="ambient-glow" aria-hidden="true" />
       <header className="m-top gate-top">
         <span className="brand-lockup">
           <BrandMark size={20} />
           <span className="wordmark">AOTA</span>
         </span>
         <div className="m-top-right">
-          <span className="top-pill">
-            <Icon name="lock" size={12} />
+          <span className="status-pill status-pill--muted">
+            <Icon name="lock" size={14} />
             <span>{t('gate.protectedBadge')}</span>
           </span>
           <ThemeToggle variant="icon" />
@@ -64,21 +60,28 @@ export function AccessGate({
         </div>
       </header>
       <main className="gate-stage">
-        <section className={joinClasses('gate-card', shake && 'anim-shake')}>
+        <section className="gate-card">
           <AppIcon product={product} className="app-icon app-icon--state" faded={!askPassword} />
-          <h1 className="m-app-name">{product.name}</h1>
-          <p className="m-meta">{meta}</p>
+          <div className="gate-heading">
+            <h1 className="m-app-name">{product.name}</h1>
+            <p className="gate-note">{meta}</p>
+          </div>
           {askPassword ? (
             <form className="gate-form" onSubmit={submit}>
               {shareInvalid ? <p className="gate-note">{t('gate.shareInvalidFallback')}</p> : null}
               <div className="gate-input-wrap">
                 <input
-                  className="gate-input"
+                  className={joinClasses(
+                    'gate-input',
+                    Boolean(password) && 'gate-input--with-eye',
+                    Boolean(error) && 'gate-input--error',
+                  )}
                   type={revealed ? 'text' : 'password'}
                   value={password}
                   onChange={(e) => { setPassword(e.target.value); if (error) setError('') }}
                   placeholder={t('gate.passwordPlaceholder')}
                   aria-label={t('gate.passwordAria')}
+                  aria-invalid={Boolean(error)}
                   autoComplete="current-password"
                   autoFocus
                 />
@@ -89,12 +92,12 @@ export function AccessGate({
                     onClick={() => setRevealed((v) => !v)}
                     aria-label={revealed ? t('gate.hidePassword') : t('gate.showPassword')}
                   >
-                    <Icon name={revealed ? 'eye-off' : 'eye'} size={17} />
+                    <Icon name={revealed ? 'eye-off' : 'eye'} size={16} />
                   </button>
                 ) : null}
               </div>
-              {error ? <p className="gate-error" role="alert">{error}</p> : null}
-              <button type="submit" className="cta cta--primary cta--wide cta-sheen" disabled={busy || !password}>
+              {error ? <div className="callout callout--danger callout--center" role="alert">{error}</div> : null}
+              <button type="submit" className="cta cta--primary cta--wide" disabled={busy || !password}>
                 <span>{busy ? t('gate.verifying') : t('gate.unlockEnter')}</span>
               </button>
             </form>

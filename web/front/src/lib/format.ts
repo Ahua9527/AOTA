@@ -8,7 +8,7 @@ const parseDate = (v?: string) => { if (!v) return null; const d = new Date(v); 
 
 export const platformLabel = (p: Platform | string) => PLATFORMS[p as Platform] || p
 
-export const iosPlatformLabel = (family?: string) => (family === 'ipad' ? 'iPadOS' : family === 'iphone,ipad' ? 'iOS · iPadOS' : 'iOS')
+export const iosPlatformLabel = (family?: string) => (family === 'ipad' ? 'iPadOS' : family === 'iphone,ipad' ? 'iOS / iPadOS' : 'iOS')
 export const joinClasses = (...parts: Array<string | false | null | undefined>) => parts.filter(Boolean).join(' ')
 
 const ANDROID_VERSIONS: Record<string, string> = {
@@ -38,15 +38,18 @@ export function releaseSize(r?: ReleaseItem | null): string {
 export const releaseLabel = (r?: ReleaseItem | null) =>
   r?.version ? (r.build ? `${r.version} (${r.build})` : r.version) : ''
 
+export const releaseMetaParts = (r?: ReleaseItem | null): string[] =>
+  r ? [r.version ? `v${r.version}` : '', r.build ? `Build ${r.build}` : '', releaseSize(r)].filter(Boolean) : []
+
 export const releaseMeta = (r?: ReleaseItem | null) =>
-  r ? [r.version ? `v${r.version}` : '', r.build ? `Build ${r.build}` : '', releaseSize(r)].filter(Boolean).join(' · ') : ''
+  releaseMetaParts(r).join('  ')
 
 export const changelogLines = (c?: string) =>
   c ? c.split(/\r?\n/).map((l) => l.replace(/^\s*[-*•]\s*/, '').trim()).filter(Boolean) : []
 
 export const firstLine = (c?: string) => changelogLines(c)[0] || ''
 
-export function requirementsLabel(p: Platform, vMin?: string, rMin?: string, prof?: ProvisioningProfile, arch?: string, family?: string): string {
+export function requirementsParts(p: Platform, vMin?: string, rMin?: string, prof?: ProvisioningProfile, arch?: string, family?: string): string[] {
   const m = cleanMinOS(rMin || vMin)
   const ios = family === 'ipad' ? 'iPadOS' : 'iOS'
   const t = i18n.t.bind(i18n)
@@ -54,22 +57,26 @@ export function requirementsLabel(p: Platform, vMin?: string, rMin?: string, pro
     return [
       m ? t('req.orLater', { os: ios, ver: m }) : t('req.requiresOs', { os: ios }),
       prof?.profile_type === 'ad-hoc' ? t('req.adhoc') : prof?.provisions_all_devices ? t('req.enterprise') : '',
-    ].filter(Boolean).join(' · ')
+    ].filter(Boolean)
   }
   if (p === 'android') {
     return [
       m ? t('req.orLater', { os: 'Android', ver: m }) : t('req.requiresOs', { os: 'Android' }),
       archLabel(arch),
-    ].filter(Boolean).join(' · ')
+    ].filter(Boolean)
   }
-  if (p === 'macos') return m ? t('req.orLater', { os: 'macOS', ver: m }) : t('req.requiresOs', { os: 'macOS' })
+  if (p === 'macos') return [m ? t('req.orLater', { os: 'macOS', ver: m }) : t('req.requiresOs', { os: 'macOS' })]
   if (p === 'windows') {
     return [
       m ? t('req.orLater', { os: 'Windows', ver: m }) : t('req.requiresOs', { os: 'Windows' }),
       t('req.signed'),
-    ].filter(Boolean).join(' · ')
+    ].filter(Boolean)
   }
-  return m ? t('req.orLater', { os: 'Linux', ver: m }) : t('req.linuxDefault')
+  return [m ? t('req.orLater', { os: 'Linux', ver: m }) : t('req.linuxDefault')]
+}
+
+export function requirementsLabel(p: Platform, vMin?: string, rMin?: string, prof?: ProvisioningProfile, arch?: string, family?: string): string {
+  return requirementsParts(p, vMin, rMin, prof, arch, family).join('  ')
 }
 
 export function extLabel(v: { installer_type?: string }, r?: ReleaseItem | null): string {

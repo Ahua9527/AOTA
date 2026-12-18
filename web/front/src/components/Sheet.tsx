@@ -19,7 +19,7 @@ export function Sheet({ title, onClose, children }: { title: string; onClose: ()
             <Drawer.Title className="sheet-title">{title}</Drawer.Title>
             <Drawer.Close asChild>
               <button type="button" className="sheet-close" aria-label={t('common.close')}>
-                <Icon name="x" size={16} />
+                <Icon name="x" size={14} />
               </button>
             </Drawer.Close>
           </div>

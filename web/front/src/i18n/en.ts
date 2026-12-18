@@ -63,7 +63,7 @@ const en = {
     installFor: 'Install for {{platform}}',
     allPlatformsAria: 'All platform installers',
     yourOS: 'Current OS',
-    notarized: '· Notarized',
+    notarized: 'Notarized',
     probingShort: 'Routing…',
     switchPublicShort: 'Use Public',
     startedShort: 'Started',

@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import * as Dialog from '@radix-ui/react-dialog'
 import { useTranslation } from 'react-i18next'
 import { AppIcon } from './AppIcon'
@@ -11,7 +11,7 @@ import { archLabel, isAppleSiliconArch, isIntelArch, pickVariant, variantMatches
 import { trackTelemetry, withSessionParam } from '../lib/telemetry'
 import {
   changelogLines, extLabel, formatReleaseTime, iosPlatformLabel, isProfileExpired,
-  joinClasses, platformLabel, releaseLabel, releaseSize, requirementsLabel,
+  joinClasses, platformLabel, releaseLabel, releaseSize, requirementsParts,
 } from '../lib/format'
 import type { Platform, ProductPayload, ReleaseItem, VariantItem } from '../types'
 
@@ -32,39 +32,15 @@ function useFlash(ms: number) {
   return [val, setVal] as const
 }
 
-function SpecularPlatCard({ children, className, index }: { children: ReactNode; className?: string; index: number }) {
-  const ref = useRef<HTMLDivElement>(null)
-  const onMove = (e: PointerEvent<HTMLDivElement>) => {
-    const el = ref.current; if (!el) return
-    const r = el.getBoundingClientRect()
-    el.style.setProperty('--mx', `${e.clientX - r.left}px`)
-    el.style.setProperty('--my', `${e.clientY - r.top}px`)
-    el.style.setProperty('--spot-opacity', '1')
-  }
-  const onLeave = () => { ref.current?.style.setProperty('--spot-opacity', '0') }
-
-  return (
-    <div
-      ref={ref}
-      className={joinClasses('plat specular-surface stagger-item', className)}
-      style={{ '--i': index } as React.CSSProperties}
-      onPointerMove={onMove}
-      onPointerLeave={onLeave}
-    >
-      {children}
-    </div>
-  )
-}
-
 function MobileCard({
-  platform, title, badge, sizeText, danger, req, action, qr, qrAlt, scanLabel, zoomHint, onZoomQr, showQr = true, index,
+  platform, title, badge, sizeText, danger, reqParts, action, qr, qrAlt, scanLabel, zoomHint, onZoomQr, showQr = true,
 }: {
   platform: 'ios' | 'android'
   title: string
   badge?: string
   sizeText: string
   danger?: boolean
-  req: string
+  reqParts: string[]
   action: ReactNode
   qr: string
   qrAlt: string
@@ -72,31 +48,32 @@ function MobileCard({
   zoomHint: string
   onZoomQr?: () => void
   showQr?: boolean
-  index: number
 }) {
   return (
-    <SpecularPlatCard index={index}>
+    <article className="plat">
       <div className="plat-head">
         <div className="plat-title-group">
-          <span className="plat-os-icon"><PlatformIcon platform={platform} size={18} /></span>
+          <span className="plat-os-icon"><PlatformIcon platform={platform} size={20} /></span>
           <h2 className="plat-title">{title}</h2>
-          {badge ? <span className="your-os">{badge}</span> : null}
+          {badge ? <span className="status-pill status-pill--signal">{badge}</span> : null}
         </div>
         <span className={joinClasses('plat-size', danger && 'text-danger')}>{sizeText}</span>
       </div>
       <div className="mob-body">
         <div className="mob-col">
-          <p className="mob-req">{req}</p>
+          <p className="mob-req">
+            {reqParts.map((part, idx) => <span key={`${idx}-${part}`}>{part}</span>)}
+          </p>
           {action}
         </div>
         {showQr ? (
           <button type="button" className="mob-qr mob-qr--btn" onClick={onZoomQr} title={zoomHint} aria-label={zoomHint}>
-            {qr ? <img src={qr} width={104} height={104} alt={qrAlt} /> : null}
+            {qr ? <img src={qr} width={92} height={92} alt={qrAlt} /> : null}
             <span className="mob-qr-cap">{scanLabel}</span>
           </button>
         ) : null}
       </div>
-    </SpecularPlatCard>
+    </article>
   )
 }
 
@@ -252,19 +229,18 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
   const desktopGroups = DESKTOP_PLATFORMS.map((p) => [p, variants.filter((v) => v.platform === p)] as const).filter(([, vs]) => vs.length > 0)
   const isMobileClient = client.ios || client.android
 
-  const renderIosCard = (index: number) => (iosVariant ? (
+  const renderIosCard = () => (iosVariant ? (
     <MobileCard
       key="ios"
       platform="ios"
-      index={index}
       title={iosPlatformLabel(iosRel?.device_family)}
       badge={client.ios ? t('desktop.yourOS') : undefined}
       danger={iosExpired}
       sizeText={iosExpired ? t('desktop.profileExpired') : releaseSize(iosRel)}
-      req={[
-        requirementsLabel('ios', iosVariant.min_os, iosRel?.min_os, iosRel?.provisioning_profile, undefined, iosRel?.device_family),
+      reqParts={[
+        ...requirementsParts('ios', iosVariant.min_os, iosRel?.min_os, iosRel?.provisioning_profile, undefined, iosRel?.device_family),
         releaseLabel(iosRel),
-      ].filter(Boolean).join(' · ')}
+      ].filter(Boolean)}
       qr={iosQr}
       qrAlt={t('desktop.iosQrAlt')}
       scanLabel={t('desktop.scanToInstall')}
@@ -274,7 +250,7 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
       action={
         client.ios ? (
           iosRel && !iosExpired ? (
-            <a className="mob-pill mob-pill--rec cta-sheen" href={iosUrl} onClick={() => track(iosVariant, iosRel, iosUrl)}>
+            <a className="mob-pill mob-pill--rec" href={iosUrl} onClick={() => track(iosVariant, iosRel, iosUrl)}>
               <Icon name="download" size={14} />
               <span>{t('desktop.installNow')}</span>
             </a>
@@ -304,18 +280,17 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
     />
   ) : null)
 
-  const renderAndroidCard = (index: number) => (androidVariant ? (
+  const renderAndroidCard = () => (androidVariant ? (
     <MobileCard
       key="android"
       platform="android"
-      index={index}
       title="Android"
       badge={client.android ? t('desktop.yourOS') : undefined}
       sizeText={releaseSize(androidRel)}
-      req={[
-        requirementsLabel('android', androidVariant.min_os, androidRel?.min_os, undefined, androidVariant.arch),
+      reqParts={[
+        ...requirementsParts('android', androidVariant.min_os, androidRel?.min_os, undefined, androidVariant.arch),
         releaseLabel(androidRel),
-      ].filter(Boolean).join(' · ')}
+      ].filter(Boolean)}
       qr={androidQr}
       qrAlt={t('desktop.androidQrAlt')}
       scanLabel={t('desktop.scanToInstall')}
@@ -326,7 +301,7 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
         <button
           type="button"
           disabled={probingKey === androidKey}
-          className={joinClasses('mob-pill', androidDone ? 'mob-pill--done' : client.android && 'mob-pill--rec cta-sheen')}
+          className={joinClasses('mob-pill', androidDone ? 'mob-pill--done' : client.android && 'mob-pill--rec')}
           onClick={() => void download(androidVariant, androidRel, androidKey)}
         >
           {androidDone ? <CheckDrawIcon size={14} /> : <Icon name="download" size={14} />}
@@ -347,26 +322,31 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
   const mobileSection = iosVariant || androidVariant ? (
     <div className="grid-2">
       {client.android
-        ? [renderAndroidCard(isMobileClient ? 0 : desktopGroups.length), renderIosCard(isMobileClient ? 1 : desktopGroups.length + 1)]
-        : [renderIosCard(isMobileClient ? 0 : desktopGroups.length), renderAndroidCard(isMobileClient ? 1 : desktopGroups.length + 1)]}
+        ? [renderAndroidCard(), renderIosCard()]
+        : [renderIosCard(), renderAndroidCard()]}
     </div>
   ) : null
 
   const desktopSection = desktopGroups.length > 0 ? (
     <div className="grid-3">
-      {desktopGroups.map(([platform, pvs], idx) => {
+      {desktopGroups.map(([platform, pvs]) => {
         const rec = client.platform === platform ? pvs.find((v) => variantMatchesArch(v, client.arch)) || pvs[0] : null
         const firstRel = selectedRelease(pvs[0], active)
+        const reqItems = requirementsParts(platform, pvs[0].min_os, firstRel?.min_os, undefined, pvs[0].arch)
         return (
-          <SpecularPlatCard key={platform} index={isMobileClient ? idx + 2 : idx}>
+          <article key={platform} className="plat">
             <div className="plat-head">
               <div className="plat-title-group">
-                <span className="plat-os-icon"><PlatformIcon platform={platform} size={18} /></span>
-                <h2 className="plat-title">{platformLabel(platform)}</h2>
+                <span className="plat-os-icon"><PlatformIcon platform={platform} size={20} /></span>
+                <div className="plat-title-stack">
+                  <h2 className="plat-title">{platformLabel(platform)}</h2>
+                  <p className="plat-req">
+                    {reqItems.map((part, idx) => <span key={`${idx}-${part}`}>{part}</span>)}
+                  </p>
+                </div>
               </div>
-              {client.platform === platform ? <span className="your-os">{t('desktop.yourOS')}</span> : null}
+              {client.platform === platform ? <span className="status-pill status-pill--signal">{t('desktop.yourOS')}</span> : null}
             </div>
-            <p className="plat-req">{requirementsLabel(platform, pvs[0].min_os, firstRel?.min_os, undefined, pvs[0].arch)}</p>
             <div className="dl-list">
               {pvs.map((v) => {
                 const rel = selectedRelease(v, active)
@@ -374,20 +354,28 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
                 const done = Boolean(key) && downloaded === key
                 const showOfficeOnly = Boolean(rel?.uploading && key && officeOnly === key)
                 const probing = probingKey === key
+                const isRec = !done && rec?.id === v.id
+                const ext = extLabel(v, rel)
+                const ver = releaseLabel(rel)
                 return (
                   <button
                     key={v.id}
                     type="button"
                     disabled={probing}
                     onClick={() => void download(v, rel, key)}
-                    className={joinClasses('dl-btn', done && 'dl-btn--done', !done && rec?.id === v.id && 'dl-btn--rec cta-sheen')}
+                    className={joinClasses('dl-btn', done && 'dl-btn--done', isRec && 'dl-btn--rec')}
                   >
                     <span className="dl-left">
-                      {done ? <CheckDrawIcon size={15} /> : <Icon name="download" size={15} />}
+                      {done ? <CheckDrawIcon size={16} /> : <Icon name="download" size={16} />}
                       <span className="dl-label-wrap">
-                        <span>{downloadNameLabel(platform, v)}</span>
-                        <span className="dl-ext">{[extLabel(v, rel), releaseLabel(rel)].filter(Boolean).join(' · ')}</span>
-                        {rel?.notarized ? <span className="dl-ext">{t('desktop.notarized')}</span> : null}
+                        <span className="dl-name">{downloadNameLabel(platform, v)}</span>
+                        {ext ? <span className="dl-ext">{ext}</span> : null}
+                        {ver ? <span className="dl-ext">{ver}</span> : null}
+                        {rel?.notarized ? (
+                          <span className={joinClasses('tag-chip tag-chip--compact', isRec && 'tag-chip--ready')}>
+                            {t('desktop.notarized')}
+                          </span>
+                        ) : null}
                       </span>
                     </span>
                     <span className="dl-size">
@@ -397,7 +385,7 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
                 )
               })}
             </div>
-          </SpecularPlatCard>
+          </article>
         )
       })}
     </div>
@@ -405,11 +393,10 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
 
   return (
     <div className="d-page">
-      <div className="ambient-glow" aria-hidden="true" />
       <header className="d-top-wrap">
         <div className="d-top">
           <a className="brand-lockup" href={installPageUrl}>
-            <BrandMark size={21} />
+            <BrandMark size={24} />
             <span className="d-wordmark">AOTA</span>
           </a>
           <nav className="d-nav" aria-label={t('desktop.navAria')}>
@@ -430,24 +417,26 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
       <main className="d-wrap">
         <section className="d-hero">
           <AppIcon product={data.product} className="app-icon app-icon--desktop" />
-          <h1 className="d-app-name">{data.product.name}</h1>
-          {data.product.description ? <p className="d-desc">{data.product.description}</p> : null}
-          <div className="d-meta-pills">
-            {active?.version ? <span className="meta-pill meta-pill--strong">v{active.version}</span> : null}
-            {active?.build ? <span className="meta-pill">Build {active.build}</span> : null}
-            {active?.created_at ? <span className="meta-pill">{formatReleaseTime(active.created_at)}</span> : null}
-            {pinnedRelease && active?.id === pinnedRelease.id ? <span className="meta-pill meta-pill--signal">{t('desktop.pinnedVersion')}</span> : null}
+          <div className="d-hero-copy">
+            <h1 className="d-app-name">{data.product.name}</h1>
+            {data.product.description ? <p className="d-desc">{data.product.description}</p> : null}
+            <div className="d-meta-pills">
+              {active?.version ? <span className="tag-chip tag-chip--version">v{active.version}</span> : null}
+              {active?.build ? <span className="tag-chip">Build {active.build}</span> : null}
+              {active?.created_at ? <span className="d-meta-time">{formatReleaseTime(active.created_at)}</span> : null}
+              {pinnedRelease && active?.id === pinnedRelease.id ? <span className="tag-chip tag-chip--signal">{t('desktop.pinnedVersion')}</span> : null}
+            </div>
           </div>
 
           {recDesktopVariant && recDesktopRel ? (
             <div className="d-hero-cta">
               <button
                 type="button"
-                className={joinClasses('hero-dl-btn cta-sheen', recDesktopDone && 'hero-dl-btn--done')}
+                className={joinClasses('hero-dl-btn', recDesktopDone && 'hero-dl-btn--done')}
                 disabled={probingKey === recDesktopKey}
                 onClick={() => void download(recDesktopVariant, recDesktopRel, recDesktopKey)}
               >
-                {recDesktopDone ? <CheckDrawIcon size={17} /> : <PlatformIcon platform={recDesktopVariant.platform} size={17} />}
+                {recDesktopDone ? <CheckDrawIcon size={16} /> : <PlatformIcon platform={recDesktopVariant.platform} size={16} />}
                 <span>
                   {probingKey === recDesktopKey
                     ? t('desktop.probingFastest')
@@ -459,7 +448,9 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
                 </span>
                 {!recDesktopDone && !recDesktopOfficeOnly && probingKey !== recDesktopKey ? (
                   <span className="hero-dl-meta">
-                    {[extLabel(recDesktopVariant, recDesktopRel), releaseSize(recDesktopRel)].filter(Boolean).join(' · ')}
+                    {[extLabel(recDesktopVariant, recDesktopRel), releaseSize(recDesktopRel)].filter(Boolean).map((item, idx) => (
+                      <span key={`${idx}-${item}`}>{item}</span>
+                    ))}
                   </span>
                 ) : null}
               </button>
@@ -467,14 +458,16 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
           ) : client.ios && iosVariant && iosRel && !iosExpired ? (
             <div className="d-hero-cta">
               <a
-                className="hero-dl-btn cta-sheen"
+                className="hero-dl-btn"
                 href={iosUrl}
                 onClick={() => track(iosVariant, iosRel, iosUrl)}
               >
-                <PlatformIcon platform="ios" size={17} />
+                <PlatformIcon platform="ios" size={16} />
                 <span>{t('desktop.installFor', { platform: iosPlatformLabel(iosRel.device_family) })}</span>
                 <span className="hero-dl-meta">
-                  {[extLabel(iosVariant, iosRel), releaseSize(iosRel)].filter(Boolean).join(' · ')}
+                  {[extLabel(iosVariant, iosRel), releaseSize(iosRel)].filter(Boolean).map((item, idx) => (
+                    <span key={`${idx}-${item}`}>{item}</span>
+                  ))}
                 </span>
               </a>
             </div>
@@ -482,11 +475,11 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
             <div className="d-hero-cta">
               <button
                 type="button"
-                className={joinClasses('hero-dl-btn cta-sheen', androidDone && 'hero-dl-btn--done')}
+                className={joinClasses('hero-dl-btn', androidDone && 'hero-dl-btn--done')}
                 disabled={probingKey === androidKey}
                 onClick={() => void download(androidVariant, androidRel, androidKey)}
               >
-                {androidDone ? <CheckDrawIcon size={17} /> : <PlatformIcon platform="android" size={17} />}
+                {androidDone ? <CheckDrawIcon size={16} /> : <PlatformIcon platform="android" size={16} />}
                 <span>
                   {probingKey === androidKey
                     ? t('desktop.probingFastest')
@@ -498,7 +491,9 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
                 </span>
                 {!androidDone && !androidOfficeOnly && probingKey !== androidKey ? (
                   <span className="hero-dl-meta">
-                    {[extLabel(androidVariant, androidRel), releaseSize(androidRel)].filter(Boolean).join(' · ')}
+                    {[extLabel(androidVariant, androidRel), releaseSize(androidRel)].filter(Boolean).map((item, idx) => (
+                      <span key={`${idx}-${item}`}>{item}</span>
+                    ))}
                   </span>
                 ) : null}
               </button>
@@ -524,7 +519,12 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
           <div className="info-card">
             <div className="info-card-head">
               <h2 className="sec-h">{t('desktop.releaseNotes')}</h2>
-              {active?.version ? <span className="sec-meta">v{active.version}{active.build ? ` · Build ${active.build}` : ''}</span> : null}
+              {active?.version ? (
+                <span className="sec-meta">
+                  <span>v{active.version}</span>
+                  {active.build ? <span>Build {active.build}</span> : null}
+                </span>
+              ) : null}
             </div>
             {lines.length > 0 ? (
               <ul className="notes">{lines.map((l, i) => <li key={`${i}-${l.slice(0, 12)}`}>{l}</li>)}</ul>
@@ -545,7 +545,7 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
                 return (
                   <button key={k} type="button" className={joinClasses('ver-row', isOn && 'ver-row--on')} onClick={() => setSelectedID(g.id)}>
                     <span className="ver-row-title">
-                      <span>{g.version ? `v${g.version}` : t('desktop.unnamedVersion')}</span>
+                      <span className="ver-row-ver">{g.version ? `v${g.version}` : t('desktop.unnamedVersion')}</span>
                       {g.build ? <span className="ver-row-build">Build {g.build}</span> : null}
                     </span>
                     <span className="release-history-meta">
@@ -571,18 +571,18 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
               </div>
               <Dialog.Close asChild>
                 <button type="button" className="sheet-close" aria-label={t('common.close')}>
-                  <Icon name="x" size={16} />
+                  <Icon name="x" size={14} />
                 </button>
               </Dialog.Close>
             </div>
             {zoomQr ? (
               <div className="front-dialog-body">
                 <div className="qr-wrap">
-                  <img src={zoomQr.qr} width={220} height={220} alt={zoomQr.title} />
+                  <img src={zoomQr.qr} width={192} height={192} alt={zoomQr.title} />
                 </div>
                 <button
                   type="button"
-                  className={joinClasses('cta', copiedKey === 'zoom' ? 'cta--done' : 'cta--primary', 'cta--wide cta-sheen')}
+                  className={joinClasses('cta', copiedKey === 'zoom' ? 'cta--done' : 'cta--primary', 'cta--wide')}
                   onClick={async () => { if (await copyText(zoomQr.url)) setCopiedKey('zoom') }}
                 >
                   {copiedKey === 'zoom' ? <CheckDrawIcon size={16} /> : <Icon name="copy" size={16} />}

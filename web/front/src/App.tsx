@@ -3,9 +3,10 @@ import { flushSync } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 import { AccessGate } from './components/AccessGate'
 import { DesktopPage, mobilePlatformFromQuery } from './components/DesktopPage'
-import { BrandMark } from './components/Icon'
+import { BrandMark, Icon } from './components/Icon'
 import { LanguageToggle } from './components/LanguageToggle'
 import { MobilePage } from './components/MobilePage'
+import { ThemeToggle } from './components/ThemeToggle'
 import { useClientInfo, useMediaQuery } from './hooks'
 import { AccessRequiredError, fetchProduct, unlockProduct } from './lib/api'
 import { pickVariant, type ClientInfo } from './lib/platform'
@@ -21,6 +22,32 @@ function chooseMobileVariant(vs: VariantItem[], client: ClientInfo, req: Platfor
   if (req === 'ios' || req === 'android') return pickVariant(vs, req, client.arch)
   if (client.platform === 'ios' || client.platform === 'android') return pickVariant(vs, client.platform, client.arch)
   return pickVariant(vs, 'ios', client.arch) || pickVariant(vs, 'android', client.arch)
+}
+
+function ErrorShell({ tone, icon, title, desc }: { tone: 'danger' | 'muted'; icon: 'alert' | 'package'; title: string; desc: string }) {
+  return (
+    <div className="state-shell">
+      <header className="m-top gate-top">
+        <span className="brand-lockup">
+          <BrandMark size={20} />
+          <span className="wordmark">AOTA</span>
+        </span>
+        <div className="m-top-right">
+          <ThemeToggle variant="icon" />
+          <LanguageToggle variant="icon" />
+        </div>
+      </header>
+      <main className="state-shell-main">
+        <section className="error-card">
+          <span className={`error-icon-badge error-icon-badge--${tone}`}>
+            <Icon name={icon} size={20} />
+          </span>
+          <h1 className="error-title">{title}</h1>
+          <p className="error-desc">{desc}</p>
+        </section>
+      </main>
+    </div>
+  )
 }
 
 export function App() {
@@ -137,10 +164,45 @@ export function App() {
 
   if (loading) {
     return (
-      <div className="state-panel">
-        <div className="ambient-glow" aria-hidden="true" />
-        <div className="spinner" aria-hidden="true" />
-        <p>{t('common.openingPage')}</p>
+      <div className="state-shell">
+        <header className="m-top gate-top">
+          <span className="brand-lockup">
+            <BrandMark size={20} />
+            <span className="wordmark">AOTA</span>
+          </span>
+          <div className="m-top-right" aria-hidden="true">
+            <span className="skel skel-top-btn" />
+            <span className="skel skel-top-lang" />
+          </div>
+        </header>
+        <main className="state-shell-main">
+          <div className="loading-stage" role="status" aria-live="polite">
+            <div className="skel skel-icon" aria-hidden="true" />
+            <div className="skel skel-title" aria-hidden="true" />
+            <div className="skel skel-desc" aria-hidden="true" />
+            <div className="skel skel-cta-mobile" aria-hidden="true" />
+            <div className="loading-status">
+              <span className="spinner" aria-hidden="true" />
+              <span>{t('common.openingPage')}</span>
+            </div>
+            <div className="loading-cards-desktop" aria-hidden="true">
+              <div className="loading-card">
+                <div className="skel skel-card-head" />
+                <div className="skel skel-card-row" />
+              </div>
+              <div className="loading-card">
+                <div className="skel skel-card-head" />
+                <div className="skel skel-card-row" />
+              </div>
+            </div>
+            <div className="loading-notes-mobile" aria-hidden="true">
+              <div className="skel skel-line skel-line--short" />
+              <div className="skel skel-line" />
+              <div className="skel skel-line skel-line--mid" />
+              <div className="skel skel-line skel-line--narrow" />
+            </div>
+          </div>
+        </main>
       </div>
     )
   }
@@ -157,15 +219,12 @@ export function App() {
   }
   if (error || !data) {
     return (
-      <div className="state-panel state-panel--error">
-        <div className="ambient-glow" aria-hidden="true" />
-        <div className="state-panel-top">
-          <span className="brand-lockup"><BrandMark size={22} /><span className="wordmark">AOTA</span></span>
-          <LanguageToggle variant="icon" />
-        </div>
-        <h1>{t('common.cannotOpenTitle')}</h1>
-        <p>{error || t('common.notFoundOrDraft')}</p>
-      </div>
+      <ErrorShell
+        tone="danger"
+        icon="alert"
+        title={t('common.cannotOpenTitle')}
+        desc={error || t('common.notFoundOrDraft')}
+      />
     )
   }
 
@@ -179,15 +238,12 @@ export function App() {
   const release = (releaseParam && mobileVariant.releases.find((r) => r.id === releaseParam)) || latest
   if (!release) {
     return (
-      <div className="state-panel state-panel--error">
-        <div className="ambient-glow" aria-hidden="true" />
-        <div className="state-panel-top">
-          <span className="brand-lockup"><BrandMark size={22} /><span className="wordmark">AOTA</span></span>
-          <LanguageToggle variant="icon" />
-        </div>
-        <h1>{t('common.noReleaseTitle')}</h1>
-        <p>{t('common.noReleaseDesc')}</p>
-      </div>
+      <ErrorShell
+        tone="muted"
+        icon="package"
+        title={t('common.noReleaseTitle')}
+        desc={t('common.noReleaseDesc')}
+      />
     )
   }
 

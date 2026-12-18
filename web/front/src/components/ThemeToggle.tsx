@@ -12,12 +12,12 @@ export function ThemeToggle({ variant = 'pill' }: { variant?: 'pill' | 'icon' })
   return (
     <button
       type="button"
-      className={joinClasses(variant === 'pill' ? 'd-pill-btn d-pill-btn--ghost theme-pill' : 'icon-btn')}
+      className={joinClasses(variant === 'pill' ? 'ctrl-icon-btn' : 'm-ctrl-btn m-ctrl-btn--icon')}
       onClick={() => setMode(next)}
       aria-label={label}
       title={label}
     >
-      <Icon name={resolved === 'dark' ? 'sun' : 'moon'} size={variant === 'pill' ? 14 : 17} />
+      <Icon name={resolved === 'dark' ? 'sun' : 'moon'} size={16} />
     </button>
   )
 }
