@@ -10,6 +10,7 @@ import { ThemeToggle } from './components/ThemeToggle'
 import { useClientInfo, useMediaQuery } from './hooks'
 import { AccessRequiredError, fetchProduct, unlockProduct } from './lib/api'
 import { pickVariant, type ClientInfo } from './lib/platform'
+import { hasAvailableRelease } from './lib/releaseState'
 import { trackTelemetry } from './lib/telemetry'
 import type { Platform, ProductPayload, VariantItem } from './types'
 
@@ -98,6 +99,20 @@ export function App() {
       return
     }
     if (data) {
+      if (!hasAvailableRelease(data.variants)) {
+        const sig = `norel:${data.product.id}:all`
+        if (trackedBlocked.current !== sig) {
+          trackedBlocked.current = sig
+          trackTelemetry({
+            type: 'page.blocked',
+            productID: data.product.id,
+            status: 'blocked',
+            errorCode: 'no_release',
+            extra: { layout: desktopLayout ? 'desktop' : 'mobile', path: window.location.pathname },
+          })
+        }
+        return
+      }
       const isDesktopReq = reqPlatform === 'macos' || reqPlatform === 'windows' || reqPlatform === 'linux'
       const mv = chooseMobileVariant(data.variants, client, reqPlatform)
       if (!((!(client.ios || client.android) && desktopLayout) || isDesktopReq || !mv)) {
@@ -224,6 +239,17 @@ export function App() {
         icon="alert"
         title={t('common.cannotOpenTitle')}
         desc={error || t('common.notFoundOrDraft')}
+      />
+    )
+  }
+
+  if (!hasAvailableRelease(data.variants)) {
+    return (
+      <ErrorShell
+        tone="muted"
+        icon="package"
+        title={t('common.noReleaseTitle')}
+        desc={t('common.noReleaseDesc')}
       />
     )
   }

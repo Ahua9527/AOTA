@@ -8,6 +8,7 @@ import { ThemeToggle } from './ThemeToggle'
 import { useQrCode } from '../hooks'
 import { copyText, lanLink, postEvent, probeLAN, triggerDownload } from '../lib/api'
 import { archLabel, isAppleSiliconArch, isIntelArch, pickVariant, variantMatchesArch, type ClientInfo } from '../lib/platform'
+import { matchesReleaseKey } from '../lib/releaseState'
 import { trackTelemetry, withSessionParam } from '../lib/telemetry'
 import {
   changelogLines, extLabel, formatReleaseTime, iosPlatformLabel, isProfileExpired,
@@ -218,14 +219,17 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
   }, [variants, client.platform, client.arch])
   const recDesktopRel = recDesktopVariant ? selectedRelease(recDesktopVariant, active) : null
   const recDesktopKey = recDesktopVariant ? downloadKey(recDesktopVariant, recDesktopRel) : ''
-  const recDesktopDone = Boolean(recDesktopKey) && downloaded === recDesktopKey
-  const recDesktopOfficeOnly = Boolean(recDesktopRel?.uploading && recDesktopKey && officeOnly === recDesktopKey)
+  const recDesktopDone = matchesReleaseKey(downloaded, recDesktopKey)
+  const recDesktopProbing = matchesReleaseKey(probingKey, recDesktopKey)
+  const recDesktopOfficeOnly = Boolean(recDesktopRel?.uploading) && matchesReleaseKey(officeOnly, recDesktopKey)
 
   const iosCopyKey = iosRel ? `ios:${iosRel.id}` : ''
+  const iosCopied = matchesReleaseKey(copiedKey, iosCopyKey)
   const iosExpired = isProfileExpired(iosRel?.provisioning_profile)
   const androidKey = androidVariant ? downloadKey(androidVariant, androidRel) : ''
-  const androidDone = Boolean(androidKey) && downloaded === androidKey
-  const androidOfficeOnly = Boolean(androidRel?.uploading && androidKey && officeOnly === androidKey)
+  const androidDone = matchesReleaseKey(downloaded, androidKey)
+  const androidProbing = matchesReleaseKey(probingKey, androidKey)
+  const androidOfficeOnly = Boolean(androidRel?.uploading) && matchesReleaseKey(officeOnly, androidKey)
   const desktopGroups = DESKTOP_PLATFORMS.map((p) => [p, variants.filter((v) => v.platform === p)] as const).filter(([, vs]) => vs.length > 0)
   const isMobileClient = client.ios || client.android
 
@@ -263,7 +267,7 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
         ) : (
           <button
             type="button"
-            className={joinClasses('mob-pill', Boolean(iosCopyKey) && copiedKey === iosCopyKey && 'mob-pill--done')}
+            className={joinClasses('mob-pill', iosCopied && 'mob-pill--done')}
             disabled={!iosRel || iosExpired}
             onClick={async () => {
               if (iosUrl && iosCopyKey && (await copyText(iosUrl))) {
@@ -272,8 +276,8 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
               }
             }}
           >
-            {Boolean(iosCopyKey) && copiedKey === iosCopyKey ? <CheckDrawIcon size={14} /> : <Icon name="copy" size={14} />}
-            <span>{Boolean(iosCopyKey) && copiedKey === iosCopyKey ? t('desktop.copiedLink') : t('desktop.copyInstallLink')}</span>
+            {iosCopied ? <CheckDrawIcon size={14} /> : <Icon name="copy" size={14} />}
+            <span>{iosCopied ? t('desktop.copiedLink') : t('desktop.copyInstallLink')}</span>
           </button>
         )
       }
@@ -300,13 +304,13 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
       action={
         <button
           type="button"
-          disabled={probingKey === androidKey}
-          className={joinClasses('mob-pill', androidDone ? 'mob-pill--done' : client.android && 'mob-pill--rec')}
+          disabled={!androidRel || androidProbing}
+          className={joinClasses('mob-pill', androidDone ? 'mob-pill--done' : Boolean(androidRel) && client.android && 'mob-pill--rec')}
           onClick={() => void download(androidVariant, androidRel, androidKey)}
         >
           {androidDone ? <CheckDrawIcon size={14} /> : <Icon name="download" size={14} />}
           <span>
-            {probingKey === androidKey
+            {androidProbing
               ? t('desktop.probingRoute')
               : androidDone
                 ? (lanAttempt === androidRel?.id ? t('desktop.switchPublicDownload') : t('desktop.startedDownload'))
@@ -351,17 +355,17 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
               {pvs.map((v) => {
                 const rel = selectedRelease(v, active)
                 const key = downloadKey(v, rel)
-                const done = Boolean(key) && downloaded === key
-                const showOfficeOnly = Boolean(rel?.uploading && key && officeOnly === key)
-                const probing = probingKey === key
-                const isRec = !done && rec?.id === v.id
+                const done = matchesReleaseKey(downloaded, key)
+                const showOfficeOnly = Boolean(rel?.uploading) && matchesReleaseKey(officeOnly, key)
+                const probing = matchesReleaseKey(probingKey, key)
+                const isRec = Boolean(rel) && !done && rec?.id === v.id
                 const ext = extLabel(v, rel)
                 const ver = releaseLabel(rel)
                 return (
                   <button
                     key={v.id}
                     type="button"
-                    disabled={probing}
+                    disabled={!rel || probing}
                     onClick={() => void download(v, rel, key)}
                     className={joinClasses('dl-btn', done && 'dl-btn--done', isRec && 'dl-btn--rec')}
                   >
@@ -433,12 +437,12 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
               <button
                 type="button"
                 className={joinClasses('hero-dl-btn', recDesktopDone && 'hero-dl-btn--done')}
-                disabled={probingKey === recDesktopKey}
+                disabled={recDesktopProbing}
                 onClick={() => void download(recDesktopVariant, recDesktopRel, recDesktopKey)}
               >
                 {recDesktopDone ? <CheckDrawIcon size={16} /> : <PlatformIcon platform={recDesktopVariant.platform} size={16} />}
                 <span>
-                  {probingKey === recDesktopKey
+                  {recDesktopProbing
                     ? t('desktop.probingFastest')
                     : recDesktopDone
                       ? (lanAttempt === recDesktopRel.id ? t('desktop.startedSwitchPublic') : t('desktop.startedDownload'))
@@ -446,7 +450,7 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
                         ? t('desktop.officeOnlyHero')
                         : t('desktop.downloadFor', { platform: platformLabel(recDesktopVariant.platform), arch: downloadNameLabel(recDesktopVariant.platform, recDesktopVariant) })}
                 </span>
-                {!recDesktopDone && !recDesktopOfficeOnly && probingKey !== recDesktopKey ? (
+                {!recDesktopDone && !recDesktopOfficeOnly && !recDesktopProbing ? (
                   <span className="hero-dl-meta">
                     {[extLabel(recDesktopVariant, recDesktopRel), releaseSize(recDesktopRel)].filter(Boolean).map((item, idx) => (
                       <span key={`${idx}-${item}`}>{item}</span>
@@ -476,12 +480,12 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
               <button
                 type="button"
                 className={joinClasses('hero-dl-btn', androidDone && 'hero-dl-btn--done')}
-                disabled={probingKey === androidKey}
+                disabled={androidProbing}
                 onClick={() => void download(androidVariant, androidRel, androidKey)}
               >
                 {androidDone ? <CheckDrawIcon size={16} /> : <PlatformIcon platform="android" size={16} />}
                 <span>
-                  {probingKey === androidKey
+                  {androidProbing
                     ? t('desktop.probingFastest')
                     : androidDone
                       ? (lanAttempt === androidRel.id ? t('desktop.startedSwitchPublic') : t('desktop.startedDownload'))
@@ -489,7 +493,7 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
                         ? t('desktop.officeOnlyHero')
                         : t('desktop.downloadPlatform', { platform: 'Android' })}
                 </span>
-                {!androidDone && !androidOfficeOnly && probingKey !== androidKey ? (
+                {!androidDone && !androidOfficeOnly && !androidProbing ? (
                   <span className="hero-dl-meta">
                     {[extLabel(androidVariant, androidRel), releaseSize(androidRel)].filter(Boolean).map((item, idx) => (
                       <span key={`${idx}-${item}`}>{item}</span>
