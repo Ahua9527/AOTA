@@ -11,7 +11,7 @@ import { archLabel, type ClientInfo } from '../lib/platform'
 import { getTelemetrySessionID, trackTelemetry, withSessionParam } from '../lib/telemetry'
 import {
   changelogLines, cleanMinOS, extLabel, firstLine, formatDate, formatReleaseTime,
-  isProfileExpired, joinClasses, platformLabel, releaseLabel, releaseMeta, releaseSize,
+  isProfileExpired, joinClasses, platformLabel, releaseLabel, releaseMeta, releaseMetaParts, releaseSize,
 } from '../lib/format'
 import type { ProductPayload, ReleaseItem, SheetKind, VariantItem } from '../types'
 
@@ -50,8 +50,7 @@ function IOSStepper({ phase }: { phase: Phase }) {
         return (
           <div className={joinClasses('stepper-node', completed && 'stepper-node--done', current && 'stepper-node--now')} key={i}>
             <span className="stepper-circle">
-              {completed ? <CheckDrawIcon size={12} /> : <span>{i + 1}</span>}
-              {current ? <span className="stepper-pulse" aria-hidden="true" /> : null}
+              {completed ? <CheckDrawIcon size={14} /> : <span>{i + 1}</span>}
             </span>
             <span className="stepper-label">{label}</span>
           </div>
@@ -67,10 +66,11 @@ function StateBody({
   data: ProductPayload
   topRight?: ReactNode
   faded?: boolean
-  meta: string
+  meta: string | string[]
   children: ReactNode
   footer?: ReactNode
 }) {
+  const parts = Array.isArray(meta) ? meta : [meta]
   return (
     <>
       <header className="m-top">
@@ -80,14 +80,21 @@ function StateBody({
         </span>
         <div className="m-top-right">
           {topRight}
+          <ThemeToggle variant="icon" />
           <LanguageToggle variant="icon" />
         </div>
       </header>
       <main className="state-stage">
         <div className="state-card">
           <AppIcon product={data.product} className="app-icon app-icon--state" faded={faded} />
-          <h1 className="m-app-name">{data.product.name}</h1>
-          <p className="m-meta">{meta}</p>
+          <div className="gate-heading">
+            <h1 className="m-app-name">{data.product.name}</h1>
+            <p className="m-meta">
+              {parts.filter(Boolean).map((part, idx) => (
+                <span key={`${idx}-${part}`} className={idx === 0 && parts.length > 1 ? 'm-meta-strong' : 'm-meta-item'}>{part}</span>
+              ))}
+            </p>
+          </div>
           {children}
         </div>
       </main>
@@ -349,8 +356,9 @@ export function MobilePage({
             >
               <span className="sheet-row-main">
                 <span className="sheet-row-title">
-                  {item.version}{item.build ? ` · Build ${item.build}` : ''}
-                  {cur ? <span className="sheet-pill sheet-pill--current">{t('mobile.currentTag')}</span> : null}
+                  <span>{item.version ? `v${item.version}` : t('desktop.unnamedVersion')}</span>
+                  {item.build ? <span className="sheet-row-build">Build {item.build}</span> : null}
+                  {cur ? <span className="tag-chip tag-chip--signal tag-chip--compact">{t('mobile.currentTag')}</span> : null}
                 </span>
                 <span className={joinClasses('sheet-row-sub', exp && 'text-danger')}>
                   {exp ? t('mobile.profileExpired') : firstLine(item.changelog) || releaseMeta(item)}
@@ -368,6 +376,7 @@ export function MobilePage({
         {data.variants.map((other) => {
           const rel = other.releases.find((i) => i.id === release.id) || other.latest_release || other.releases[0] || null
           const cur = other.id === variant.id
+          const metaItems = [releaseLabel(rel), archLabel(other.arch), extLabel(other, rel), releaseSize(rel)].filter(Boolean)
           return (
             <button
               key={other.id}
@@ -376,13 +385,15 @@ export function MobilePage({
               onClick={() => { setSheet(''); if (!cur) navigate({ platform: other.platform, r: rel?.id || null }) }}
             >
               <span className="sheet-plat-wrap">
-                <span className="sheet-plat-icon"><PlatformIcon platform={other.platform} size={17} /></span>
+                <span className="sheet-plat-icon"><PlatformIcon platform={other.platform} size={16} /></span>
                 <span className="sheet-row-main">
                   <span className="sheet-row-title">{platformLabel(other.platform)}</span>
-                  <span className="sheet-row-sub">{[releaseLabel(rel), archLabel(other.arch), extLabel(other, rel), releaseSize(rel)].filter(Boolean).join(' · ')}</span>
+                  <span className="sheet-row-meta">
+                    {metaItems.map((part, idx) => <span key={`${idx}-${part}`}>{part}</span>)}
+                  </span>
                 </span>
               </span>
-              {cur ? <span className="sheet-pill sheet-pill--current">{t('mobile.currentTag')}</span> : <Icon name="chevron" size={16} className="sheet-arrow" />}
+              {cur ? <span className="tag-chip tag-chip--signal tag-chip--compact">{t('mobile.currentTag')}</span> : <Icon name="chevron" size={16} className="sheet-arrow" />}
             </button>
           )
         })}
@@ -390,10 +401,10 @@ export function MobilePage({
     </Sheet>
   ) : sheet === 'share' ? (
     <Sheet title={t('mobile.shareTitle')} onClose={() => setSheet('')}>
-      <div className="qr-wrap">{qr ? <img src={qr} width={176} height={176} alt={t('mobile.shareQrAlt')} /> : null}</div>
+      <div className="qr-wrap">{qr ? <img src={qr} width={152} height={152} alt={t('mobile.shareQrAlt')} /> : null}</div>
       <p className="sheet-share-hint">{t('mobile.shareHint')}</p>
-      <button type="button" className={joinClasses('cta', copied ? 'cta--done' : 'cta--primary', 'cta--wide cta-sheen')} onClick={() => void handleCopy(shareUrl)}>
-        {copied ? <CheckDrawIcon size={17} /> : <Icon name="copy" size={16} />}
+      <button type="button" className={joinClasses('cta', copied ? 'cta--done' : 'cta--primary', 'cta--wide')} onClick={() => void handleCopy(shareUrl)}>
+        {copied ? <CheckDrawIcon size={16} /> : <Icon name="copy" size={16} />}
         <span>{copied ? t('mobile.copiedLink') : t('mobile.copyInstallLink')}</span>
       </button>
     </Sheet>
@@ -402,11 +413,11 @@ export function MobilePage({
       {feedbackSent ? (
         <div className="feedback-done">
           <div className="status-pill status-pill--ready" role="status">
-            <CheckDrawIcon size={15} />
+            <CheckDrawIcon size={14} />
             <span>{t('mobile.feedbackSubmittedTitle')}</span>
           </div>
           <p className="feedback-tip">{t(`mobile.feedbackTip.${feedbackSent}`)}</p>
-          <button type="button" className="cta cta--primary cta--wide cta-sheen" onClick={() => setSheet('')}>
+          <button type="button" className="cta cta--primary cta--wide" onClick={() => setSheet('')}>
             <span>{t('mobile.feedbackDone')}</span>
           </button>
         </div>
@@ -429,14 +440,14 @@ export function MobilePage({
             ))}
           </div>
           <input
-            className="gate-input gate-input--compact"
+            className="gate-input"
             value={feedbackNote}
             onChange={(e) => setFeedbackNote(e.target.value)}
             maxLength={240}
             placeholder={t('mobile.feedbackNotePlaceholder')}
             aria-label={t('mobile.feedbackNotePlaceholder')}
           />
-          <button type="button" className="cta cta--primary cta--wide cta-sheen" onClick={submitFeedback}>
+          <button type="button" className="cta cta--primary cta--wide" onClick={submitFeedback}>
             <span>{t('mobile.feedbackSubmit')}</span>
           </button>
         </div>
@@ -450,13 +461,13 @@ export function MobilePage({
   if (!webview && isIOS && !client.ipad && release.device_family === 'ipad') {
     isStatePage = true
     body = (
-      <StateBody data={data} meta={releaseMeta(release)}>
+      <StateBody data={data} meta={releaseMetaParts(release)}>
         <div className="status-pill status-pill--warn" role="status">
           <span className="dot" aria-hidden="true" />
           <span>{t('mobile.ipadOnlyPill')}</span>
         </div>
-        <button type="button" className={joinClasses('cta', copied ? 'cta--done' : 'cta--primary', 'cta--wide cta-sheen')} onClick={() => void handleCopy(shareUrl)}>
-          {copied ? <CheckDrawIcon size={17} /> : <Icon name="copy" size={16} />}
+        <button type="button" className={joinClasses('cta', copied ? 'cta--done' : 'cta--primary', 'cta--wide')} onClick={() => void handleCopy(shareUrl)}>
+          {copied ? <CheckDrawIcon size={16} /> : <Icon name="copy" size={16} />}
           <span>{copied ? t('mobile.copiedLink') : t('mobile.copyForIpad')}</span>
         </button>
       </StateBody>
@@ -469,7 +480,7 @@ export function MobilePage({
       <StateBody
         data={data}
         faded
-        meta={releaseMeta(release)}
+        meta={releaseMetaParts(release)}
         footer={
           <button type="button" className="foot-link" onClick={() => void handleCopy(release.id)}>
             {copied ? t('mobile.copiedBuildId', { id: release.id }) : t('mobile.copyBuildIdFeedback')}
@@ -480,7 +491,7 @@ export function MobilePage({
           <span className="dot" aria-hidden="true" />
           <span>{t('mobile.profileExpiredAt', { date: formatDate(release.provisioning_profile?.expiration_date) })}</span>
         </div>
-        <a className="cta cta--primary cta--wide cta-sheen" href={href}>
+        <a className="cta cta--primary cta--wide" href={href}>
           <span>{fb?.version ? t('mobile.goAvailableVersion', { version: fb.version }) : t('mobile.viewLatestVersion')}</span>
         </a>
       </StateBody>
@@ -503,7 +514,7 @@ export function MobilePage({
           <span className="dot-beacon"><span className="dot" /><span className="beacon-ring" /></span>
           <span>{t('mobile.waitingResignPill')}</span>
         </div>
-        <button type="button" className="cta cta--primary cta--wide cta-sheen" onClick={() => refreshWithProgress(500)} disabled={progress || udid.checking}>
+        <button type="button" className="cta cta--primary cta--wide" onClick={() => refreshWithProgress(500)} disabled={progress || udid.checking}>
           <Icon name="refresh" size={16} />
           <span>{progress || udid.checking ? t('mobile.checking') : t('mobile.recheckNow')}</span>
         </button>
@@ -520,7 +531,7 @@ export function MobilePage({
           : phase === 'done'
             ? t('mobile.iosDoneStatus')
             : ''
-    const statusTone = officeOnly && release.uploading ? 'warn' : isAndroid || phase === 'done' ? 'ready' : phase === 'profile' ? 'signal' : 'muted'
+    const statusTone = officeOnly && release.uploading ? 'warn' : isAndroid || phase === 'done' ? 'ready' : 'info'
     const ctaLabel = probingLAN
       ? t('mobile.probingFastest')
       : isAndroid
@@ -538,8 +549,7 @@ export function MobilePage({
       'cta',
       isDone && 'cta--done',
       !isAndroid && (phase === 'profile' || (phase === 'ready' && !canInstall)) && 'cta--secondary',
-      ((!isAndroid && (phase === 'unbound' || (phase === 'ready' && canInstall))) || (isAndroid && !started)) && 'cta--primary cta-sheen',
-      probingLAN && 'cta--probing',
+      ((!isAndroid && (phase === 'unbound' || (phase === 'ready' && canInstall))) || (isAndroid && !started)) && 'cta--primary',
     )
     const subLabel = isAndroid && started ? t('mobile.redownload') : phase === 'profile' ? t('mobile.redownloadProfile') : phase === 'done' ? t('mobile.retryInstall') : ''
 
@@ -614,7 +624,7 @@ export function MobilePage({
             {webview ? (
               <span className="safari-cue">
                 <span>{t('mobile.safariCue')}</span>
-                <Icon name="arrow-up-right" size={15} />
+                <Icon name="arrow-up-right" size={14} />
               </span>
             ) : (
               <>
@@ -623,8 +633,8 @@ export function MobilePage({
                 ) : null}
                 <ThemeToggle variant="icon" />
                 <LanguageToggle variant="icon" />
-                <button type="button" className="icon-btn" onClick={() => setSheet('share')} aria-label={t('mobile.shareAria')}>
-                  <Icon name="share" size={18} />
+                <button type="button" className="m-ctrl-btn m-ctrl-btn--icon" onClick={() => setSheet('share')} aria-label={t('mobile.shareAria')}>
+                  <Icon name="share" size={16} />
                 </button>
               </>
             )}
@@ -633,47 +643,49 @@ export function MobilePage({
 
         <section className="m-hero">
           <AppIcon product={data.product} done={isDone} />
-          <h1 className="m-app-name">{data.product.name}</h1>
-          {data.product.description ? <p className="m-desc">{data.product.description}</p> : null}
-          <div className="m-meta-row">
-            {pinned ? <span className="mini-badge mini-badge--signal">{t('desktop.pinnedVersion')}</span> : null}
-            <span className="m-meta">{metaParts.join(' · ')}</span>
-            {webview && pinned && latestLinkRelease ? (
-              <a className="latest-pill" href={buildUrl({ r: null })}>{t('mobile.latestPill', { version: latestLinkRelease.version })}</a>
-            ) : null}
+          <div className="m-hero-copy">
+            <h1 className="m-app-name">{data.product.name}</h1>
+            {data.product.description ? <p className="m-desc">{data.product.description}</p> : null}
+            <div className="m-meta-row">
+              {pinned ? <span className="tag-chip tag-chip--signal tag-chip--compact">{t('desktop.pinnedVersion')}</span> : null}
+              <span className="m-meta">
+                {metaParts.map((part, idx) => (
+                  <span key={`${idx}-${part}`} className={idx === 0 && release.version ? 'm-meta-strong' : 'm-meta-item'}>{part}</span>
+                ))}
+              </span>
+              {webview && pinned && latestLinkRelease ? (
+                <a className="latest-pill" href={buildUrl({ r: null })}>{t('mobile.latestPill', { version: latestLinkRelease.version })}</a>
+              ) : null}
+            </div>
           </div>
 
           {needsReg && !webview ? <IOSStepper phase={phase} /> : null}
 
-          {!webview && statusText ? (
-            <div className={joinClasses('status-pill', `status-pill--${statusTone}`)} role="status" aria-live="polite">
-              <span className="dot-beacon">
-                <span className="dot" />
-                {phase === 'profile' || isDone ? <span className="beacon-ring" /> : null}
-              </span>
-              <span>{statusText}</span>
-            </div>
-          ) : null}
-
           <div className="m-action-area">
             {webview ? (
               <>
-                <p className="webview-hint" role="status">{t('mobile.webviewHint')}</p>
+                <div className="callout callout--warn" role="status">{t('mobile.webviewHint')}</div>
                 <button
                   type="button"
-                  className={joinClasses('cta', copied ? 'cta--done' : 'cta--primary', 'cta--wide cta-sheen')}
+                  className={joinClasses('cta', copied ? 'cta--done' : 'cta--primary', 'cta--wide')}
                   onClick={() => void handleCopy(shareUrl)}
                 >
-                  {copied ? <CheckDrawIcon size={17} /> : <Icon name="copy" size={16} />}
+                  {copied ? <CheckDrawIcon size={16} /> : <Icon name="copy" size={16} />}
                   <span>{copied ? t('mobile.copiedInstallLink') : t('mobile.copyInstallLink')}</span>
                 </button>
               </>
             ) : (
               <>
+                {statusText ? (
+                  <div className={joinClasses('callout', `callout--${statusTone}`)} role="status" aria-live="polite">
+                    {statusText}
+                  </div>
+                ) : null}
+
                 {isIOS && phase === 'unbound' && (!checkingReg || deviceName) ? (
                   <>
                     <input
-                      className="gate-input gate-input--compact"
+                      className={joinClasses('gate-input', Boolean(deviceName && !validLabel) && 'gate-input--error')}
                       value={deviceName}
                       onChange={(e) => setDeviceName(e.target.value)}
                       required
@@ -682,7 +694,9 @@ export function MobilePage({
                       aria-invalid={!!deviceName && !validLabel}
                       autoComplete="off"
                     />
-                    {deviceName && !validLabel ? <p className="gate-error" role="alert">{t('mobile.deviceNameInvalid')}</p> : null}
+                    {deviceName && !validLabel ? (
+                      <div className="callout callout--danger callout--center" role="alert">{t('mobile.deviceNameInvalid')}</div>
+                    ) : null}
                   </>
                 ) : null}
 
@@ -692,7 +706,7 @@ export function MobilePage({
                   onClick={onCta}
                   disabled={probingLAN || checkingReg || (isIOS && phase === 'unbound' && !validLabel) || (!isAndroid && (phase === 'done' || (phase === 'ready' && !canInstall)))}
                 >
-                  {isDone ? <CheckDrawIcon size={18} /> : !probingLAN && !checkingReg && (isAndroid || phase === 'ready') ? <Icon name="download" size={17} /> : null}
+                  {isDone ? <CheckDrawIcon size={16} /> : !probingLAN && !checkingReg && (isAndroid || phase === 'ready') ? <Icon name="download" size={16} /> : null}
                   <span>{ctaLabel}</span>
                 </button>
 
@@ -765,7 +779,6 @@ export function MobilePage({
 
   return (
     <div className={joinClasses('m-page', isStatePage && 'state-page', tablet && 'm-page--tablet')}>
-      <div className="ambient-glow" aria-hidden="true" />
       {body}
       {sheets}
     </div>

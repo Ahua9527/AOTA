@@ -11,13 +11,13 @@ export function LanguageToggle({ variant = 'pill' }: { variant?: 'pill' | 'icon'
   return (
     <button
       type="button"
-      className={joinClasses(variant === 'pill' ? 'd-pill-btn d-pill-btn--ghost lang-pill' : 'lang-icon-btn')}
+      className={joinClasses(variant === 'pill' ? 'ctrl-lang-btn' : 'm-ctrl-btn')}
       onClick={() => setLocale(next)}
       aria-label={t('common.language')}
       title={current === 'en' ? '切换为简体中文' : 'Switch to English'}
     >
       <Icon name="globe" size={14} />
-      <span>{current === 'en' ? '中' : 'EN'}</span>
+      <span>{current === 'en' ? 'EN' : '中'}</span>
     </button>
   )
 }

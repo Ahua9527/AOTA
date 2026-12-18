@@ -37,7 +37,7 @@ export function useQrCode(value: string, size: number): string {
   useEffect(() => {
     let off = false
     if (!value) { setDataUrl(''); return }
-    QRCode.toDataURL(value, { width: size, margin: 1, errorCorrectionLevel: 'M', color: { dark: '#111216', light: '#ffffff' } })
+    QRCode.toDataURL(value, { width: size, margin: 1, errorCorrectionLevel: 'M', color: { dark: '#111318', light: '#ffffff' } })
       .then((u) => { if (!off) setDataUrl(u) }).catch(() => { if (!off) setDataUrl('') })
     return () => { off = true }
   }, [value, size])

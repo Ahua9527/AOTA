@@ -22,7 +22,7 @@ export function AppIcon({
   }, [showImg, product.icon_url, onLoad])
 
   return (
-    <div className={joinClasses('app-icon-shell', done && 'app-icon-shell--done', faded && 'app-icon-shell--faded')}>
+    <div className={joinClasses('app-icon-shell', faded && 'app-icon-shell--faded')}>
       <div className={joinClasses(className, showImg && `app-icon--img-${tone}`)}>
         {showImg ? (
           <img

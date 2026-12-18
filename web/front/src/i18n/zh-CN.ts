@@ -63,7 +63,7 @@ const zhCN = {
     installFor: '安装 {{platform}} 版',
     allPlatformsAria: '全平台下载列表',
     yourOS: '当前系统',
-    notarized: '· 已公证',
+    notarized: '已公证',
     probingShort: '测速中…',
     switchPublicShort: '切换公网',
     startedShort: '已开始',
