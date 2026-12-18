@@ -6,7 +6,7 @@ import { FeedbackProvider } from './components/Feedback'
 import { BrandMark, Icon, type IconName } from './components/Icon'
 import { AccountMenu, ProductIcon, RailPreferences, Tooltip } from './components/Primitives'
 import { AUTH_ERROR_EVENT, clearToken, getToken, listIOSDevices, listProducts, whoAmI } from './lib/api'
-import { glyphColor, joinClasses } from './lib/format'
+import { joinClasses } from './lib/format'
 import { navigate, parseRoute, useHashRoute } from './lib/router'
 import { DeviceSettingsPage, type DeviceSettingsView } from './pages/DeviceSettingsPage'
 import { LibraryPage } from './pages/LibraryPage'
@@ -30,6 +30,8 @@ export function App() {
   const [authed, setAuthed] = useState(() => Boolean(getToken()))
   const [notice, setNotice] = useState('')
   const [products, setProducts] = useState<ProductSummary[]>([])
+  const [productsLoaded, setProductsLoaded] = useState(false)
+  const [productsError, setProductsError] = useState('')
   const [loading, setLoading] = useState(false)
   const [isAdmin, setIsAdmin] = useState(false)
   const [whoName, setWhoName] = useState('')
@@ -42,8 +44,17 @@ export function App() {
   const reload = useCallback(async () => {
     if (!getToken()) return
     setLoading(true)
-    try { setProducts(await listProducts()) } finally { setLoading(false) }
-  }, [])
+    setProductsError('')
+    try {
+      const list = await listProducts()
+      setProducts(list)
+      setProductsLoaded(true)
+    } catch (err) {
+      setProductsError(err instanceof Error && err.message ? err.message : i18n.t('common.loadFailed'))
+    } finally {
+      setLoading(false)
+    }
+  }, [i18n])
 
   const refreshPendingDevices = useCallback(async () => {
     if (!getToken()) return
@@ -55,7 +66,7 @@ export function App() {
     }
   }, [])
 
-  useEffect(() => { if (authed) void reload().catch(() => undefined) }, [authed, reload])
+  useEffect(() => { if (authed) void reload() }, [authed, reload])
   useEffect(() => {
     if (!authed) return
     whoAmI()
@@ -72,6 +83,8 @@ export function App() {
     clearToken()
     setAuthed(false)
     setProducts([])
+    setProductsLoaded(false)
+    setProductsError('')
     setIsAdmin(false)
     setWhoName('')
     setPendingDevices(0)
@@ -151,7 +164,7 @@ export function App() {
         <aside className={joinClasses('rail', mobileNavOpen && 'rail--mobile-open')} aria-label={t('nav.mainAria')}>
           <div className="rail-top">
             <a className="brand-lockup" href="#/products">
-              <BrandMark size={22} />
+              <BrandMark size={24} />
               <span className="brand-name">AOTA</span>
             </a>
             <Tooltip content={sidebarCollapsed ? t('nav.expandSidebar') : t('nav.collapseSidebar')}>
@@ -176,7 +189,7 @@ export function App() {
               >
                 <Icon name="grid" size={16} className="rail-item-icon" />
                 <span className="rail-item-text">{t('nav.products')}</span>
-                <span className="rail-badge">{products.length}</span>
+                {productsLoaded ? <span className="rail-badge">{products.length}</span> : null}
               </a>
 
               {products.length > 0 ? (
@@ -190,14 +203,16 @@ export function App() {
                         className={joinClasses('rail-subitem', active && 'rail-subitem--active')}
                         title={p.name}
                       >
-                        <span className="rail-prod-dot" style={{ background: p.published ? '#13804b' : '#b8bac2' }} aria-hidden="true" />
+                        <span
+                          className={joinClasses('rail-prod-dot', p.published ? 'rail-prod-dot--live' : 'rail-prod-dot--muted')}
+                          aria-hidden="true"
+                        />
                         <ProductIcon
                           src={p.icon_url}
                           cacheKey={p.updated_at}
                           name={p.name}
                           alt=""
                           className="rail-prod-avatar"
-                          style={{ color: glyphColor(p.name) }}
                         />
                         <span className="rail-item-text">{p.name}</span>
                       </a>
@@ -253,7 +268,7 @@ export function App() {
                 onClick={() => setMobileNavOpen(true)}
                 aria-label={t('nav.openMenu')}
               >
-                <Icon name="sidebar" size={17} />
+                <Icon name="sidebar" size={16} />
               </button>
               {activeProduct ? (
                 <nav className="crumb" aria-label={t('nav.breadcrumbAria')}>
@@ -264,7 +279,7 @@ export function App() {
               ) : (
                 <div className="topbar-title-group">
                   <span className="topbar-title">{headerTitle}</span>
-                  {route.name === 'products' ? <span className="topbar-count">{products.length}</span> : null}
+                  {route.name === 'products' && productsLoaded ? <span className="topbar-count">{products.length}</span> : null}
                 </div>
               )}
             </div>
@@ -276,7 +291,7 @@ export function App() {
             </button>
 
             <div className="topbar-right">
-              <button type="button" className="btn btn--primary btn--sm cta-sheen" onClick={() => setCreatingProduct(true)}>
+              <button type="button" className="btn btn--primary btn--sm" onClick={() => setCreatingProduct(true)}>
                 <Icon name="plus" size={14} />
                 <span>{t('nav.newProduct')}</span>
               </button>
@@ -290,7 +305,7 @@ export function App() {
                   productID={route.id}
                   isAdmin={isAdmin}
                   onChanged={() => {
-                    void reload().catch(() => undefined)
+                    void reload()
                     if (isAdmin) void refreshPendingDevices()
                   }}
                 />
@@ -304,9 +319,12 @@ export function App() {
               ) : (
                 <LibraryPage
                   products={products}
+                  loaded={productsLoaded}
                   loading={loading}
+                  error={productsError}
                   isAdmin={isAdmin}
                   pendingDevices={pendingDevices}
+                  onRetry={() => void reload()}
                   onCreateProduct={() => setCreatingProduct(true)}
                 />
               )}

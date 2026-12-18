@@ -121,41 +121,41 @@ export function SigningPanel() {
       ) : null}
 
       <div className="callout callout--info">
-        <Icon name="shield" size={15} />
+        <Icon name="shield" size={16} />
         <span>{t('signing.teamBanner')}</span>
       </div>
 
       <div className="bento-2">
-        {cards.map(([kind, st], idx) => {
+        {cards.map(([kind, st]) => {
           const configured = kind === 'ios' ? team.has(IOS_P12) || team.has(IOS_PEM) : team.has(MAC_P12) || team.has(MAC_PASSWORD)
           const meta = identities[kind]
           return (
-            <SpecularCard as="section" className="panel-card stagger-item" style={{ '--i': idx } as React.CSSProperties} key={kind}>
+            <SpecularCard as="section" className="panel-card" key={kind}>
               <div className="panel-head">
                 <div>
                   <span className="mini-tag">{meta.badge}</span>
-                  <h2 className="panel-title" style={{ marginTop: 8 }}>{meta.title}</h2>
+                  <h2 className="panel-title signing-card-title">{meta.title}</h2>
                 </div>
-                <StatusPill tone={st.tone} label={st.text} beacon={st.tone === 'ready'} />
+                <StatusPill tone={st.tone} label={st.text} />
               </div>
 
               <p className="panel-desc">{meta.hint}</p>
               {st.at ? <p className="hint-line tabular">{updatedAt(st.at)}</p> : null}
 
-              <div className="row-actions" style={{ marginTop: 'auto', paddingTop: 8 }}>
+              <div className="row-actions signing-card-actions">
                 {configured ? (
-                  <button type="button" className="btn btn--soft btn--sm btn--danger-text" disabled={busy} onClick={() => void remove(kind)}>
+                  <button type="button" className="btn btn--ghost btn--sm btn--danger-text" disabled={busy} onClick={() => void remove(kind)}>
                     <Icon name="trash" size={14} />
                     <span>{t('signing.deleteCertBtn')}</span>
                   </button>
                 ) : (
                   <>
-                    <button type="button" className="btn btn--primary btn--sm cta-sheen" disabled={busy || !keyOK} onClick={() => setUploading(kind)}>
+                    <button type="button" className="btn btn--primary btn--sm" disabled={busy || !keyOK} onClick={() => setUploading(kind)}>
                       <Icon name="upload" size={14} />
                       <span>{t('signing.uploadP12Btn')}</span>
                     </button>
                     {kind === 'ios' ? (
-                      <button type="button" className="btn btn--soft btn--sm" disabled={busy || !keyOK} onClick={() => void requestCertificate()}>
+                      <button type="button" className="btn btn--outline btn--sm" disabled={busy || !keyOK} onClick={() => void requestCertificate()}>
                         <Icon name="sparkles" size={14} />
                         <span>{t('signing.requestAppleBtn')}</span>
                       </button>
@@ -221,8 +221,8 @@ function UploadIdentityModal({
         </Field>
         {error ? <p className="form-error" role="alert">{error}</p> : null}
         <div className="modal-actions">
-          <button type="button" className="btn btn--soft" disabled={busy} onClick={onClose}>{t('common.cancel')}</button>
-          <button type="submit" className="btn btn--primary cta-sheen" disabled={busy}>{busy ? t('common.saving') : t('signing.encryptSave')}</button>
+          <button type="button" className="btn btn--outline btn--sm" disabled={busy} onClick={onClose}>{t('common.cancel')}</button>
+          <button type="submit" className="btn btn--primary btn--sm" disabled={busy}>{busy ? t('common.saving') : t('signing.encryptSave')}</button>
         </div>
       </form>
     </Modal>
@@ -321,13 +321,13 @@ export function SigningModal({
       ) : (
         <form className="form-stack" onSubmit={save}>
           <div className="signing-status-banner">
-            <StatusPill tone={enabled ? 'ready' : 'muted'} label={enabled ? (isDefault ? t('signing.statusDefaultOn') : t('signing.statusOn')) : t('signing.statusOff')} beacon={Boolean(enabled)} />
+            <StatusPill tone={enabled ? 'ready' : 'muted'} label={enabled ? (isDefault ? t('signing.statusDefaultOn') : t('signing.statusOn')) : t('signing.statusOff')} />
             <span className="hint-line">
               {isDefault ? t('signing.defaultOnDesc') : t('signing.manualDesc')}
             </span>
           </div>
 
-          {!keyOK ? <div className="callout callout--warn"><Icon name="alert" size={15} /><span>{t('signing.keyHelp')}</span></div> : null}
+          {!keyOK ? <div className="callout callout--warn"><Icon name="alert" size={16} /><span>{t('signing.keyHelp')}</span></div> : null}
 
           {platform === 'ios' ? (
             <>
@@ -337,7 +337,7 @@ export function SigningModal({
               <p className="hint-line">{t('signing.iosBundleHint')}</p>
               {!hasIOSIdentity(team) ? (
                 <div className="callout callout--warn">
-                  <Icon name="alert" size={15} />
+                  <Icon name="alert" size={16} />
                   <span>{t('signing.iosNoCertPrefix')}<a href="#/signing">{t('signing.iosNoCertLink')}</a>{t('signing.iosNoCertSuffix')}</span>
                 </div>
               ) : null}
@@ -381,7 +381,7 @@ export function SigningModal({
               <p className="hint-line">{t('signing.macModalHint')}</p>
               {!hasMacIdentity(team) ? (
                 <div className="callout callout--warn">
-                  <Icon name="alert" size={15} />
+                  <Icon name="alert" size={16} />
                   <span>{t('signing.macNoCertPrefix')}<a href="#/signing">{t('signing.iosNoCertLink')}</a>{t('signing.iosNoCertSuffix')}</span>
                 </div>
               ) : null}
@@ -390,9 +390,9 @@ export function SigningModal({
 
           {error ? <p className="form-error" role="alert">{error}</p> : null}
           <div className="modal-actions">
-            {enabled ? <button type="button" className="btn btn--soft btn--danger-text" disabled={busy} onClick={() => void disable()}>{t('signing.disableConfirm')}</button> : null}
-            <button type="button" className="btn btn--soft" disabled={busy} onClick={onClose}>{t('common.cancel')}</button>
-            <button type="submit" className="btn btn--primary cta-sheen" disabled={busy || !keyOK}>{busy ? t('common.saving') : enabled ? t('signing.saveSettingsBtn') : t('signing.saveAndEnableBtn')}</button>
+            {enabled ? <button type="button" className="btn btn--ghost btn--sm btn--danger-text" disabled={busy} onClick={() => void disable()}>{t('signing.disableConfirm')}</button> : null}
+            <button type="button" className="btn btn--outline btn--sm" disabled={busy} onClick={onClose}>{t('common.cancel')}</button>
+            <button type="submit" className="btn btn--primary btn--sm" disabled={busy || !keyOK}>{busy ? t('common.saving') : enabled ? t('signing.saveSettingsBtn') : t('signing.saveAndEnableBtn')}</button>
           </div>
         </form>
       )}

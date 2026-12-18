@@ -2,14 +2,13 @@ import i18n from '../i18n'
 import type { Platform, ProvisioningProfile } from '../types'
 
 const PLATFORMS: Record<Platform, string> = { ios: 'iOS', android: 'Android', macos: 'macOS', windows: 'Windows', linux: 'Linux' }
-const GLYPHS = ['#3895ff', '#3dd68c', '#ff8a3d', '#c792ff', '#d6d9e0', '#ffb84d']
 const pad = (n: number) => String(n).padStart(2, '0')
 const parseDate = (v?: string) => { if (!v) return null; const d = new Date(v); return Number.isNaN(d.getTime()) ? null : d }
 
 export const platformLabel = (p: string) => PLATFORMS[p as Platform] || p
 
 // iOS builds report which devices they support; older builds without it are shown as iOS.
-export const iosPlatformLabel = (family?: string) => (family === 'ipad' ? 'iPadOS' : family === 'iphone,ipad' ? 'iOS · iPadOS' : 'iOS')
+export const iosPlatformLabel = (family?: string) => (family === 'ipad' ? 'iPadOS' : family === 'iphone,ipad' ? 'iOS / iPadOS' : 'iOS')
 
 // A parsed APK reports its minSdk API level as "Android 26"; people know the version, "Android 8.0".
 const ANDROID_VERSIONS: Record<string, string> = {
@@ -47,7 +46,7 @@ export function formatDurationMs(ms?: number): string {
 export const joinClasses = (...parts: Array<string | false | null | undefined>) => parts.filter(Boolean).join(' ')
 export const slugify = (v: string) => v.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
 export const firstLine = (v?: string) => v?.split(/\r?\n/).map((s) => s.replace(/^\s*[-*•]\s*/, '').trim()).find(Boolean) || ''
-export const releaseLabel = (v?: string, b?: number) => (!v ? '' : b ? `${v} · Build ${b}` : v)
+export const releaseLabel = (v?: string, b?: number) => (!v ? '' : b ? `${v} (Build ${b})` : v)
 export const formatShortDate = (v?: string) => { const d = parseDate(v); return d ? `${pad(d.getMonth() + 1)}-${pad(d.getDate())}` : '' }
 export const formatDateTime = (v?: string) => { const d = parseDate(v); return d ? `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}` : '' }
 export const isProfileExpired = (p?: ProvisioningProfile) => { if (!p?.expiration_date) return false; const t = new Date(p.expiration_date).getTime(); return Number.isFinite(t) && t < Date.now() }
@@ -77,10 +76,4 @@ export function relativeDate(v?: string): string {
   if (days === 1) return i18n.t('common.yesterday')
   if (days < 7) return i18n.t('common.daysAgo', { count: days })
   return formatShortDate(v)
-}
-
-export function glyphColor(v: string): string {
-  let h = 0
-  for (let i = 0; i < v.length; i++) h = (h * 31 + v.charCodeAt(i)) >>> 0
-  return GLYPHS[h % GLYPHS.length]
 }

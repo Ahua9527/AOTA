@@ -3,19 +3,22 @@ import { useTranslation } from 'react-i18next'
 import { Modal, useFeedback } from '../components/Feedback'
 import { Icon, PlatformIcon } from '../components/Icon'
 import { CopyButton, EmptyState, ProductIcon, QrCodeImage, SegmentedControl, SpecularCard, StatusPill, Tooltip } from '../components/Primitives'
-import { glyphColor, iosPlatformLabel, joinClasses, platformLabel, relativeDate } from '../lib/format'
+import { iosPlatformLabel, joinClasses, platformLabel, relativeDate } from '../lib/format'
 import { navigate } from '../lib/router'
 import type { AccessMode, ProductSummary } from '../types'
 
 type Filter = 'all' | 'published' | 'draft'
 
 export function LibraryPage({
-  products, loading, isAdmin, pendingDevices, onCreateProduct,
+  products, loaded, loading, error, isAdmin, pendingDevices, onRetry, onCreateProduct,
 }: {
   products: ProductSummary[]
+  loaded: boolean
   loading: boolean
+  error: string
   isAdmin: boolean
   pendingDevices: number
+  onRetry: () => void
   onCreateProduct: () => void
 }) {
   const { t } = useTranslation()
@@ -29,6 +32,8 @@ export function LibraryPage({
     password: t('library.accessPassword'),
     link: t('library.accessLink'),
   }
+
+  const loadFailed = Boolean(error) && !loaded
 
   const stats = useMemo(() => {
     const published = products.filter((p) => p.published).length
@@ -56,47 +61,53 @@ export function LibraryPage({
       </header>
 
       <section className="kpi-grid" aria-label={t('library.kpiAria')}>
-        <SpecularCard className="kpi-card stagger-item" style={{ '--i': 0 } as React.CSSProperties}>
+        <SpecularCard className="kpi-card">
           <div className="kpi-top">
             <span className="kpi-label">{t('library.kpiTotal')}</span>
-            <Icon name="box" size={15} className="kpi-icon" />
+            <Icon name="box" size={16} className="kpi-icon" />
           </div>
-          <div className="kpi-value">{stats.total}</div>
-          <div className="kpi-sub">{t('library.kpiVariants', { count: stats.variants })}</div>
+          <div className="kpi-value">{loadFailed ? '—' : stats.total}</div>
+          <div className="kpi-sub">{loadFailed ? t('library.loadFailedSub') : t('library.kpiVariants', { count: stats.variants })}</div>
         </SpecularCard>
 
-        <SpecularCard className="kpi-card stagger-item" style={{ '--i': 1 } as React.CSSProperties}>
+        <SpecularCard className="kpi-card">
           <div className="kpi-top">
             <span className="kpi-label">{t('library.kpiPublished')}</span>
-            <StatusPill tone={stats.published > 0 ? 'ready' : 'muted'} label={stats.published > 0 ? t('library.kpiOnline') : t('library.kpiPendingPublish')} beacon={stats.published > 0} />
+            {loadFailed ? (
+              <Icon name="globe" size={16} className="kpi-icon" />
+            ) : (
+              <StatusPill tone={stats.published > 0 ? 'ready' : 'muted'} label={stats.published > 0 ? t('library.kpiOnline') : t('library.kpiPendingPublish')} />
+            )}
           </div>
-          <div className="kpi-value">{stats.published}</div>
-          <div className="kpi-sub">{t('library.kpiDraftCount', { count: stats.draft })}</div>
+          <div className="kpi-value">{loadFailed ? '—' : stats.published}</div>
+          <div className="kpi-sub">{loadFailed ? t('library.loadFailedSub') : t('library.kpiDraftCount', { count: stats.draft })}</div>
         </SpecularCard>
 
-        <SpecularCard className="kpi-card stagger-item" style={{ '--i': 2 } as React.CSSProperties}>
+        <SpecularCard className="kpi-card">
           <div className="kpi-top">
             <span className="kpi-label">{t('library.kpiDownloads')}</span>
-            <Icon name="download" size={15} className="kpi-icon" />
+            <Icon name="download" size={16} className="kpi-icon" />
           </div>
-          <div className="kpi-value">{stats.downloads.toLocaleString()}</div>
-          <div className="kpi-sub">{t('library.kpiDownloadsSub')}</div>
+          <div className="kpi-value">{loadFailed ? '—' : stats.downloads.toLocaleString()}</div>
+          <div className="kpi-sub">{loadFailed ? t('library.loadFailedSub') : t('library.kpiDownloadsSub')}</div>
         </SpecularCard>
 
         {isAdmin ? (
-          <button type="button" className="kpi-card kpi-card--interactive specular-surface stagger-item" style={{ '--i': 3 } as React.CSSProperties} onClick={() => navigate('/devices')}>
+          <button type="button" className="kpi-card kpi-card--interactive" onClick={() => navigate('/devices')}>
             <div className="kpi-top">
               <span className="kpi-label">{t('library.kpiPendingDevices')}</span>
-              {pendingDevices > 0 ? <StatusPill tone="warn" label={t('library.kpiActionNeeded')} beacon /> : <Icon name="smartphone" size={15} className="kpi-icon" />}
+              {pendingDevices > 0 ? <StatusPill tone="warn" label={t('library.kpiActionNeeded')} /> : <Icon name="smartphone" size={16} className="kpi-icon" />}
             </div>
             <div className="kpi-value">{pendingDevices}</div>
-            <div className="kpi-sub">{pendingDevices > 0 ? t('library.kpiGoDevices') : t('library.kpiAllSynced')}</div>
+            <div className={joinClasses('kpi-sub', pendingDevices > 0 && 'kpi-sub--action')}>
+              {pendingDevices > 0 ? t('library.kpiGoDevices') : t('library.kpiAllSynced')}
+            </div>
           </button>
         ) : (
-          <SpecularCard className="kpi-card stagger-item" style={{ '--i': 3 } as React.CSSProperties}>
+          <SpecularCard className="kpi-card">
             <div className="kpi-top">
               <span className="kpi-label">{t('library.kpiPermission')}</span>
-              <Icon name="key" size={15} className="kpi-icon" />
+              <Icon name="key" size={16} className="kpi-icon" />
             </div>
             <div className="kpi-value kpi-value--text">{t('library.kpiMember')}</div>
             <div className="kpi-sub">{t('library.kpiMemberSub')}</div>
@@ -106,7 +117,7 @@ export function LibraryPage({
 
       <div className="toolbar toolbar--spread">
         <div className="search-wrap">
-          <Icon name="search" size={15} className="search-icon" />
+          <Icon name="search" size={14} className="search-icon" />
           <input
             className="input input--search"
             type="search"
@@ -121,41 +132,53 @@ export function LibraryPage({
           value={filter}
           onChange={setFilter}
           options={[
-            { value: 'all', label: t('common.all'), count: stats.total },
-            { value: 'published', label: t('library.filterPublished'), count: stats.published },
-            { value: 'draft', label: t('library.filterDraft'), count: stats.draft },
+            { value: 'all', label: t('common.all'), count: loadFailed ? undefined : stats.total },
+            { value: 'published', label: t('library.filterPublished'), count: loadFailed ? undefined : stats.published },
+            { value: 'draft', label: t('library.filterDraft'), count: loadFailed ? undefined : stats.draft },
           ]}
         />
       </div>
 
-      {loading && products.length === 0 ? (
+      {error ? (
+        <div className="callout callout--danger callout--compact callout--action" role="alert">
+          <span className="callout-main">
+            <Icon name="alert" size={16} />
+            <span>{t('library.loadFailedBanner', { error })}</span>
+          </span>
+          <button type="button" className="btn btn--soft btn--sm" onClick={onRetry} disabled={loading}>
+            {loading ? t('common.loading') : t('library.reload')}
+          </button>
+        </div>
+      ) : null}
+
+      {(loading || (!loaded && !error)) && products.length === 0 ? (
         <div className="prod-grid">
           {[0, 1, 2].map((i) => <div key={i} className="skeleton-card" />)}
         </div>
-      ) : filtered.length === 0 ? (
+      ) : error && products.length === 0 ? null : filtered.length === 0 ? (
         <EmptyState
           icon="box"
           title={products.length === 0 ? t('library.emptyTitle') : t('library.emptyMatchTitle')}
           description={products.length === 0 ? t('library.emptyDesc') : t('library.emptyMatchDesc')}
           action={products.length === 0 ? (
-            <button type="button" className="btn btn--primary cta-sheen" onClick={onCreateProduct}>
-              <Icon name="plus" size={15} />
+            <button type="button" className="btn btn--primary" onClick={onCreateProduct}>
+              <Icon name="plus" size={14} />
               <span>{t('library.createFirst')}</span>
             </button>
           ) : (
-            <button type="button" className="btn btn--soft" onClick={() => { setQuery(''); setFilter('all') }}>{t('common.resetFilters')}</button>
+            <button type="button" className="btn btn--soft btn--sm" onClick={() => { setQuery(''); setFilter('all') }}>{t('common.resetFilters')}</button>
           )}
         />
       ) : (
         <div className="prod-grid">
-          {filtered.map((p, idx) => {
+          {filtered.map((p) => {
             const installUrl = `${window.location.origin}/products/${p.slug}`
             const accessText = p.access_mode ? accessBadge[p.access_mode] : ''
             return (
-              <SpecularCard as="article" className="prod-card stagger-item" style={{ '--i': Math.min(idx, 7) } as React.CSSProperties} key={p.id}>
+              <SpecularCard as="article" className="prod-card" key={p.id}>
                 <div className="prod-card-head">
                   <a className="prod-identity" href={`#/products/${p.id}`}>
-                    <ProductIcon src={p.icon_url} cacheKey={p.updated_at} name={p.name} className="prod-icon" style={{ color: glyphColor(p.name) }} />
+                    <ProductIcon src={p.icon_url} cacheKey={p.updated_at} name={p.name} className="prod-icon" />
                     <span className="prod-names">
                       <span className="prod-name">{p.name}</span>
                     </span>
@@ -168,13 +191,13 @@ export function LibraryPage({
                 <div className="prod-tags">
                   {p.platforms?.length ? p.platforms.map((pl) => (
                     <span className="plat-chip" key={pl}>
-                      <PlatformIcon platform={pl} size={13} />
+                      <PlatformIcon platform={pl} size={14} />
                       <span>{pl === 'ios' ? iosPlatformLabel(p.ios_device_family) : platformLabel(pl)}</span>
                     </span>
                   )) : <span className="plat-chip plat-chip--muted">{t('library.addPlatformTag')}</span>}
                   {accessText ? (
                     <span className="plat-chip plat-chip--lock">
-                      <Icon name="lock" size={12} />
+                      <Icon name="lock" size={14} />
                       <span>{accessText}</span>
                     </span>
                   ) : null}
@@ -190,7 +213,8 @@ export function LibraryPage({
                     ) : <span className="muted-text">{t('library.noReleaseYet')}</span>}
                   </span>
                   <span className="prod-dim">
-                    {t('library.downloadsSuffix', { count: (p.downloads || 0).toLocaleString() as unknown as number })} · {relativeDate(p.latest_release_at || p.updated_at) || '—'}
+                    <span>{t('library.downloadsSuffix', { count: (p.downloads || 0).toLocaleString() as unknown as number })}</span>
+                    <span>{relativeDate(p.latest_release_at || p.updated_at) || '—'}</span>
                   </span>
                 </div>
 

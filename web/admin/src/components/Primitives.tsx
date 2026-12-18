@@ -1,6 +1,6 @@
 import {
   useCallback, useEffect, useLayoutEffect, useRef, useState,
-  type CSSProperties, type PointerEvent, type ReactNode,
+  type CSSProperties, type ReactNode,
 } from 'react'
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
 import * as SelectPrimitive from '@radix-ui/react-select'
@@ -172,7 +172,7 @@ export function LanguageMenu({ compact = false }: { compact?: boolean }) {
       <DropdownMenu.Trigger asChild>
         <button
           type="button"
-          className={joinClasses('btn btn--soft btn--sm lang-btn', compact && 'lang-btn--compact')}
+          className={joinClasses('ctrl-btn', compact && 'ctrl-btn--compact')}
           aria-label={t('common.language')}
         >
           <Icon name="globe" size={14} />
@@ -211,7 +211,7 @@ export function ThemeMenu({ compact = false }: { compact?: boolean }) {
       <DropdownMenu.Trigger asChild>
         <button
           type="button"
-          className={joinClasses('btn btn--soft btn--sm lang-btn', compact && 'lang-btn--compact')}
+          className={joinClasses('ctrl-btn ctrl-btn--icon', compact && 'ctrl-btn--compact')}
           aria-label={t('common.appearance')}
         >
           <Icon name={resolved === 'dark' ? 'moon' : 'sun'} size={14} />
@@ -320,7 +320,7 @@ export function RailPreferences() {
             aria-label={`${t('common.appearance')}: ${activeTheme.label}`}
             onClick={cycleTheme}
           >
-            <Icon name={activeTheme.icon} size={15} />
+            <Icon name={activeTheme.icon} size={14} />
           </button>
         </Tooltip>
         <Tooltip content={currentLocale === 'en' ? t('common.langEn') : t('common.langZh')} side="right">
@@ -414,7 +414,7 @@ export function ClickToCopyUrl({
       >
         <code className="url-code-btn-text">{value}</code>
         <span className="url-code-btn-badge">
-          {copied ? <CheckDrawIcon size={13} /> : <Icon name="copy" size={13} />}
+          {copied ? <CheckDrawIcon size={14} /> : <Icon name="copy" size={14} />}
           <span>{copied ? t('common.copied') : t('common.copy')}</span>
         </span>
       </button>
@@ -525,14 +525,14 @@ export function CopyButton({
       className={joinClasses('btn', `btn--${variant}`, `btn--${size}`, 'copy-morph', copied && 'copy-morph--done', className)}
     >
       <span className="copy-morph-inner">
-        {copied ? <CheckDrawIcon size={size === 'xs' ? 13 : 14} /> : <Icon name={icon} size={size === 'xs' ? 13 : 14} />}
+        {copied ? <CheckDrawIcon size={14} /> : <Icon name={icon} size={14} />}
         <span>{copied ? doneText : idleText}</span>
       </span>
     </button>
   )
 }
 
-/** Pointer-tracking subtle optical specular card. */
+/** Clean surface card wrapper (pointer-tracking spotlight removed per design system). */
 export function SpecularCard({
   children, className, style, as = 'div',
 }: {
@@ -541,29 +541,9 @@ export function SpecularCard({
   style?: CSSProperties
   as?: 'div' | 'article' | 'section'
 }) {
-  const ref = useRef<HTMLElement>(null)
-
-  const onMove = (e: PointerEvent<HTMLElement>) => {
-    const el = ref.current
-    if (!el) return
-    const rect = el.getBoundingClientRect()
-    el.style.setProperty('--mx', `${e.clientX - rect.left}px`)
-    el.style.setProperty('--my', `${e.clientY - rect.top}px`)
-    el.style.setProperty('--spot-opacity', '1')
-  }
-  const onLeave = () => {
-    ref.current?.style.setProperty('--spot-opacity', '0')
-  }
-
   const Tag = as
   return (
-    <Tag
-      ref={ref as never}
-      className={joinClasses('specular-surface', className)}
-      style={style}
-      onPointerMove={onMove}
-      onPointerLeave={onLeave}
-    >
+    <Tag className={className} style={style}>
       {children}
     </Tag>
   )
@@ -625,7 +605,7 @@ export function QrCodeImage({ value, size = 148, alt }: { value: string; size?: 
   useEffect(() => {
     let cancelled = false
     if (!value) { setUrl(''); return }
-    QRCode.toDataURL(value, { width: size * 2, margin: 1, errorCorrectionLevel: 'M', color: { dark: '#111111', light: '#ffffff' } })
+    QRCode.toDataURL(value, { width: size * 2, margin: 1, errorCorrectionLevel: 'M', color: { dark: '#111318', light: '#ffffff' } })
       .then((u) => { if (!cancelled) setUrl(u) })
       .catch(() => { if (!cancelled) setUrl('') })
     return () => { cancelled = true }
@@ -640,16 +620,19 @@ export function QrCodeImage({ value, size = 148, alt }: { value: string; size?: 
 
 /** Clean empty state surface. */
 export function EmptyState({
-  icon, title, description, action,
+  icon, title, description, action, tone = 'default',
 }: {
   icon: IconName
   title: string
   description?: string
   action?: ReactNode
+  tone?: 'default' | 'danger'
 }) {
   return (
     <div className="empty-state">
-      <span className="empty-state-icon"><Icon name={icon} size={22} /></span>
+      <span className={joinClasses('empty-state-icon', tone === 'danger' && 'empty-state-icon--danger')}>
+        <Icon name={icon} size={20} />
+      </span>
       <h3 className="empty-state-title">{title}</h3>
       {description ? <p className="empty-state-desc">{description}</p> : null}
       {action ? <div className="empty-state-action">{action}</div> : null}

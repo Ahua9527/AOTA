@@ -13,7 +13,7 @@ export interface TraceTarget {
   title?: string
 }
 
-function summarizeExtra(ev: TelemetryTraceEvent): string {
+function summarizeExtra(ev: TelemetryTraceEvent): string[] {
   const parts: string[] = []
   if (ev.release_label) parts.push(ev.release_label)
   if (ev.extra) {
@@ -36,7 +36,7 @@ function summarizeExtra(ev: TelemetryTraceEvent): string {
       parts.push(ev.extra)
     }
   }
-  return parts.join(' · ')
+  return parts
 }
 
 function badgeTone(ev: TelemetryTraceEvent): string {
@@ -155,7 +155,11 @@ export function TelemetryTraceModal({ target, onClose }: { target: TraceTarget |
                         {i > 0 ? ` (+${formatDurationMs(delta)})` : ''}
                       </span>
                     </div>
-                    {detail ? <p className="trace-detail">{detail}</p> : null}
+                    {detail.length > 0 ? (
+                      <div className="trace-detail">
+                        {detail.map((part, idx) => <span key={idx}>{part}</span>)}
+                      </div>
+                    ) : null}
                   </div>
                 </div>
               )

@@ -60,7 +60,7 @@ export function TelemetryPanel({
       { value: '', label: t('records.allVariants') },
       ...filtered.map((v) => ({
         value: v.id,
-        label: `${v.product_name} · ${[platformLabel(v.platform), v.arch].filter(Boolean).join(' ')}`,
+        label: `${v.product_name} (${[platformLabel(v.platform), v.arch].filter(Boolean).join(' ')})`,
       })),
     ]
   }, [variants, productID, t])
@@ -101,7 +101,7 @@ export function TelemetryPanel({
     if (!cfg) return '—'
     if (cfg.storage_type === 's3') {
       const base = cfg.private_s3 ? t('telemetry.topologyStorageS3Private') : t('telemetry.topologyStorageS3Public')
-      return cfg.s3_bucket ? `${base} · ${cfg.s3_bucket}` : base
+      return cfg.s3_bucket ? `${base} (${cfg.s3_bucket})` : base
     }
     return t('telemetry.topologyStorageLocal')
   })()
@@ -224,7 +224,7 @@ export function TelemetryPanel({
             <SpecularCard className="kpi-card">
               <div className="kpi-top">
                 <span className="kpi-label">{t('telemetry.kpiSessions')}</span>
-                <Icon name="eye" size={15} className="kpi-icon" />
+                <Icon name="eye" size={16} className="kpi-icon" />
               </div>
               <div className="kpi-value tabular">{data.window.total_sessions.toLocaleString()}</div>
               <div className="kpi-sub">{t('telemetry.kpiSessionsSub', { events: data.window.total_events.toLocaleString() })}</div>
@@ -232,7 +232,7 @@ export function TelemetryPanel({
             <SpecularCard className="kpi-card">
               <div className="kpi-top">
                 <span className="kpi-label">{t('telemetry.kpiEnrollRate')}</span>
-                <Icon name="smartphone" size={15} className="kpi-icon" />
+                <Icon name="smartphone" size={16} className="kpi-icon" />
               </div>
               <div className="kpi-value tabular">{enrollStart > 0 ? `${enrollRate}%` : '—'}</div>
               <div className="kpi-sub">{t('telemetry.kpiEnrollSub', { bound: udidBound, start: enrollStart })}</div>
@@ -240,7 +240,7 @@ export function TelemetryPanel({
             <SpecularCard className="kpi-card">
               <div className="kpi-top">
                 <span className="kpi-label">{t('telemetry.kpiDownloadRate')}</span>
-                <Icon name="download" size={15} className="kpi-icon" />
+                <Icon name="download" size={16} className="kpi-icon" />
               </div>
               <div className="kpi-value tabular">{visitSessions > 0 ? `${dlRate}%` : '—'}</div>
               <div className="kpi-sub">{t('telemetry.kpiDownloadSub', { dl: dlSessions, visit: visitSessions })}</div>
@@ -248,7 +248,7 @@ export function TelemetryPanel({
             <SpecularCard className="kpi-card">
               <div className="kpi-top">
                 <span className="kpi-label">{t('telemetry.kpiIssues')}</span>
-                <Icon name="alert" size={15} className={joinClasses('kpi-icon', (feedbackTotal + failureTotal) > 0 && 'text-danger')} />
+                <Icon name="alert" size={16} className={joinClasses('kpi-icon', (feedbackTotal + failureTotal) > 0 && 'text-danger')} />
               </div>
               <div className={joinClasses('kpi-value tabular', (feedbackTotal + failureTotal) > 0 && 'text-danger')}>
                 {(feedbackTotal + failureTotal).toLocaleString()}
@@ -287,7 +287,7 @@ export function TelemetryPanel({
                       </span>
                     </div>
                     <div className="funnel-bar-track">
-                      <div className="funnel-bar-fill" style={{ width: `${widthPct}%` }} />
+                      <div className={joinClasses('funnel-bar-fill', step.key === 'download_start' && 'funnel-bar-fill--ready')} style={{ width: `${widthPct}%` }} />
                     </div>
                   </div>
                 )
@@ -443,7 +443,7 @@ export function TelemetryPanel({
                               <span className="mini-tag tabular">
                                 {t('telemetry.uploadSyncMedian', { dur: formatDurationMs(delivery.uploads.s3_sync_latency.median_ms) })}
                                 {delivery.uploads.s3_sync_speed && delivery.uploads.s3_sync_speed.samples > 0
-                                  ? ` · ${formatSpeedBps(delivery.uploads.s3_sync_speed.median_bps)}`
+                                  ? ` (${formatSpeedBps(delivery.uploads.s3_sync_speed.median_bps)})`
                                   : ''}
                               </span>
                             ) : null}
@@ -500,7 +500,7 @@ export function TelemetryPanel({
                             <div className="topology-pills">
                               {delivery.uploads.by_source.map((b) => (
                                 <span key={`up-src-${b.code}`} className="mini-tag tabular">
-                                  {dictLabel('uploadSource', b.code)} · {b.count}
+                                  {dictLabel('uploadSource', b.code)} {b.count}
                                 </span>
                               ))}
                             </div>
@@ -553,7 +553,7 @@ export function TelemetryPanel({
                       <h3 className="delivery-subcard-title">{t('telemetry.recentUploadsTitle')}</h3>
                       <span className="muted-text tabular">{delivery.uploads.recent.length}</span>
                     </div>
-                    <div className="surface-list surface-list--embedded">
+                    <div className="surface-list surface-list--embedded table-scroll-wrap">
                       <div className="upload-delivery-head">
                         <span>{t('telemetry.colTarget')}</span>
                         <span>{t('telemetry.colUploadVia')}</span>
@@ -572,10 +572,9 @@ export function TelemetryPanel({
                                 <span className="data-row-title">{u.product_name || u.product_id || u.release_id}</span>
                                 {u.platform ? <span className="mini-tag">{platformLabel(u.platform)}</span> : null}
                               </div>
-                              <span className="muted-text tabular">
-                                {u.version ? `v${u.version}` : u.release_id}
-                                {u.build ? ` (${u.build})` : ''}
-                                {u.size_bytes ? ` · ${formatBytes(u.size_bytes)}` : ''}
+                              <span className="muted-text tabular upload-delivery-sub">
+                                <span>{u.version ? `v${u.version}` : u.release_id}{u.build ? ` (${u.build})` : ''}</span>
+                                {u.size_bytes ? <span>{formatBytes(u.size_bytes)}</span> : null}
                               </span>
                             </div>
                             <div className="upload-delivery-cell">
@@ -599,9 +598,9 @@ export function TelemetryPanel({
                                 {dictLabel('storageState', u.storage_state)}
                               </span>
                               {u.s3_synced && u.s3_sync_ms ? (
-                                <span className="muted-text tabular">
-                                  {t('telemetry.syncedTag', { dur: formatDurationMs(u.s3_sync_ms) })}
-                                  {u.s3_sync_speed_bps ? ` · ${formatSpeedBps(u.s3_sync_speed_bps)}` : ''}
+                                <span className="muted-text tabular upload-delivery-sub">
+                                  <span>{t('telemetry.syncedTag', { dur: formatDurationMs(u.s3_sync_ms) })}</span>
+                                  {u.s3_sync_speed_bps ? <span>{formatSpeedBps(u.s3_sync_speed_bps)}</span> : null}
                                 </span>
                               ) : null}
                             </div>
@@ -660,10 +659,10 @@ export function TelemetryPanel({
                         {s.model_name && s.device_name ? <span className="mini-tag">{s.model_name}</span> : null}
                         {s.os_version ? <span className="mini-tag">iOS {s.os_version}</span> : null}
                       </div>
-                      <span className="muted-text tabular">
-                        {s.product_name || s.product_id || '—'}
-                        {s.platform ? ` · ${platformLabel(s.platform)}` : ''}
-                        {s.retry_count > 0 ? ` · ${t('telemetry.retryTag', { count: s.retry_count })}` : ''}
+                      <span className="muted-text tabular journey-meta">
+                        <span>{s.product_name || s.product_id || '—'}</span>
+                        {s.platform ? <span>{platformLabel(s.platform)}</span> : null}
+                        {s.retry_count > 0 ? <span>{t('telemetry.retryTag', { count: s.retry_count })}</span> : null}
                       </span>
                     </div>
                     <div className="journey-stage">
@@ -684,7 +683,7 @@ export function TelemetryPanel({
                       {(s.session_id || s.device_id) ? (
                         <button
                           type="button"
-                          className="btn btn--soft btn--xs"
+                          className="btn btn--outline btn--xs"
                           onClick={() => onOpenTrace({
                             sessionID: s.session_id,
                             deviceID: s.device_id,
