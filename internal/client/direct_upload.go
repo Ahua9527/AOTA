@@ -70,6 +70,9 @@ func (c *Client) directUpload(ctx context.Context, req UploadRequest) (*UploadRe
 		"variant_id": req.VariantID, "file_name": filepath.Base(req.FilePath), "size": st.Size(), "smart": req.Smart,
 		"version": req.Version, "build": req.Build, "channel": req.Channel, "min_os": req.MinOS, "changelog": req.Changelog,
 	}
+	if req.SparkleEdSignature != "" {
+		body["sparkle_ed_signature"] = req.SparkleEdSignature
+	}
 	if req.UpdateIcon {
 		body["update_icon"] = true
 	}

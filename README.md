@@ -50,9 +50,24 @@
 | **Publishing** | Web upload with upload tokens | Standalone `aota` CLI (`aota release publish --json`), direct multipart S3 uploads, crash-safe idempotent upload receipts (`--idempotency-key`), and LAN-first publishing through the office cache |
 | **AI Agents & Automation** | — | One-shot Agent onboarding (`install.sh` / `install.ps1` + Skill), remote Streamable HTTP MCP (`/mcp` with `aota_*` tools and `aota://skill`), automatic upload/publish/product issue detection with user-confirmed GitHub issue reporting (`aota issue` / `aota_report_issue`), and machine-readable `aota schema` |
 | **Access & Permissions** | Global admin and upload tokens | Admin tokens plus per-person tokens (`ffp_...`) scoped to assigned/created products across Web, CLI, REST, and MCP, plus password-protected and expiring share-link install pages |
-| **Signing & Auto iOS Re-signing** | Manual signing before upload | Server-side iOS Ad Hoc signing, Android APK signing, macOS signing & Apple notarization, plus automatic background iOS re-signing whenever new test devices are registered with Apple |
+| **Signing & Auto iOS Re-signing** | Manual signing before upload | Server-side iOS Ad Hoc signing, Android APK signing, macOS pass-through with local notarization-ticket status, plus automatic background iOS re-signing whenever new test devices are registered with Apple |
 | **Office LAN Acceleration** | Direct download or S3/R2 | Shared office LAN cache (`aota-server cache`) with instant office installs (`lan_only: true`), automatic office-IP split routing, private S3 fallback, and cache-offloaded iOS re-signing |
 | **Operations & Updates** | — | Batched DingTalk & JSON webhooks (`X-AOTA-Signature`), in-app update check API (`/api/products/<slug>/latest`), per-platform release retention, and scheduled S3 SQLite backups |
+
+### Sparkle updates for macOS
+
+AOTA exposes a Sparkle 2 appcast for each public product at `/sparkle/<product-slug>/appcast.xml`. The publisher creates the Sparkle EdDSA signature during the build and passes it through the CLI or release manifest. AOTA validates the Base64-encoded Ed25519 signature shape, stores it with the release, and emits it as `sparkle:edSignature` without signing or notarizing the macOS package on the server.
+
+```sh
+aota release publish \
+  --product my-app \
+  --version 1.2.3 \
+  --build 123 \
+  --sparkle-ed-signature '<base64-ed25519-signature>' \
+  dist/MyApp-macos-arm64.dmg
+```
+
+The same field can be set per artifact with `sparkle_ed_signature` in a publish manifest. A missing signature is accepted for normal publishing, but Sparkle clients cannot verify that update until a signature is supplied.
 
 ---
 

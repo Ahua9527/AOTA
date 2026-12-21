@@ -107,6 +107,7 @@ type Release struct {
 	Channel             string               `json:"channel,omitempty"`
 	MinOS               string               `json:"min_os,omitempty"`
 	Changelog           string               `json:"changelog,omitempty"`
+	SparkleEdSignature  string               `json:"sparkle_ed_signature,omitempty"`
 	FileExt             string               `json:"file_ext,omitempty"`
 	FileName            string               `json:"file_name,omitempty"`
 	SHA256              string               `json:"sha256,omitempty"`
@@ -116,9 +117,10 @@ type Release struct {
 
 // ReleaseUpdateInput is a partial release update: nil fields are unchanged and "" clears a field.
 type ReleaseUpdateInput struct {
-	Changelog *string `json:"changelog,omitempty"`
-	Channel   *string `json:"channel,omitempty"`
-	MinOS     *string `json:"min_os,omitempty"`
+	Changelog          *string `json:"changelog,omitempty"`
+	Channel            *string `json:"channel,omitempty"`
+	MinOS              *string `json:"min_os,omitempty"`
+	SparkleEdSignature *string `json:"sparkle_ed_signature,omitempty"`
 }
 
 type Variant struct {
@@ -194,6 +196,7 @@ type ProductIconResult struct {
 
 type UploadRequest struct {
 	VariantID, FilePath, Version, Channel, MinOS, Changelog string
+	SparkleEdSignature                                      string
 	Build                                                   int64
 	Smart, NoLANCache, UpdateIcon                           bool // NoLANCache skips the office cache; UpdateIcon replaces any existing product icon
 	OnProgress                                              func(sent, total int64)
@@ -220,7 +223,8 @@ type UploadResult struct {
 		CreatedAt time.Time `json:"created_at"`
 		// LANOnly means the office cache published it and is still uploading it
 		// to S3: only office networks can download it until then.
-		LANOnly bool `json:"lan_only"`
+		LANOnly            bool   `json:"lan_only"`
+		SparkleEdSignature string `json:"sparkle_ed_signature,omitempty"`
 	} `json:"release"`
 	URLs struct {
 		Page        string `json:"page"`

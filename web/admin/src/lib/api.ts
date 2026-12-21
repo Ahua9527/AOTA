@@ -126,48 +126,6 @@ export const createShareLink = (pid: string, input: { days: number; label?: stri
 export const deleteShareLink = (pid: string, id: string) => jsonReq<void>(`/admin/api/products/${enc(pid)}/share-links/${enc(id)}`, 'DELETE')
 export const testProductWebhook = (pid: string) => jsonReq<{ sent: boolean }>(`/admin/api/products/${enc(pid)}/webhook/test`, 'POST')
 
-export interface ParseResult {
-  app_name?: string; bundle_id?: string; package_name?: string; version?: string; version_name?: string
-  build?: string | number; version_code?: number; min_os?: string; min_sdk?: string; platform?: string
-}
-
-async function uploadBase(): Promise<string> {
-  const d = ((await api<{ upload_domain?: string }>('/admin/api/upload-config')).upload_domain || '').trim().replace(/\/+$/, '')
-  return !d || /^https?:\/\//i.test(d) ? d : `https://${d}`
-}
-
-export async function parseApp(file: File): Promise<ParseResult> {
-  const form = new FormData()
-  form.append('app_file', file)
-  return api<ParseResult>(`${await uploadBase()}/admin/api/parse-app`, { method: 'POST', body: form })
-}
-
-export interface UploadResponse {
-  app: { id: string; name: string; platform: string; bundle_id: string; product_id: string; variant_id: string }
-  release: { id: string; version: string; build: number; created_at: string }
-  urls: { page: string; release_page: string; download: string; ios_manifest?: string; ios_install?: string }
-}
-
-export async function uploadRelease(form: FormData, onProgress: (percent: number) => void): Promise<UploadResponse> {
-  if (!form.has('client_source')) form.append('client_source', 'admin_web')
-  const base = await uploadBase()
-  return new Promise((resolve, reject) => {
-    const req = new XMLHttpRequest()
-    req.open('POST', `${base}/smart-upload`)
-    req.setRequestHeader('X-Auth-Token', getToken())
-    req.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(Math.round((e.loaded / e.total) * 100)) }
-    req.onload = () => {
-      let payload: Envelope<UploadResponse> = { ok: false }
-      try { payload = JSON.parse(req.responseText) as Envelope<UploadResponse> } catch {}
-      authFailed(req.status)
-      if (req.status >= 200 && req.status < 300 && payload.ok && payload.data) { onProgress(100); resolve(payload.data) }
-      else reject(new ApiError(translateApiMessage(payload.error?.message, payload.error?.code), req.status, payload.error?.code))
-    }
-    req.onerror = () => reject(new ApiError(i18n.t('errors.uploadInterrupted'), 0, 'NETWORK'))
-    req.send(form)
-  })
-}
-
 export const listIOSDevices = (p: { q?: string; variantID?: string; limit?: number }) => {
   const q = new URLSearchParams({ limit: String(p.limit || 300) })
   if (p.q) q.set('q', p.q)

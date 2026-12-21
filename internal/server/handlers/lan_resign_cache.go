@@ -14,7 +14,6 @@ import (
 
 	"github.com/Ahua9527/AOTA/internal/client"
 	"github.com/Ahua9527/AOTA/internal/lancache"
-	"github.com/Ahua9527/AOTA/internal/store"
 )
 
 // RunLANResigns runs on the office cache. Every 30 seconds it takes the
@@ -75,7 +74,7 @@ func resignOnCache(ctx context.Context, hc *http.Client, dir, origin string, key
 		return out.Profile, err
 	}
 	stage := func(d string) error { return writeMaterialFiles(d, job.Signing.Files) }
-	if _, _, err := signPackage(ctx, "ios", file, job.Signing.Policy, "", stage, fetch, store.SystemSettings{}); err != nil {
+	if _, _, err := signPackage(ctx, "ios", file, job.Signing.Policy, "", stage, fetch); err != nil {
 		return fail(err)
 	}
 	sha, size, err := hashReleaseFile(file)

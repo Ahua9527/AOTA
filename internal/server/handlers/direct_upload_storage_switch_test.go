@@ -189,9 +189,9 @@ func TestDirectUploadMidProcessingSwitchS3AToS3B(t *testing.T) {
 	})
 }
 
-// Same-store overwrite (re-sign / SHA256 != preHash) must NOT delete the live
-// release object in Store A.
-func TestDirectUploadSameStoreResignPreservesLiveObject(t *testing.T) {
+// Same-store macOS uploads preserve the original bytes and must NOT delete the
+// live release object in Store A.
+func TestDirectUploadSameStoreMacOSPreservesLiveObject(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	withUploadWorkdir(t)
 	db := openHandlerTestDB(t)
@@ -200,13 +200,7 @@ func TestDirectUploadSameStoreResignPreservesLiveObject(t *testing.T) {
 	s3A := newFakeS3(t, db)
 
 	origBytes := []byte("unsigned-macos-dmg-bytes")
-	wantBytes := append(append([]byte(nil), origBytes...), []byte("-stapled")...)
-	binDir := t.TempDir()
-	script := "#!/bin/sh\nprintf '%s' '-stapled' >> \"$4\"\nexit 0\n"
-	if err := os.WriteFile(filepath.Join(binDir, "rcodesign"), []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	wantBytes := append([]byte(nil), origBytes...)
 
 	s := seedTargetedDirectUpload(t, db, s3A, v, "upl_resign1", "app.dmg", origBytes)
 	// Also normalize-vary the active settings URL mid-processing to verify
@@ -231,8 +225,8 @@ func TestDirectUploadSameStoreResignPreservesLiveObject(t *testing.T) {
 	if err := db.First(&rel, "id = ?", s.ReleaseID).Error; err != nil {
 		t.Fatalf("release not recorded: %v", err)
 	}
-	if rel.StoragePath != "s3://"+s.ObjectKey || rel.SHA256 != receiptSHA(wantBytes) || rel.SHA256 == receiptSHA(origBytes) {
-		t.Fatalf("release = %+v, want resigned sha %s", rel, receiptSHA(wantBytes))
+	if rel.StoragePath != "s3://"+s.ObjectKey || rel.SHA256 != receiptSHA(wantBytes) {
+		t.Fatalf("release = %+v, want pass-through sha %s", rel, receiptSHA(wantBytes))
 	}
 	stored, ok := s3A.get(s.ObjectKey)
 	if !ok || !bytes.Equal(stored, wantBytes) {
@@ -247,8 +241,8 @@ func TestDirectUploadSameStoreResignPreservesLiveObject(t *testing.T) {
 			sawDelete = true
 		}
 	}
-	if !sawPut {
-		t.Fatalf("expected PUT overwrite in store A, reqs=%+v", s3A.requests())
+	if sawPut {
+		t.Fatalf("unchanged same-store upload must not PUT over the live object, reqs=%+v", s3A.requests())
 	}
 	if sawDelete {
 		t.Fatalf("same-store overwrite must not DELETE live object in store A, reqs=%+v", s3A.requests())

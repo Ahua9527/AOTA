@@ -11,15 +11,13 @@ import { formatDateTime, platformLabel } from '../lib/format'
 import type { AdminVariant, SigningSecret } from '../types'
 
 const IOS_P12 = 'ios-distribution.p12', IOS_PASSWORD = 'ios-distribution.password', IOS_PEM = 'ios-distribution.pem'
-const MAC_P12 = 'developer-id.p12', MAC_PASSWORD = 'developer-id.password'
 
-type IdentityKind = 'ios' | 'macos'
+type IdentityKind = 'ios'
 type Secrets = Map<string, SigningSecret>
 const secretsIn = (items: SigningSecret[], scope: string): Secrets => new Map(items.filter((s) => s.scope === scope).map((s) => [s.name, s]))
 const hasIOSIdentity = (team: Secrets) => team.has(IOS_PEM) || (team.has(IOS_P12) && team.has(IOS_PASSWORD))
-const hasMacIdentity = (team: Secrets) => team.has(MAC_P12) && team.has(MAC_PASSWORD)
 
-export const canSignPlatform = (platform: string) => platform === 'ios' || platform === 'android' || platform === 'macos'
+export const canSignPlatform = (platform: string) => platform === 'ios' || platform === 'android'
 
 function useSigningSecrets() {
   const { t } = useTranslation()
@@ -55,17 +53,10 @@ export function SigningPanel() {
       password: IOS_PASSWORD,
       hint: t('signing.iosHint'),
     },
-    macos: {
-      title: t('signing.macTitle'),
-      badge: t('signing.macBadge'),
-      p12: MAC_P12,
-      password: MAC_PASSWORD,
-      hint: t('signing.macHint'),
-    },
   }
 
   if (!items) {
-    return error ? <p className="form-error">{error}</p> : <div className="bento-2"><div className="skeleton-card" /><div className="skeleton-card" /></div>
+    return error ? <p className="form-error">{error}</p> : <div className="bento-2"><div className="skeleton-card" /></div>
   }
   const team = secretsIn(items, 'team')
   const updatedAt = (s?: SigningSecret) => (s ? t('signing.updatedAt', { time: formatDateTime(s.updated_at) }) : '')
@@ -90,9 +81,8 @@ export function SigningPanel() {
   }
 
   async function remove(kind: IdentityKind) {
-    const message = kind === 'ios' ? t('signing.delCertIosMsg') : t('signing.delCertMacMsg')
-    if (!await confirm({ title: t('signing.delCertTitle', { title: identities[kind].title }), message, confirmText: t('signing.deleteCertBtn'), danger: true })) return
-    const names = kind === 'ios' ? [IOS_P12, IOS_PASSWORD, IOS_PEM] : [MAC_P12, MAC_PASSWORD]
+    if (!await confirm({ title: t('signing.delCertTitle', { title: identities[kind].title }), message: t('signing.delCertIosMsg'), confirmText: t('signing.deleteCertBtn'), danger: true })) return
+    const names = [IOS_P12, IOS_PASSWORD, IOS_PEM]
     await run(async () => {
       for (const n of names.filter((x) => team.has(x))) await deleteSigningSecret('team', n)
       notify(t('signing.delCertDone'), 'success')
@@ -105,11 +95,7 @@ export function SigningPanel() {
       ? { text: team.has(IOS_PASSWORD) ? t('signing.stateP12Ready') : t('signing.stateP12MissingPw'), tone: team.has(IOS_PASSWORD) ? 'ready' as const : 'warn' as const, at: team.get(IOS_P12) }
       : { text: t('signing.stateUnconfigured'), tone: 'muted' as const, at: undefined }
 
-  const macState = team.has(MAC_P12)
-    ? { text: team.has(MAC_PASSWORD) ? t('signing.stateP12Ready') : t('signing.stateP12MissingPw'), tone: team.has(MAC_PASSWORD) ? 'ready' as const : 'warn' as const, at: team.get(MAC_P12) }
-    : { text: t('signing.stateUnconfigured'), tone: 'muted' as const, at: undefined }
-
-  const cards: [IdentityKind, typeof iosState][] = [['ios', iosState], ['macos', macState]]
+  const cards: [IdentityKind, typeof iosState][] = [['ios', iosState]]
 
   return (
     <div className="page-stack">
@@ -127,7 +113,7 @@ export function SigningPanel() {
 
       <div className="bento-2">
         {cards.map(([kind, st]) => {
-          const configured = kind === 'ios' ? team.has(IOS_P12) || team.has(IOS_PEM) : team.has(MAC_P12) || team.has(MAC_PASSWORD)
+          const configured = team.has(IOS_P12) || team.has(IOS_PEM)
           const meta = identities[kind]
           return (
             <SpecularCard as="section" className="panel-card" key={kind}>
@@ -377,15 +363,7 @@ export function SigningModal({
               <p className="hint-line">{t('signing.androidHint')}</p>
             </>
           ) : (
-            <>
-              <p className="hint-line">{t('signing.macModalHint')}</p>
-              {!hasMacIdentity(team) ? (
-                <div className="callout callout--warn">
-                  <Icon name="alert" size={16} />
-                  <span>{t('signing.macNoCertPrefix')}<a href="#/signing">{t('signing.iosNoCertLink')}</a>{t('signing.iosNoCertSuffix')}</span>
-                </div>
-              ) : null}
-            </>
+            <p className="hint-line">{t('signing.macModalHint')}</p>
           )}
 
           {error ? <p className="form-error" role="alert">{error}</p> : null}

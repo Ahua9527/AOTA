@@ -375,9 +375,9 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
                         <span className="dl-name">{downloadNameLabel(platform, v)}</span>
                         {ext ? <span className="dl-ext">{ext}</span> : null}
                         {ver ? <span className="dl-ext">{ver}</span> : null}
-                        {rel?.notarized ? (
+                        {platform === 'macos' ? (
                           <span className={joinClasses('tag-chip tag-chip--compact', isRec && 'tag-chip--ready')}>
-                            {t('desktop.notarized')}
+                            {rel?.notarized ? t('desktop.notarized') : t('desktop.notNotarized')}
                           </span>
                         ) : null}
                       </span>

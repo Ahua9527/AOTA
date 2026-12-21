@@ -51,27 +51,28 @@ type lanPublishPrepared struct {
 
 // lanPublishCommit describes a package the cache has processed and stored.
 type lanPublishCommit struct {
-	VariantID    string `json:"variant_id"`
-	FileName     string `json:"file_name"`
-	Identifier   string `json:"identifier"`
-	Version      string `json:"version"`
-	Build        int64  `json:"build"`
-	Channel      string `json:"channel"`
-	MinOS        string `json:"min_os"`
-	Changelog    string `json:"changelog"`
-	SHA256       string `json:"sha256"`
-	Size         int64  `json:"size"`
-	Notarized    bool   `json:"notarized"`
-	DeviceFamily string `json:"device_family"`
-	Profile      []byte `json:"profile,omitempty"`
-	Icon         []byte `json:"icon,omitempty"`
-	IconExplicit bool   `json:"icon_explicit,omitempty"`
-	ClientIP     string `json:"client_ip"`
-	UserAgent    string `json:"user_agent"`
-	Smart        bool   `json:"smart,omitempty"`
-	UpdateIcon   bool   `json:"update_icon,omitempty"`
-	DurationMs   int64  `json:"duration_ms,omitempty"`
-	TransferMs   int64  `json:"transfer_ms,omitempty"`
+	VariantID          string `json:"variant_id"`
+	FileName           string `json:"file_name"`
+	Identifier         string `json:"identifier"`
+	Version            string `json:"version"`
+	Build              int64  `json:"build"`
+	Channel            string `json:"channel"`
+	MinOS              string `json:"min_os"`
+	Changelog          string `json:"changelog"`
+	SparkleEdSignature string `json:"sparkle_ed_signature,omitempty"`
+	SHA256             string `json:"sha256"`
+	Size               int64  `json:"size"`
+	Notarized          bool   `json:"notarized"`
+	DeviceFamily       string `json:"device_family"`
+	Profile            []byte `json:"profile,omitempty"`
+	Icon               []byte `json:"icon,omitempty"`
+	IconExplicit       bool   `json:"icon_explicit,omitempty"`
+	ClientIP           string `json:"client_ip"`
+	UserAgent          string `json:"user_agent"`
+	Smart              bool   `json:"smart,omitempty"`
+	UpdateIcon         bool   `json:"update_icon,omitempty"`
+	DurationMs         int64  `json:"duration_ms,omitempty"`
+	TransferMs         int64  `json:"transfer_ms,omitempty"`
 	// Request is what the uploader sent the cache, when it sent a request key.
 	Request *uploadRequest `json:"request,omitempty"`
 }
@@ -122,8 +123,8 @@ func lanPublishStorage(c *gin.Context, db *gorm.DB) bool {
 }
 
 // LANPublishPrepare returns the variant and the decrypted signing materials.
-// Variants signed from AOTA_SIGNING_DIR, and macOS variants, which need the
-// App Store Connect key to notarize, are left to the normal upload paths.
+// macOS variants pass through the cache unchanged and never receive signing
+// materials.
 // When the request key already has a release, it answers with that release
 // instead ("replayed": true), and the cache passes it on to the uploader.
 func LANPublishPrepare(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
@@ -146,12 +147,16 @@ func LANPublishPrepare(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			return
 		}
 		platform := target.Variant.Platform
+		out := lanPublishPrepared{Target: target}
+		if platform == "macos" {
+			okJSON(c, http.StatusOK, out)
+			return
+		}
 		src, err := findSigningSource(db, cfg.Server.SigningDir, target.Variant.ID, platform)
 		if err != nil {
 			errJSON(c, http.StatusUnprocessableEntity, "SIGNING_FAILED", err.Error())
 			return
 		}
-		out := lanPublishPrepared{Target: target}
 		if src != nil {
 			if !src.fromDB || platform == "macos" {
 				errJSON(c, http.StatusConflict, lanPublishUnavailable, "this variant is signed on the server")
@@ -223,7 +228,13 @@ func LANPublishCommit(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			return
 		}
 		ext := detectFileExt(in.FileName)
-		p := plainUploadParams(target, uploadFields{Version: in.Version, Channel: in.Channel, MinOS: in.MinOS, Changelog: in.Changelog, UpdateIcon: in.UpdateIcon})
+		var signatureErr error
+		in.SparkleEdSignature, signatureErr = normalizeSparkleEdSignature(in.SparkleEdSignature)
+		if signatureErr != nil {
+			errJSON(c, http.StatusBadRequest, "BAD_REQUEST", signatureErr.Error())
+			return
+		}
+		p := plainUploadParams(target, uploadFields{Version: in.Version, Channel: in.Channel, MinOS: in.MinOS, Changelog: in.Changelog, SparkleEdSignature: in.SparkleEdSignature, UpdateIcon: in.UpdateIcon})
 		p.Build, p.Identifier = in.Build, coalesceFirstNonEmpty(in.Identifier, p.Identifier)
 		p.BackfillIdentifier = target.Variant.Identifier == "" && p.Identifier != ""
 		if p.Receipt, ok = lanPublishReceipt(c, in.Request, target.Variant.ID); !ok || answerReplay(c, db, cfg, p) || !lanPublishStorage(c, db) {

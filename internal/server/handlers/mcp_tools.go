@@ -62,20 +62,21 @@ type mcpProductInput struct {
 }
 
 type mcpReleaseOutput struct {
-	ID            string    `json:"id"`
-	VariantID     string    `json:"variant_id"`
-	Version       string    `json:"version"`
-	Build         int64     `json:"build"`
-	Channel       string    `json:"channel,omitempty"`
-	MinOS         string    `json:"min_os,omitempty"`
-	Changelog     string    `json:"changelog,omitempty"`
-	DownloadCount int64     `json:"download_count"`
-	SizeBytes     int64     `json:"size_bytes"`
-	CreatedAt     time.Time `json:"created_at"`
-	DownloadURL   string    `json:"download_url,omitempty"`
-	ReleaseURL    string    `json:"release_url,omitempty"`
-	IOSInstallURL string    `json:"ios_install_url,omitempty"`
-	LANOnly       bool      `json:"lan_only,omitempty" jsonschema:"Published through the office cache and still uploading to S3: only office networks can download it until it turns false on its own. Do not upload it again"`
+	ID                 string    `json:"id"`
+	VariantID          string    `json:"variant_id"`
+	Version            string    `json:"version"`
+	Build              int64     `json:"build"`
+	Channel            string    `json:"channel,omitempty"`
+	MinOS              string    `json:"min_os,omitempty"`
+	Changelog          string    `json:"changelog,omitempty"`
+	SparkleEdSignature string    `json:"sparkle_ed_signature,omitempty"`
+	DownloadCount      int64     `json:"download_count"`
+	SizeBytes          int64     `json:"size_bytes"`
+	CreatedAt          time.Time `json:"created_at"`
+	DownloadURL        string    `json:"download_url,omitempty"`
+	ReleaseURL         string    `json:"release_url,omitempty"`
+	IOSInstallURL      string    `json:"ios_install_url,omitempty"`
+	LANOnly            bool      `json:"lan_only,omitempty" jsonschema:"Published through the office cache and still uploading to S3: only office networks can download it until it turns false on its own. Do not upload it again"`
 }
 
 type mcpInspectVariant struct {
@@ -119,10 +120,11 @@ type mcpUpdateVariantInput struct {
 }
 
 type mcpUpdateReleaseInput struct {
-	Release   string  `json:"release" jsonschema:"Release ID"`
-	Changelog *string `json:"changelog,omitempty" jsonschema:"Omit to keep; an empty string clears"`
-	Channel   *string `json:"channel,omitempty" jsonschema:"Omit to keep; an empty string clears"`
-	MinOS     *string `json:"min_os,omitempty" jsonschema:"Omit to keep; an empty string clears"`
+	Release            string  `json:"release" jsonschema:"Release ID"`
+	Changelog          *string `json:"changelog,omitempty" jsonschema:"Omit to keep; an empty string clears"`
+	Channel            *string `json:"channel,omitempty" jsonschema:"Omit to keep; an empty string clears"`
+	MinOS              *string `json:"min_os,omitempty" jsonschema:"Omit to keep; an empty string clears"`
+	SparkleEdSignature *string `json:"sparkle_ed_signature,omitempty" jsonschema:"Publisher-provided Base64 Ed25519 Sparkle signature; omit to keep, empty string clears"`
 }
 
 type mcpDeleteInput struct {
@@ -235,7 +237,7 @@ func NewMCPServer(db *gorm.DB, cfg *config.Config, principal *middleware.Princip
 	mcp.AddTool(srv, &mcp.Tool{Name: "aota_ensure_variant", Description: "Find or create a platform variant keyed by platform, architecture, installer type, and identifier. Use the returned ID to upload an artifact with the AOTA CLI.", Annotations: &mcp.ToolAnnotations{IdempotentHint: true}}, t.ensureVariant)
 	mcp.AddTool(srv, &mcp.Tool{Name: "aota_update_product", Description: "Change a product's name, slug, description, or release retention. Omitted fields are kept.", Annotations: &mcp.ToolAnnotations{IdempotentHint: true}}, t.updateProduct)
 	mcp.AddTool(srv, &mcp.Tool{Name: "aota_update_variant", Description: "Change a variant's display name, minimum OS, visibility, or sort order. Omitted fields are kept.", Annotations: &mcp.ToolAnnotations{IdempotentHint: true}}, t.updateVariant)
-	mcp.AddTool(srv, &mcp.Tool{Name: "aota_update_release", Description: "Change a release's changelog, channel, or minimum OS. Omitted fields are kept; an empty string clears a field.", Annotations: &mcp.ToolAnnotations{IdempotentHint: true}}, t.updateRelease)
+	mcp.AddTool(srv, &mcp.Tool{Name: "aota_update_release", Description: "Change a release's changelog, channel, minimum OS, or publisher-provided Sparkle Ed25519 signature. Omitted fields are kept; an empty string clears a field.", Annotations: &mcp.ToolAnnotations{IdempotentHint: true}}, t.updateRelease)
 	mcp.AddTool(srv, &mcp.Tool{Name: "aota_resign_release", Description: "Manually queue an iOS release for re-signing with the latest Ad Hoc provisioning profile (including newly registered devices). Uses the office cache for S3 builds unless no_lan_cache is true.", Annotations: &mcp.ToolAnnotations{IdempotentHint: true}}, t.resignRelease)
 	mcp.AddTool(srv, &mcp.Tool{Name: "aota_publish_product", Description: "Make the product's install page public; it lists published variants that have at least one release. Fails when no such variant exists. Call only after the user authorizes it.", Annotations: &mcp.ToolAnnotations{IdempotentHint: true}}, t.publish)
 	mcp.AddTool(srv, &mcp.Tool{Name: "aota_unpublish_product", Description: "Hide the product's install page from the public. Releases are kept.", Annotations: &mcp.ToolAnnotations{IdempotentHint: true}}, t.unpublish)
@@ -445,7 +447,7 @@ func (t *mcpProductTools) updateRelease(ctx context.Context, _ *mcp.CallToolRequ
 	if err != nil {
 		return nil, mcpReleaseOutput{}, err
 	}
-	updates, err := releaseFieldUpdates(adminReleaseUpdateInput{Changelog: in.Changelog, Channel: in.Channel, MinOS: in.MinOS})
+	updates, err := releaseFieldUpdates(adminReleaseUpdateInput{Changelog: in.Changelog, Channel: in.Channel, MinOS: in.MinOS, SparkleEdSignature: in.SparkleEdSignature})
 	if err != nil {
 		return nil, mcpReleaseOutput{}, err
 	}
@@ -729,6 +731,6 @@ func variantOutput(v store.Variant) mcpVariantOutput {
 func releaseOutput(r store.Release) mcpReleaseOutput {
 	return mcpReleaseOutput{
 		ID: r.ID, VariantID: r.VariantID, Version: r.Version, Build: r.Build, Channel: r.Channel, MinOS: r.MinOS,
-		Changelog: r.Changelog, DownloadCount: r.DownloadCount, SizeBytes: r.SizeBytes, CreatedAt: r.CreatedAt, LANOnly: r.LANOnly,
+		Changelog: r.Changelog, SparkleEdSignature: r.SparkleEdSignature, DownloadCount: r.DownloadCount, SizeBytes: r.SizeBytes, CreatedAt: r.CreatedAt, LANOnly: r.LANOnly,
 	}
 }

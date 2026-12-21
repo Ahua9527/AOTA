@@ -18,7 +18,6 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/Ahua9527/AOTA/internal/lancache"
-	"github.com/Ahua9527/AOTA/internal/store"
 )
 
 // LANPublishHandler runs on the office cache. It takes the same /upload and
@@ -137,12 +136,13 @@ func (p *lanPublisher) upload(smart bool) gin.HandlerFunc {
 			params = smartUploadParams(prep.Target, formUploadFields(c), parsed)
 			name = smartUploadFilename(file.Filename, params.Version, ext)
 		}
-
-		notarized, err := p.sign(c, prep, params, path)
-		if errors.Is(err, errNotNotarized) {
-			errJSON(c, http.StatusUnprocessableEntity, "NOT_NOTARIZED", err.Error())
+		params.SparkleEdSignature, err = normalizeSparkleEdSignature(params.SparkleEdSignature)
+		if err != nil {
+			errJSON(c, http.StatusBadRequest, "BAD_REQUEST", err.Error())
 			return
 		}
+
+		notarized, err := p.sign(c, prep, params, path)
 		if err != nil {
 			errJSON(c, http.StatusUnprocessableEntity, "SIGNING_FAILED", err.Error())
 			return
@@ -158,7 +158,7 @@ func (p *lanPublisher) upload(smart bool) gin.HandlerFunc {
 		}
 		commit := lanPublishCommit{
 			VariantID: params.VariantID, FileName: name, Identifier: params.Identifier, Version: params.Version,
-			Build: params.Build, Channel: params.Channel, MinOS: params.MinOS, Changelog: params.Changelog,
+			Build: params.Build, Channel: params.Channel, MinOS: params.MinOS, Changelog: params.Changelog, SparkleEdSignature: params.SparkleEdSignature,
 			SHA256: sha, Size: size, Notarized: notarized, Icon: extractUploadIcon(ctx, params, path, ext),
 			IconExplicit: params.IconBase64 != "",
 			ClientIP:     c.ClientIP(), UserAgent: c.Request.UserAgent(), Smart: smart, UpdateIcon: params.UpdateIcon,
@@ -270,15 +270,14 @@ func replayed(answer json.RawMessage) bool {
 	return json.Unmarshal(answer, &out) == nil && out.Replayed
 }
 
-// sign processes the package as the server would. A macOS package without a
-// signing policy must already be notarized; the server keeps macOS variants
-// with a policy, as notarizing needs its App Store Connect key.
+// sign processes packages that have a server-side signing policy. macOS
+// packages pass through unchanged.
 func (p *lanPublisher) sign(c *gin.Context, prep lanPublishPrepared, params uploadParams, path string) (bool, error) {
+	if params.Platform == "macos" {
+		return detectMacNotarization(path), nil
+	}
 	kit := prep.Signing
 	if kit == nil {
-		if params.Platform == "macos" {
-			return true, requireNotarizedMac(c.Request.Context(), path)
-		}
 		return false, nil
 	}
 	var fetch func(string, *x509.Certificate, []byte) ([]byte, error)
@@ -293,6 +292,6 @@ func (p *lanPublisher) sign(c *gin.Context, prep lanPublishPrepared, params uplo
 		}
 	}
 	stage := func(dir string) error { return writeMaterialFiles(dir, kit.Files) }
-	_, notarized, err := signPackage(c.Request.Context(), params.Platform, path, kit.Policy, "", stage, fetch, store.SystemSettings{})
+	_, notarized, err := signPackage(c.Request.Context(), params.Platform, path, kit.Policy, "", stage, fetch)
 	return notarized, err
 }

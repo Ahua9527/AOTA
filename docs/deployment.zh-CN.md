@@ -1,6 +1,6 @@
 # AOTA 部署指南
 
-AOTA 提供开箱即用的多架构 Docker 镜像（`ghcr.io/ahua9527/aota`，支持 `linux/amd64` 与 `linux/arm64`），内置前后端静态资源、SQLite 以及服务端签名工具链（`zsign`、`rcodesign`、`apksigner`、JRE 21）。**主服务端**与可选的**办公室局域网缓存节点**共用同一份镜像。
+AOTA 提供开箱即用的多架构 Docker 镜像（`ghcr.io/ahua9527/aota`，支持 `linux/amd64` 与 `linux/arm64`），内置前后端静态资源、SQLite、iOS/Android 服务端签名工具（`zsign`、`apksigner`、JRE 21）以及只读的 macOS 本地公证票据检测。**主服务端**与可选的**办公室局域网缓存节点**共用同一份镜像。
 
 ---
 
@@ -30,7 +30,7 @@ curl -fsSL https://raw.githubusercontent.com/Ahua9527/AOTA/main/.env.example -o 
 # 1) 管理员访问令牌（用于登录 /admin 与 CLI）
 openssl rand -hex 32
 
-# 2) 签名证书加密密钥（32 字节 Base64，启用自动签名必填）
+# 2) iOS/Android 签名证书加密密钥（32 字节 Base64，启用自动签名必填）
 openssl rand -base64 32
 ```
 
@@ -45,6 +45,10 @@ docker compose up -d
 ```sh
 curl -fsS http://127.0.0.1:8000/healthz
 ```
+
+### macOS 的 Sparkle Appcast
+
+公开产品可以将 Sparkle 2 配置为使用 `https://your-domain.example/sparkle/<product-slug>/appcast.xml`。请在构建机生成 EdDSA 签名，再通过 `--sparkle-ed-signature` 或发布清单中的 `sparkle_ed_signature` 传入。服务端会保留安装包和发布者提供的签名，不执行 macOS 签名、公证或 Sparkle 私钥签名。没有 Sparkle 签名的版本仍可发布，Appcast 中不会包含 `sparkle:edSignature`。
 
 ### 配置 HTTPS 反向代理（iOS 安装必需）
 
@@ -148,7 +152,7 @@ AOTA 不再读取任何 Fenfa 命名。已有部署在启动新版本前先完�
 | :--- | :---: | :--- | :--- |
 | `AOTA_ADMIN_TOKEN` | 是* | — | 主管理员令牌（或在 `config.json` 的 `auth.admin_tokens` 中配置） |
 | `AOTA_PRIMARY_DOMAIN` | 是 | `http://localhost:8000` | 主站对外 HTTPS 地址（如 `https://ota.example.com`） |
-| `AOTA_SECRET_KEY` | 推荐 | — | 32 字节 Base64 密钥，用于加密存储签名证书与私钥 |
+| `AOTA_SECRET_KEY` | 推荐 | — | 32 字节 Base64 密钥，用于加密存储 iOS/Android 签名证书与私钥 |
 | `AOTA_PORT` | 否 | `8000` | 服务监听端口 |
 | `AOTA_ORGANIZATION` | 否 | `AOTA Distribution` | 组织名称默认值 |
 | `AOTA_MCP_ENABLED` | 否 | `false` | 是否开启 `/mcp` 远程 Streamable HTTP MCP 接口 |
@@ -162,7 +166,7 @@ AOTA 不再读取任何 Fenfa 命名。已有部署在启动新版本前先完�
 | `AOTA_DB_PATH` | 否 | `<data_dir>/aota.db` | 显式指定 SQLite 数据库文件路径 |
 | `AOTA_SECONDARY_DOMAINS` | 否 | — | 逗号分隔的备用分发域名 |
 | `AOTA_BUNDLE_ID_PREFIX` | 否 | `com.aota.profile` | UDID 登记描述文件标识符前缀 |
-| `AOTA_SIGNING_DIR` | 否 | — | 可选的宿主机签名策略目录 |
+| `AOTA_SIGNING_DIR` | 否 | — | 可选的宿主机 iOS/Android 签名策略目录 |
 
 ---
 

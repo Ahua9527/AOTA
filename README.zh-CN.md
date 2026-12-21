@@ -50,9 +50,24 @@
 | **发布方式** | 网页上传，使用上传 Token | 独立 `aota` CLI（`aota release publish --json`）、分片直传 S3、重跑/断网不重复的幂等上传回执（`--idempotency-key`）、经办公室缓存优先发布 |
 | **AI Agent 与自动化** | — | 一键自动接入（`install.sh` / `install.ps1` + Skill）、远程 Streamable HTTP MCP（`/mcp`，提供 `aota_*` 工具与 `aota://skill`）、上传/发布/创建产品异常自动发现与经用户确认后一键上报 GitHub Issue（`aota issue` / `aota_report_issue`）、机器可读的 `aota schema` |
 | **权限与访问控制** | 全局管理员与上传 Token | 管理员 Token 加按产品授权的个人 Token（`ffp_...`），打通 Web、CLI、REST 与 MCP；下载页支持密码保护与有时效的分享链接 |
-| **签名与自动重签** | 上传前自行签名 | 服务端 iOS Ad Hoc 自动签名、Android APK 签名、macOS 签名与 Apple 公证；登记新 iOS 设备后自动在后台重签最新版本 |
+| **签名与自动重签** | 上传前自行签名 | 服务端 iOS Ad Hoc 自动签名、Android APK 签名；macOS 安装包原样发布并显示本地公证票据检测结果；登记新 iOS 设备后自动在后台重签最新版本 |
 | **办公室局域网加速** | 直接下载或 S3/R2 | 共享办公室局域网缓存（`aota-server cache`）：发布即刻内网可装（`lan_only: true`）、按办公室出口 IP 自动分流下载与私有 S3 兜底、缓存侧接管 iOS 重签 |
 | **运维与集成** | — | 钉钉 / JSON 合并更新通知与新设备提醒（`X-AOTA-Signature`）、应用内更新检查 API（`/api/products/<slug>/latest`）、按平台保留最近 N 个版本、定时 S3 SQLite 备份 |
+
+### macOS 的 Sparkle 更新
+
+每个公开产品都提供 Sparkle 2 Appcast，地址为 `/sparkle/<product-slug>/appcast.xml`。发布者在构建阶段生成 Sparkle EdDSA 签名，再通过 CLI 或发布清单传入。AOTA 只校验 Base64 编码的 Ed25519 签名格式，将签名随版本保存并原样写入 `sparkle:edSignature`，服务端不会为 macOS 安装包签名或公证。
+
+```sh
+aota release publish \
+  --product my-app \
+  --version 1.2.3 \
+  --build 123 \
+  --sparkle-ed-signature '<base64-ed25519-signature>' \
+  dist/MyApp-macos-arm64.dmg
+```
+
+发布清单也可以在单个 artifact 上设置 `sparkle_ed_signature`。没有提供签名时仍允许正常发布，但 Sparkle 客户端无法验证该更新，直到发布者补充签名。
 
 ---
 

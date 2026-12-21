@@ -18,37 +18,39 @@ import (
 )
 
 type ReleaseManifest struct {
-	Product       string             `json:"product"`
-	ProductName   string             `json:"product_name,omitempty"`
-	Description   string             `json:"description,omitempty"`
-	Version       string             `json:"version,omitempty"`
-	Build         int64              `json:"build,omitempty"`
-	Channel       string             `json:"channel,omitempty"`
-	MinOS         string             `json:"min_os,omitempty"`
-	Changelog     string             `json:"changelog,omitempty"`
-	ChangelogFile string             `json:"changelog_file,omitempty"`
-	CreateMissing bool               `json:"create_missing,omitempty"`
-	Public        bool               `json:"public,omitempty"`
-	Artifacts     []ManifestArtifact `json:"artifacts"`
+	Product            string             `json:"product"`
+	ProductName        string             `json:"product_name,omitempty"`
+	Description        string             `json:"description,omitempty"`
+	Version            string             `json:"version,omitempty"`
+	Build              int64              `json:"build,omitempty"`
+	Channel            string             `json:"channel,omitempty"`
+	MinOS              string             `json:"min_os,omitempty"`
+	Changelog          string             `json:"changelog,omitempty"`
+	ChangelogFile      string             `json:"changelog_file,omitempty"`
+	SparkleEdSignature string             `json:"sparkle_ed_signature,omitempty"`
+	CreateMissing      bool               `json:"create_missing,omitempty"`
+	Public             bool               `json:"public,omitempty"`
+	Artifacts          []ManifestArtifact `json:"artifacts"`
 }
 
 type ManifestArtifact struct {
-	File          string `json:"file"`
-	Platform      string `json:"platform,omitempty"`
-	Arch          string `json:"arch,omitempty"`
-	InstallerType string `json:"installer_type,omitempty"`
-	VariantID     string `json:"variant_id,omitempty"`
-	DisplayName   string `json:"display_name,omitempty"`
-	Identifier    string `json:"identifier,omitempty"`
-	MinOS         string `json:"min_os,omitempty"`
-	Version       string `json:"version,omitempty"`
-	Build         int64  `json:"build,omitempty"`
-	Channel       string `json:"channel,omitempty"`
-	Changelog     string `json:"changelog,omitempty"`
+	File               string `json:"file"`
+	Platform           string `json:"platform,omitempty"`
+	Arch               string `json:"arch,omitempty"`
+	InstallerType      string `json:"installer_type,omitempty"`
+	VariantID          string `json:"variant_id,omitempty"`
+	DisplayName        string `json:"display_name,omitempty"`
+	Identifier         string `json:"identifier,omitempty"`
+	MinOS              string `json:"min_os,omitempty"`
+	Version            string `json:"version,omitempty"`
+	Build              int64  `json:"build,omitempty"`
+	Channel            string `json:"channel,omitempty"`
+	Changelog          string `json:"changelog,omitempty"`
+	SparkleEdSignature string `json:"sparkle_ed_signature,omitempty"`
 }
 
 type releaseMetaFlags struct {
-	product, version, channel, minOS, changelog, changelogFile string
+	product, version, channel, minOS, changelog, changelogFile, sparkleEdSignature string
 	// idempotencyKey replaces the request key the CLI makes for each upload.
 	idempotencyKey                                         optionalStringFlag
 	build                                                  int64
@@ -63,6 +65,7 @@ func bindReleaseMetaFlags(fs *flag.FlagSet, m *releaseMetaFlags) {
 	fs.StringVar(&m.minOS, "min-os", "", "")
 	fs.StringVar(&m.changelog, "changelog", "", "")
 	fs.StringVar(&m.changelogFile, "changelog-file", "", "")
+	fs.StringVar(&m.sparkleEdSignature, "sparkle-ed-signature", "", "")
 	fs.BoolVar(&m.createMissing, "create-missing", false, "")
 	fs.BoolVar(&m.noSmart, "no-smart", false, "")
 	fs.BoolVar(&m.dryRun, "dry-run", false, "")
@@ -215,17 +218,18 @@ func (a *App) runReleaseResign(ctx context.Context, args []string) error {
 }
 
 func (a *App) runReleaseUpdate(ctx context.Context, args []string) error {
-	const usage = "aota release update <release-id> [--changelog <text> | --changelog-file <path>] [--channel <name>] [--min-os <version>]"
+	const usage = "aota release update <release-id> [--changelog <text> | --changelog-file <path>] [--channel <name>] [--min-os <version>] [--sparkle-ed-signature <base64>]"
 	if a.Global.Help {
 		fmt.Fprintln(a.Stdout, "Usage: "+usage+"\nOmitted fields are unchanged; an empty value (e.g. --channel \"\") clears the field.")
 		return nil
 	}
 	fs := flag.NewFlagSet("release update", flag.ContinueOnError)
-	var changelog, changelogFile, channel, minOS optionalStringFlag
+	var changelog, changelogFile, channel, minOS, sparkleEdSignature optionalStringFlag
 	fs.Var(&changelog, "changelog", "")
 	fs.Var(&changelogFile, "changelog-file", "")
 	fs.Var(&channel, "channel", "")
 	fs.Var(&minOS, "min-os", "")
+	fs.Var(&sparkleEdSignature, "sparkle-ed-signature", "")
 	pos, err := parseFlagsInterspersed(fs, args)
 	if err != nil {
 		return err
@@ -236,8 +240,8 @@ func (a *App) runReleaseUpdate(ctx context.Context, args []string) error {
 	if changelog.set && changelogFile.set {
 		return &UsageError{Code: "INVALID_ARGS", Message: "use either --changelog or --changelog-file, not both"}
 	}
-	if !changelog.set && !changelogFile.set && !channel.set && !minOS.set {
-		return &UsageError{Code: "NO_UPDATES", Message: "specify at least one of --changelog, --changelog-file, --channel, --min-os"}
+	if !changelog.set && !changelogFile.set && !channel.set && !minOS.set && !sparkleEdSignature.set {
+		return &UsageError{Code: "NO_UPDATES", Message: "specify at least one of --changelog, --changelog-file, --channel, --min-os, --sparkle-ed-signature"}
 	}
 	var in client.ReleaseUpdateInput
 	if changelog.set {
@@ -255,6 +259,9 @@ func (a *App) runReleaseUpdate(ctx context.Context, args []string) error {
 	}
 	if minOS.set {
 		in.MinOS = &minOS.value
+	}
+	if sparkleEdSignature.set {
+		in.SparkleEdSignature = &sparkleEdSignature.value
 	}
 	c, _, err := a.newClient(true)
 	if err != nil {
@@ -432,7 +439,7 @@ func (a *App) runReleaseUpload(ctx context.Context, args []string) error {
 	if err := applySpecOverrides(&spec, *platform, *arch, *inst, ""); err != nil {
 		return err
 	}
-	applySharedReleaseDefaults(&spec, meta.version, meta.build, meta.channel, meta.minOS, notes)
+	applySharedReleaseDefaults(&spec, meta.version, meta.build, meta.channel, meta.minOS, notes, meta.sparkleEdSignature)
 
 	targetVID, prodRef := strings.TrimSpace(*variantID), strings.TrimSpace(meta.product)
 	if targetVID == "" && prodRef == "" {
@@ -564,7 +571,7 @@ func (a *App) outputUploadDryRun(spec ArtifactSpec, productRef, productAction, v
 	)
 }
 
-func loadPublishSpecs(manifest *ReleaseManifest, manifestBase, dirPath string, artifactFlags, posFiles []string, ver string, build int64, ch, minOS, notes string) ([]ArtifactSpec, error) {
+func loadPublishSpecs(manifest *ReleaseManifest, manifestBase, dirPath string, artifactFlags, posFiles []string, ver string, build int64, ch, minOS, notes, sparkleEdSignature string) ([]ArtifactSpec, error) {
 	var specs []ArtifactSpec
 	if manifest != nil {
 		for _, ma := range manifest.Artifacts {
@@ -578,6 +585,7 @@ func loadPublishSpecs(manifest *ReleaseManifest, manifestBase, dirPath string, a
 			}
 			s.VariantID, s.DisplayName, s.Identifier = strings.TrimSpace(ma.VariantID), strings.TrimSpace(ma.DisplayName), strings.TrimSpace(ma.Identifier)
 			s.MinOS, s.Version, s.Channel, s.Changelog = firstNonEmpty(ma.MinOS, minOS), firstNonEmpty(ma.Version, ver, s.Version), firstNonEmpty(ma.Channel, ch), firstNonEmpty(ma.Changelog, notes)
+			s.SparkleEdSignature = firstNonEmpty(ma.SparkleEdSignature, sparkleEdSignature)
 			if s.Build = ma.Build; s.Build == 0 {
 				s.Build = build
 			}
@@ -598,7 +606,7 @@ func loadPublishSpecs(manifest *ReleaseManifest, manifestBase, dirPath string, a
 		sort.Strings(names)
 		for _, n := range names {
 			s := DetectArtifact(filepath.Join(dirPath, n))
-			applySharedReleaseDefaults(&s, ver, build, ch, minOS, notes)
+			applySharedReleaseDefaults(&s, ver, build, ch, minOS, notes, sparkleEdSignature)
 			specs = append(specs, s)
 		}
 	}
@@ -607,12 +615,12 @@ func loadPublishSpecs(manifest *ReleaseManifest, manifestBase, dirPath string, a
 		if err != nil {
 			return nil, err
 		}
-		applySharedReleaseDefaults(&s, ver, build, ch, minOS, notes)
+		applySharedReleaseDefaults(&s, ver, build, ch, minOS, notes, sparkleEdSignature)
 		specs = append(specs, s)
 	}
 	for _, fp := range posFiles {
 		s := DetectArtifact(fp)
-		applySharedReleaseDefaults(&s, ver, build, ch, minOS, notes)
+		applySharedReleaseDefaults(&s, ver, build, ch, minOS, notes, sparkleEdSignature)
 		specs = append(specs, s)
 	}
 	if len(specs) == 0 {
@@ -668,6 +676,7 @@ func (a *App) runReleasePublish(ctx context.Context, args []string) error {
 	effProd, effName, effDesc := strings.TrimSpace(meta.product), strings.TrimSpace(*productName), *description
 	effVer, effBuild, effChan, effMinOS := strings.TrimSpace(meta.version), meta.build, strings.TrimSpace(meta.channel), strings.TrimSpace(meta.minOS)
 	effCreate, effPublic, effNotes, effNotesFile := meta.createMissing, *makePublic, meta.changelog, meta.changelogFile
+	effSparkleEdSignature := meta.sparkleEdSignature
 	if manifest != nil {
 		effProd, effName, effDesc = firstNonEmpty(effProd, manifest.Product), firstNonEmpty(effName, manifest.ProductName), firstNonEmpty(effDesc, manifest.Description)
 		effVer, effChan, effMinOS = firstNonEmpty(effVer, manifest.Version), firstNonEmpty(effChan, manifest.Channel), firstNonEmpty(effMinOS, manifest.MinOS)
@@ -681,6 +690,7 @@ func (a *App) runReleasePublish(ctx context.Context, args []string) error {
 				effNotesFile = filepath.Join(manifestBase, effNotesFile)
 			}
 		}
+		effSparkleEdSignature = firstNonEmpty(effSparkleEdSignature, manifest.SparkleEdSignature)
 	}
 	if effProd == "" {
 		return &UsageError{Code: "MISSING_PRODUCT", Message: "--product <id|slug> is required"}
@@ -692,7 +702,7 @@ func (a *App) runReleasePublish(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	specs, err := loadPublishSpecs(manifest, manifestBase, *dirPath, artifactFlags, posFiles, effVer, effBuild, effChan, effMinOS, sharedNotes)
+	specs, err := loadPublishSpecs(manifest, manifestBase, *dirPath, artifactFlags, posFiles, effVer, effBuild, effChan, effMinOS, sharedNotes, effSparkleEdSignature)
 	if err != nil {
 		return err
 	}
@@ -836,7 +846,7 @@ func (a *App) runReleasePublish(ctx context.Context, args []string) error {
 		}
 		req := client.UploadRequest{
 			VariantID: results[i].VariantID, FilePath: it.Spec.FilePath, Version: it.Spec.Version, Build: it.Spec.Build,
-			Channel: it.Spec.Channel, MinOS: it.Spec.MinOS, Changelog: it.Spec.Changelog, Smart: it.SmartUpload, NoLANCache: meta.noLANCache, UpdateIcon: meta.updateIcon,
+			Channel: it.Spec.Channel, MinOS: it.Spec.MinOS, Changelog: it.Spec.Changelog, SparkleEdSignature: it.Spec.SparkleEdSignature, Smart: it.SmartUpload, NoLANCache: meta.noLANCache, UpdateIcon: meta.updateIcon,
 		}
 		var explicitKey, identity, opKey string
 		if keys.receipts {
@@ -1015,8 +1025,9 @@ func (a *App) runReleasePublish(ctx context.Context, args []string) error {
 	return retErr
 }
 
-func applySharedReleaseDefaults(s *ArtifactSpec, version string, build int64, channel, minOS, changelog string) {
+func applySharedReleaseDefaults(s *ArtifactSpec, version string, build int64, channel, minOS, changelog, sparkleEdSignature string) {
 	s.Version, s.Channel, s.MinOS, s.Changelog = firstNonEmpty(version, s.Version), firstNonEmpty(channel, s.Channel), firstNonEmpty(minOS, s.MinOS), firstNonEmpty(changelog, s.Changelog)
+	s.SparkleEdSignature = firstNonEmpty(sparkleEdSignature, s.SparkleEdSignature)
 	if build > 0 {
 		s.Build = build
 	}

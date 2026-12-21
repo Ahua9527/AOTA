@@ -1,13 +1,13 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type FormEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Field, Modal, useFeedback } from '../components/Feedback'
 import { Icon, PlatformIcon } from '../components/Icon'
 import { ClickToCopyUrl, CopyButton, EmptyState, ProductIcon, QrCodeImage, SegmentedControl, SelectField, SpecularCard, StatusPill, Switch, Tooltip, type SelectOption } from '../components/Primitives'
 import {
   copyText, createShareLink, createVariant, deleteProduct, deleteProductWebhook, deleteRelease, deleteShareLink,
-  deleteVariant, getProduct, getProductWebhook, getVariantSigning, listShareLinks, parseApp, refreshProductIcon,
+  deleteVariant, getProduct, getProductWebhook, getVariantSigning, listShareLinks, refreshProductIcon,
   resignRelease, saveProductWebhook, testProductWebhook, updateProduct, updateRelease, updateVariant,
-  uploadProductIcon, uploadRelease, type UploadResponse,
+  uploadProductIcon,
 } from '../lib/api'
 import {
   firstLine, formatBytes, formatDateTime, formatShortDate, isProfileExpired, joinClasses,
@@ -97,7 +97,6 @@ export function WorkbenchPage({ productID, isAdmin, onChanged }: { productID: st
   const [tab, setTab] = useState<WorkbenchTab>('releases')
   const [activePlatform, setActivePlatform] = useState<Platform>('ios')
   const [activeVariantID, setActiveVariantID] = useState('')
-  const [publishing, setPublishing] = useState(false)
   const [expandedRelease, setExpandedRelease] = useState('')
   const [qrOpen, setQrOpen] = useState(false)
   const [iconRev, setIconRev] = useState(0)
@@ -124,7 +123,6 @@ export function WorkbenchPage({ productID, isAdmin, onChanged }: { productID: st
 
   useEffect(() => {
     setTab('releases')
-    setPublishing(false)
     setExpandedRelease('')
     setIconRev(0)
     void load()
@@ -257,22 +255,6 @@ export function WorkbenchPage({ productID, isAdmin, onChanged }: { productID: st
                 <Icon name="external" size={16} />
               </a>
             </Tooltip>
-            {tab === 'releases' && publishing ? (
-              <button type="button" className="btn btn--outline" onClick={() => setPublishing(false)}>
-                <Icon name="back" size={14} />
-                <span>{t('workbench.backToReleases')}</span>
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="btn btn--primary"
-                disabled={!activeVariant}
-                onClick={() => { setTab('releases'); setPublishing(true) }}
-              >
-                <Icon name="upload" size={14} />
-                <span>{t('workbench.publishNew')}</span>
-              </button>
-            )}
           </div>
         </div>
 
@@ -280,7 +262,7 @@ export function WorkbenchPage({ productID, isAdmin, onChanged }: { productID: st
           <SegmentedControl<WorkbenchTab>
             ariaLabel={t('workbench.workspaceTabsAria')}
             value={tab}
-            onChange={(next) => { setTab(next); if (next !== 'releases') setPublishing(false) }}
+            onChange={setTab}
             options={[
               { value: 'releases', label: t('workbench.tabReleases'), count: detail.usage?.release_count ?? 0 },
               { value: 'distribution', label: t('workbench.tabDistribution') },
@@ -305,12 +287,12 @@ export function WorkbenchPage({ productID, isAdmin, onChanged }: { productID: st
           />
         ) : (
           <div className="wb-section-stack">
-            <section className={joinClasses('wb-releases-card', publishing && activeVariant && 'wb-releases-card--bar-only')}>
+            <section className="wb-releases-card">
               <div className="wb-platform-bar">
                 <SegmentedControl<Platform>
                   ariaLabel={t('workbench.switchPlatformAria')}
                   value={activePlatform}
-                  onChange={(p) => { setActivePlatform(p); setPublishing(false) }}
+                  onChange={setActivePlatform}
                   options={groups.map(([p, vs]) => ({
                     value: p,
                     label: platformLabel(p),
@@ -393,18 +375,12 @@ export function WorkbenchPage({ productID, isAdmin, onChanged }: { productID: st
                 </div>
               ) : null}
 
-              {publishing && activeVariant ? null : releaseRows.length === 0 ? (
+              {releaseRows.length === 0 ? (
                 <div className="wb-empty-inset">
                   <EmptyState
-                    icon="upload"
+                    icon="box"
                     title={t('workbench.noReleaseTitle', { platform: platformLabel(activePlatform) })}
                     description={t('workbench.noReleaseDesc')}
-                    action={
-                      <button type="button" className="btn btn--primary" onClick={() => setPublishing(true)}>
-                        <Icon name="upload" size={14} />
-                        <span>{t('workbench.publishFirst')}</span>
-                      </button>
-                    }
                   />
                 </div>
               ) : (
@@ -550,17 +526,6 @@ export function WorkbenchPage({ productID, isAdmin, onChanged }: { productID: st
               )}
             </section>
 
-            {publishing && activeVariant ? (
-              <PublishPanel
-                key={`${activeVariant.id}-${publishing}`}
-                product={product}
-                iconCacheKey={iconCacheKey}
-                variants={activeVariants}
-                initialVariant={activeVariant}
-                onCancel={() => setPublishing(false)}
-                onPublished={async () => { setIconRev((n) => n + 1); await load(); onChanged() }}
-              />
-            ) : null}
           </div>
         )
       ) : tab === 'distribution' ? (
@@ -1417,216 +1382,5 @@ function VariantModal({
         </div>
       </form>
     </Modal>
-  )
-}
-
-function PublishPanel({
-  product, iconCacheKey, variants, initialVariant, onCancel, onPublished,
-}: {
-  product: ProductDetail['product']
-  iconCacheKey: string
-  variants: AdminVariant[]
-  initialVariant: AdminVariant
-  onCancel: () => void
-  onPublished: () => Promise<void>
-}) {
-  const { t } = useTranslation()
-  const { notify } = useFeedback()
-  const [variantID, setVariantID] = useState(initialVariant.id)
-  const [file, setFile] = useState<File | null>(null)
-  const [version, setVersion] = useState('')
-  const [build, setBuild] = useState('')
-  const [channel, setChannel] = useState('')
-  const [changelog, setChangelog] = useState('')
-  const [updateIcon, setUpdateIcon] = useState(false)
-  const [parsing, setParsing] = useState(false)
-  const [parseNote, setParseNote] = useState('')
-  const [dragging, setDragging] = useState(false)
-  const [progress, setProgress] = useState<number | null>(null)
-  const [error, setError] = useState('')
-  const [receipt, setReceipt] = useState<UploadResponse | null>(null)
-  const inputRef = useRef<HTMLInputElement>(null)
-  const variant = variants.find((v) => v.id === variantID) || initialVariant
-  const { platform } = variant
-  const accepting = PLATFORM_DEFAULTS[platform].accept
-
-  async function handleFile(next: File | null) {
-    setFile(next); setError(''); setReceipt(null); setParseNote('')
-    if (!next || !/\.(ipa|apk)$/i.test(next.name)) return
-    setParsing(true)
-    try {
-      const p = await parseApp(next)
-      if (p.version_name || p.version) setVersion(p.version_name || p.version || '')
-      const b = p.version_code ?? p.build
-      if (b !== undefined && b !== '') setBuild(String(b))
-      const det = p.bundle_id || p.package_name || p.app_name || ''
-      const minOS = parsedMinOSLabel(p.min_os || p.min_sdk)
-      if (det) setParseNote(t('workbench.parsedNote', { id: det, minOS: minOS ? t('workbench.parsedMinOSSuffix', { minOS }) : '' }))
-    } catch {
-      setParseNote(t('workbench.parseFallback'))
-    } finally {
-      setParsing(false)
-    }
-  }
-
-  async function submit(e: FormEvent) {
-    e.preventDefault()
-    if (!file) { setError(t('workbench.errSelectFile')); return }
-    if (!version.trim()) { setError(t('workbench.errVersionRequired')); return }
-    setError(''); setProgress(0)
-    const form = new FormData()
-    form.append('variant_id', variant.id)
-    form.append('app_file', file)
-    form.append('version', version.trim())
-    if (build.trim()) form.append('build', build.trim())
-    if (channel.trim()) form.append('channel', channel.trim())
-    if (changelog.trim()) form.append('changelog', changelog.trim())
-    if (updateIcon) form.append('update_icon', 'true')
-    try {
-      const res = await uploadRelease(form, setProgress)
-      setReceipt(res)
-      setProgress(null)
-      notify(t('workbench.publishedToast'), 'success')
-      await onPublished()
-    } catch (err) {
-      setProgress(null)
-      setError(err instanceof Error ? err.message : t('workbench.uploadFailedRetry'))
-    }
-  }
-
-  const pinnedLink = receipt ? `${window.location.origin}/products/${product.slug}?r=${receipt.release.id}` : ''
-  const displaySize = formatBytes(file?.size)
-  const previewMetaParts = [version ? `v${version}` : t('workbench.previewVersionPlaceholder'), build ? `Build ${build}` : '', displaySize].filter(Boolean)
-
-  return (
-    <div className="pub-grid">
-      <section className="panel-card">
-        {receipt ? (
-          <div className="receipt-card">
-            <StatusPill tone="ready" label={t('workbench.publishSuccessBadge')} />
-            <h2 className="receipt-title">{t('workbench.publishSuccessTitle', { label: releaseLabel(receipt.release.version, receipt.release.build) })}</h2>
-            <div className="receipt-body">
-              <QrCodeImage value={pinnedLink} size={136} alt={t('workbench.publishQrAlt')} />
-              <div className="receipt-copy">
-                <span className="drawer-label">{t('workbench.pinnedUrlLabel')}</span>
-                <code className="url-code url-code--left">{pinnedLink}</code>
-                <div className="row-actions">
-                  <CopyButton value={pinnedLink} label={t('workbench.copyPinnedLink')} copiedLabel={t('common.copied')} variant="primary" size="md" />
-                  <a className="btn btn--outline btn--md" href={pinnedLink} target="_blank" rel="noreferrer">
-                    <span>{t('workbench.openInstallPage')}</span>
-                    <Icon name="external" size={14} />
-                  </a>
-                  <button type="button" className="btn btn--ghost btn--md" onClick={onCancel}>{t('workbench.backToList')}</button>
-                </div>
-              </div>
-            </div>
-          </div>
-        ) : progress !== null ? (
-          <div className="upload-progress">
-            <div className="upload-line">
-              <span>{progress === 100 ? t('workbench.serverSigning') : t('workbench.uploadingFile', { name: file?.name })}</span>
-              <span className="tabular upload-pct">{progress}%</span>
-            </div>
-            <div className="progress-track">
-              <div className={joinClasses('progress-fill', progress === 100 && 'progress-fill--done')} style={{ width: `${progress}%` }} />
-            </div>
-            <p className="hint-line">{t('workbench.keepPageOpen')}</p>
-          </div>
-        ) : (
-          <form className="form-stack" onSubmit={submit}>
-            <div className="panel-head">
-              <div>
-                <h2 className="panel-title">{t('workbench.publishNew')}</h2>
-                <p className="panel-desc">{t('workbench.publishDesc', { platform: platformLabel(platform) })}</p>
-              </div>
-            </div>
-            {variants.length > 1 ? (
-              <div className="field">
-                <span className="field-label-text">{t('workbench.targetArchLabel')}</span>
-                <SelectField
-                  value={variantID}
-                  onChange={setVariantID}
-                  options={variants.map((v) => ({ value: v.id, label: variantOptLabel(v) }))}
-                  ariaLabel={t('workbench.targetArchLabel')}
-                />
-              </div>
-            ) : null}
-            <label
-              className={joinClasses('drop-zone', dragging && 'drop-zone--over', file && 'drop-zone--filled')}
-              onDragOver={(e) => { e.preventDefault(); setDragging(true) }}
-              onDragLeave={() => setDragging(false)}
-              onDrop={(e: DragEvent<HTMLLabelElement>) => {
-                e.preventDefault(); setDragging(false)
-                const dropped = e.dataTransfer.files?.[0]
-                if (dropped) void handleFile(dropped)
-              }}
-            >
-              <input ref={inputRef} type="file" accept={accepting} onChange={(e) => void handleFile(e.target.files?.[0] || null)} className="visually-hidden" />
-              <span className="drop-icon"><Icon name={file ? 'check' : 'upload'} size={16} /></span>
-              <span className="drop-title">{file ? file.name : t('workbench.dropTitle')}</span>
-              <span className="drop-meta">{file ? displaySize : t('workbench.dropSupport', { platform: platformLabel(platform), accept: accepting })}</span>
-              <span className="drop-action">{file ? t('workbench.replaceFile') : t('workbench.browseFile')}</span>
-            </label>
-            {parsing ? <p className="hint-line">{t('workbench.parsingMeta')}</p> : null}
-            {parseNote ? <div className="callout callout--info callout--compact"><Icon name="sparkles" size={14} /><span>{parseNote}</span></div> : null}
-            <div className="field-row-3">
-              <Field label={t('workbench.versionLabel')}><input className="input input--mono" value={version} onChange={(e) => setVersion(e.target.value)} placeholder="2.4.2" /></Field>
-              <Field label={t('workbench.buildLabel')}><input className="input input--mono" value={build} onChange={(e) => setBuild(e.target.value)} placeholder="242" inputMode="numeric" /></Field>
-              <div className="field">
-                <span className="field-label-text">{t('workbench.channelLabel')}</span>
-                <SelectField
-                  value={channel}
-                  onChange={setChannel}
-                  options={RELEASE_CHANNEL_KEYS.map((k) => ({
-                    value: k,
-                    label: k === '' ? t('workbench.channelNone') : t(`workbench.channel_${k}` as never),
-                  }))}
-                  ariaLabel={t('workbench.channelLabel')}
-                />
-              </div>
-            </div>
-            <Field label={t('workbench.changelogLabel')}>
-              <textarea className="input textarea" value={changelog} onChange={(e) => setChangelog(e.target.value)} rows={4} placeholder={t('workbench.changelogTextareaPlaceholder')} />
-            </Field>
-            <Switch
-              checked={updateIcon}
-              onChange={setUpdateIcon}
-              label={t('workbench.updateIconLabel')}
-              description={product.icon_custom ? t('workbench.updateIconDescCustom') : t('workbench.updateIconDescAuto')}
-            />
-            {error ? <p className="form-error" role="alert">{error}</p> : null}
-            <div className="row-actions">
-              <button type="submit" className="btn btn--primary" disabled={parsing}>
-                <Icon name="upload" size={14} />
-                <span>{t('workbench.publishNow')}</span>
-              </button>
-              <button type="button" className="btn btn--ghost" onClick={onCancel}>{t('common.cancel')}</button>
-            </div>
-          </form>
-        )}
-      </section>
-
-      <aside className="pub-preview-wrap" aria-label={t('workbench.livePreviewAria')}>
-        <div className="pub-preview-head">
-          <span className="pub-preview-label">{t('workbench.livePreviewLabel')}</span>
-        </div>
-        <div className="pub-preview-phone">
-          <ProductIcon src={product.icon_url} cacheKey={iconCacheKey} name={product.name} className="preview-icon" />
-          <strong className="preview-name">{product.name}</strong>
-          <span className="preview-meta">
-            {previewMetaParts.map((part, idx) => <span key={idx}>{part}</span>)}
-          </span>
-          <div className="preview-notes-box">
-            <span className="preview-notes-head">{t('workbench.changelogLabel')}</span>
-            {changelog.trim() ? (
-              <p className="preview-note">{firstLine(changelog)}</p>
-            ) : (
-              <p className="preview-note preview-note--empty">{t('workbench.previewNotesEmpty')}</p>
-            )}
-          </div>
-          <span className="preview-cta">{platform === 'ios' ? t('workbench.previewCtaIOS') : t('workbench.previewCtaOther')}</span>
-        </div>
-      </aside>
-    </div>
   )
 }
