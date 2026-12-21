@@ -131,18 +131,27 @@ func ConsumeUDIDClaim(db *gorm.DB) gin.HandlerFunc {
 					Ts:         now,
 				})
 			} else {
-				recordTelemetryEvent(qdb, store.Event{
-					Type:      "udid.claim_failed",
-					VariantID: c.Query("variant"),
-					ReleaseID: c.Query("r"),
-					SessionID: sessionIDFromContext(c, ""),
-					Status:    "failed",
-					ErrorCode: "INVALID_OR_EXPIRED_CLAIM",
-					IP:        c.ClientIP(),
-					UA:        c.Request.UserAgent(),
-					Extra:     encodeExtraJSON(map[string]any{"path": c.Request.URL.Path}),
-					Ts:        now,
-				})
+				// Safari / iOS Settings sometimes replays the one-time claim redirect URL
+				// seconds after the first request already succeeded and issued a device cookie.
+				// Treat a replay from the already-bound device as idempotent rather than a failure.
+				var prev store.UDIDNonce
+				alreadyBound := qdb.Select("device_id").
+					Where("claim_token_hash = ? AND used = ? AND claim_used = ?", deviceTokenHash(claim), true, true).
+					Take(&prev).Error == nil && prev.DeviceID != "" && resolveBoundDeviceID(qdb, c) == prev.DeviceID
+				if !alreadyBound {
+					recordTelemetryEvent(qdb, store.Event{
+						Type:      "udid.claim_failed",
+						VariantID: c.Query("variant"),
+						ReleaseID: c.Query("r"),
+						SessionID: sessionIDFromContext(c, ""),
+						Status:    "failed",
+						ErrorCode: "INVALID_OR_EXPIRED_CLAIM",
+						IP:        c.ClientIP(),
+						UA:        c.Request.UserAgent(),
+						Extra:     encodeExtraJSON(map[string]any{"path": c.Request.URL.Path}),
+						Ts:        now,
+					})
+				}
 			}
 		} else {
 			recordTelemetryEvent(db.WithContext(c.Request.Context()), store.Event{

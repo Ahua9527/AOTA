@@ -314,6 +314,8 @@ export interface TelemetrySummary {
     total_events: number
     total_sessions: number
     truncated?: boolean
+    filtered_bot_events?: number
+    include_bots?: boolean
   }
   funnel: TelemetryFunnelStep[]
   latencies: {

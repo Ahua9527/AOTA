@@ -20,6 +20,7 @@ export function TelemetryPanel({
   const [days, setDays] = useState<WindowChoice>('7')
   const [productID, setProductID] = useState('')
   const [variantID, setVariantID] = useState('')
+  const [includeBots, setIncludeBots] = useState(false)
   const [data, setData] = useState<TelemetrySummary | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -32,6 +33,7 @@ export function TelemetryPanel({
         days,
         productID: variantID ? undefined : productID || undefined,
         variantID: variantID || undefined,
+        includeBots,
       })
       setData(res)
     } catch (e: unknown) {
@@ -39,7 +41,7 @@ export function TelemetryPanel({
     } finally {
       setLoading(false)
     }
-  }, [days, productID, variantID, t])
+  }, [days, productID, variantID, includeBots, t])
 
   useEffect(() => { void load() }, [load])
 
@@ -201,6 +203,19 @@ export function TelemetryPanel({
             <Icon name="refresh" size={14} />
             <span>{t('telemetry.refresh')}</span>
           </button>
+          {(data?.window.filtered_bot_events || includeBots) ? (
+            <button
+              type="button"
+              className={joinClasses('btn btn--xs', includeBots ? 'btn--secondary' : 'btn--ghost')}
+              onClick={() => setIncludeBots((v) => !v)}
+            >
+              <span>
+                {includeBots
+                  ? t('telemetry.botsIncluded', { count: data?.window.filtered_bot_events || 0 })
+                  : t('telemetry.botsFiltered', { count: data?.window.filtered_bot_events || 0 })}
+              </span>
+            </button>
+          ) : null}
         </div>
         <SegmentedControl<WindowChoice>
           ariaLabel={t('records.dateFromAria')}

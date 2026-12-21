@@ -8,7 +8,7 @@ import { LanguageToggle } from './components/LanguageToggle'
 import { MobilePage } from './components/MobilePage'
 import { ThemeToggle } from './components/ThemeToggle'
 import { useClientInfo, useMediaQuery } from './hooks'
-import { AccessRequiredError, fetchProduct, unlockProduct } from './lib/api'
+import { AccessRequiredError, ApiError, fetchProduct, isTransientLoadError, unlockProduct } from './lib/api'
 import { pickVariant, type ClientInfo } from './lib/platform'
 import { hasAvailableRelease } from './lib/releaseState'
 import { trackTelemetry } from './lib/telemetry'
@@ -55,6 +55,7 @@ export function App() {
   const { t, i18n } = useTranslation()
   const [data, setData] = useState<ProductPayload | null>(null)
   const [error, setError] = useState('')
+  const [errorCode, setErrorCode] = useState<'load_error' | 'product_unpublished'>('load_error')
   const [loading, setLoading] = useState(true)
   const [gate, setGate] = useState<AccessRequiredError | null>(null)
   const [shareInvalid, setShareInvalid] = useState(false)
@@ -85,14 +86,14 @@ export function App() {
       return
     }
     if ((error || !data) && key) {
-      const sig = `err:${key}:${error}`
+      const sig = `err:${key}:${errorCode}:${error}`
       if (trackedBlocked.current !== sig) {
         trackedBlocked.current = sig
         trackTelemetry({
           type: 'page.blocked',
           productID: key,
           status: 'blocked',
-          errorCode: 'load_error',
+          errorCode,
           extra: { message: error, path: window.location.pathname },
         })
       }
@@ -136,20 +137,38 @@ export function App() {
   }, [loading, gate, shareInvalid, error, data, key, reqPlatform, client, desktopLayout, releaseParam])
 
   useEffect(() => {
-    if (!key) { setLoading(false); setError(i18n.t('common.noProduct')); return }
+    if (!key) { setLoading(false); setError(i18n.t('common.noProduct')); setErrorCode('load_error'); return }
     const ac = new AbortController()
-    setLoading(true); setError('')
+    setLoading(true); setError(''); setErrorCode('load_error')
+    const sleep = (ms: number) => new Promise<void>((resolve, reject) => {
+      const id = window.setTimeout(() => { ac.signal.removeEventListener('abort', onAbort); resolve() }, ms)
+      const onAbort = () => { window.clearTimeout(id); reject(new DOMException('Aborted', 'AbortError')) }
+      ac.signal.addEventListener('abort', onAbort, { once: true })
+    })
     void (async () => {
       if (shareToken && unlocks === 0) {
         try { await unlockProduct(key, { share: shareToken }) } catch { setShareInvalid(true) }
       }
-      const p = await fetchProduct(key, ac.signal)
+      const retryDelays = [350, 900]
+      let p: ProductPayload | null = null
+      for (let attempt = 0; ; attempt++) {
+        try {
+          p = await fetchProduct(key, ac.signal)
+          break
+        } catch (err) {
+          if (ac.signal.aborted || attempt >= retryDelays.length || !isTransientLoadError(err)) throw err
+          await sleep(retryDelays[attempt])
+        }
+      }
       setData(p); setGate(null); setLoading(false); document.title = `${p.product.name} · AOTA`
     })().catch((e: unknown) => {
       if (ac.signal.aborted) return
       setLoading(false)
       if (e instanceof AccessRequiredError) { setGate(e); document.title = `${e.product.name} · AOTA` }
-      else setError(e instanceof Error ? e.message : i18n.t('common.loadFailed'))
+      else {
+        setErrorCode(e instanceof ApiError && e.code === 'NOT_PUBLISHED' ? 'product_unpublished' : 'load_error')
+        setError(e instanceof Error ? e.message : i18n.t('common.loadFailed'))
+      }
     })
     return () => ac.abort()
   }, [key, shareToken, unlocks, i18n])

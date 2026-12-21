@@ -609,3 +609,147 @@ func TestTelemetryDeliveryUploadChannelsStorageAndDownloadSources(t *testing.T) 
 		t.Fatalf("unexpected session download channels: %+v", sessChan)
 	}
 }
+
+func TestAdminTelemetrySummaryFiltersAutomatedBots(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db := openEventsTestDB(t)
+	cfg := config.Default()
+
+	prod := store.Product{ID: "prd_bot1", Slug: "bot-app", Name: "Bot App", Published: true}
+	variant := store.Variant{ID: "var_bot1", ProductID: prod.ID, Platform: "ios", Identifier: "com.example.bot", Published: true}
+	rel := store.Release{ID: "rel_bot1", VariantID: variant.ID, Version: "1.0.0", Build: 1, StoragePath: "uploads/a.ipa"}
+	for _, rec := range []any{&prod, &variant, &rel} {
+		if err := db.Create(rec).Error; err != nil {
+			t.Fatalf("seed %T: %v", rec, err)
+		}
+	}
+
+	now := time.Now()
+	seed := []store.Event{
+		{Type: "visit", ProductID: prod.ID, VariantID: variant.ID, ReleaseID: rel.ID, SessionID: "ses_human_01", Status: "ok", UA: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X)", IP: "1.2.3.4", Ts: now.Add(-5 * time.Minute)},
+		{Type: "download", ProductID: prod.ID, VariantID: variant.ID, ReleaseID: rel.ID, SessionID: "ses_human_01", Status: "ok", UA: "com.apple.appstored/1.0 iOS/18.7", IP: "1.2.3.4", Extra: `{"channel":"s3"}`, Ts: now.Add(-4 * time.Minute)},
+		{Type: "manifest.fetch", ProductID: prod.ID, VariantID: variant.ID, ReleaseID: rel.ID, Status: "failed", ErrorCode: "NON_IOS_UA", UA: "curl/8.7.1", IP: "5.6.7.8", Ts: now.Add(-3 * time.Minute)},
+		{Type: "download.failed", ProductID: prod.ID, VariantID: variant.ID, ReleaseID: rel.ID, Status: "failed", ErrorCode: "LAN_ONLY_UPLOADING", UA: "curl/8.7.1", IP: "5.6.7.9", Ts: now.Add(-2 * time.Minute)},
+		{Type: "download", ProductID: prod.ID, VariantID: variant.ID, ReleaseID: rel.ID, Status: "ok", UA: "DingTalkBot-LinkService/1.0", IP: "9.9.9.9", Extra: `{"channel":"s3"}`, Ts: now.Add(-1 * time.Minute)},
+	}
+	for i := range seed {
+		if err := db.Create(&seed[i]).Error; err != nil {
+			t.Fatalf("seed event %d: %v", i, err)
+		}
+	}
+
+	g := gin.New()
+	g.GET("/admin/api/telemetry/summary", AdminTelemetrySummary(db, cfg))
+
+	type summaryResp struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			Window struct {
+				TotalEvents       int  `json:"total_events"`
+				TotalSessions     int  `json:"total_sessions"`
+				FilteredBotEvents int  `json:"filtered_bot_events"`
+				IncludeBots       bool `json:"include_bots"`
+			} `json:"window"`
+			Failures []telemetryBucket `json:"failures"`
+		} `json:"data"`
+	}
+
+	// Default: bots/scripts filtered out
+	w := httptest.NewRecorder()
+	g.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/admin/api/telemetry/summary?days=7", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("summary status = %d", w.Code)
+	}
+	var def summaryResp
+	if err := json.Unmarshal(w.Body.Bytes(), &def); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if def.Data.Window.FilteredBotEvents != 3 || def.Data.Window.IncludeBots {
+		t.Fatalf("expected 3 filtered bot events with include_bots=false, got %+v", def.Data.Window)
+	}
+	if def.Data.Window.TotalEvents != 2 || def.Data.Window.TotalSessions != 1 || len(def.Data.Failures) != 0 {
+		t.Fatalf("expected 2 human events, 1 session, 0 failures; got %+v failures=%+v", def.Data.Window, def.Data.Failures)
+	}
+
+	// With include_bots=1: all events included
+	w2 := httptest.NewRecorder()
+	g.ServeHTTP(w2, httptest.NewRequest(http.MethodGet, "/admin/api/telemetry/summary?days=7&include_bots=1", nil))
+	var inc summaryResp
+	if err := json.Unmarshal(w2.Body.Bytes(), &inc); err != nil {
+		t.Fatalf("decode include_bots: %v", err)
+	}
+	if !inc.Data.Window.IncludeBots || inc.Data.Window.FilteredBotEvents != 3 || inc.Data.Window.TotalEvents != 5 || len(inc.Data.Failures) != 2 {
+		t.Fatalf("expected all 5 events and 2 failure buckets with include_bots=1, got %+v failures=%+v", inc.Data.Window, inc.Data.Failures)
+	}
+}
+
+func TestConsumeUDIDClaimIdempotentReplay(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db := openEventsTestDB(t)
+	now := time.Now()
+
+	dev := store.IOSDevice{ID: "dev_replay01", UDID: "00008132-001E05063C03001C", DeviceName: "iPad Test"}
+	if err := db.Create(&dev).Error; err != nil {
+		t.Fatalf("create device: %v", err)
+	}
+	claimTok := strings.Repeat("a", 64)
+	exp := now.Add(10 * time.Minute)
+	nonce := store.UDIDNonce{
+		Nonce:          "nonce_replay01",
+		VariantID:      "var_ios",
+		ReleaseID:      "rel_ios",
+		SessionID:      "ses_replay01",
+		DeviceID:       dev.ID,
+		Used:           true,
+		ClaimTokenHash: deviceTokenHash(claimTok),
+		ClaimUsed:      false,
+		ClaimExpiresAt: &exp,
+		CreatedAt:      now.Add(-5 * time.Second),
+	}
+	if err := db.Create(&nonce).Error; err != nil {
+		t.Fatalf("create nonce: %v", err)
+	}
+
+	g := gin.New()
+	g.GET("/products/:productID", ConsumeUDIDClaim(db), func(c *gin.Context) { c.Status(http.StatusOK) })
+
+	// 1. First claim succeeds and sets registeredDeviceCookie.
+	w1 := httptest.NewRecorder()
+	req1 := httptest.NewRequest(http.MethodGet, "/products/demo?udid_claim="+claimTok, nil)
+	g.ServeHTTP(w1, req1)
+	if w1.Code != http.StatusFound {
+		t.Fatalf("first claim status = %d, want 302", w1.Code)
+	}
+	var devCookie *http.Cookie
+	for _, ck := range w1.Result().Cookies() {
+		if ck.Name == registeredDeviceCookie && ck.Value != "" {
+			devCookie = ck
+		}
+	}
+	if devCookie == nil {
+		t.Fatalf("expected %s cookie from first claim", registeredDeviceCookie)
+	}
+
+	// 2. Replay from the same bound device (carrying the cookie) must NOT record udid.claim_failed.
+	w2 := httptest.NewRecorder()
+	req2 := httptest.NewRequest(http.MethodGet, "/products/demo?udid_claim="+claimTok, nil)
+	req2.AddCookie(devCookie)
+	g.ServeHTTP(w2, req2)
+	if w2.Code != http.StatusFound {
+		t.Fatalf("replay claim status = %d, want 302", w2.Code)
+	}
+	var failCount int64
+	db.Model(&store.Event{}).Where("type = ?", "udid.claim_failed").Count(&failCount)
+	if failCount != 0 {
+		t.Fatalf("expected 0 udid.claim_failed on idempotent replay, got %d", failCount)
+	}
+
+	// 3. Replay without the device cookie STILL records udid.claim_failed.
+	w3 := httptest.NewRecorder()
+	req3 := httptest.NewRequest(http.MethodGet, "/products/demo?udid_claim="+claimTok, nil)
+	g.ServeHTTP(w3, req3)
+	db.Model(&store.Event{}).Where("type = ?", "udid.claim_failed").Count(&failCount)
+	if failCount != 1 {
+		t.Fatalf("expected 1 udid.claim_failed for unbound replay, got %d", failCount)
+	}
+}

@@ -124,6 +124,8 @@ export function MobilePage({
   const [usedLAN, setUsedLAN] = useState(false)
   const [officeOnly, setOfficeOnly] = useState(false)
   const [skippedReg, setSkippedReg] = useState(false)
+  const [retryCooling, setRetryCooling] = useState(false)
+  const [retryCount, setRetryCount] = useState(0)
   const [deviceName, setDeviceName] = useState('')
   const [feedbackCode, setFeedbackCode] = useState<FeedbackCode>('unverified_app')
   const [feedbackNote, setFeedbackNote] = useState('')
@@ -131,6 +133,8 @@ export function MobilePage({
   const label = deviceName.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '')
   const validLabel = label !== '' && [...label].length <= 128 && !/\p{Cc}/u.test(label)
   const lanProbe = useRef<AbortController | null>(null)
+  const preprobedLAN = useRef<{ href: string; ticket: string; fetchedAt: number } | null>(null)
+  const retryTimer = useRef<number | null>(null)
   const visitedBuild = useRef('')
   const blockedBuild = useRef('')
   const waitingBuild = useRef('')
@@ -145,6 +149,8 @@ export function MobilePage({
     setUsedLAN(false)
     setOfficeOnly(false)
     setSkippedReg(false)
+    setRetryCooling(false)
+    setRetryCount(0)
   }
   const progress = progressFor === build
 
@@ -153,10 +159,49 @@ export function MobilePage({
   const tablet = isIOS && client.ipad
   const expired = isIOS && isProfileExpired(release.provisioning_profile)
   const webview = isIOS && Boolean(client.inAppBrowser)
+  const ipadMismatch = !webview && isIOS && !client.ipad && release.device_family === 'ipad'
   const needsReg = isIOS && !release.provisioning_profile?.provisions_all_devices
   const udid = useUdidStatus(needsReg && !webview ? variant.id : '', release.id)
   const checkingReg = needsReg && phase === 'unbound' && udid.checking
-  useEffect(() => () => lanProbe.current?.abort(), [build])
+  useEffect(() => () => {
+    lanProbe.current?.abort()
+    if (retryTimer.current !== null) window.clearTimeout(retryTimer.current)
+  }, [build])
+
+  // Pre-probe LAN cache in the background for office clients so clicking Install
+  // triggers itms-services:// synchronously without losing iOS Safari userActivation.
+  useEffect(() => {
+    preprobedLAN.current = null
+    const href = release.actions.download
+    if (!release.lan_cache || !href || webview || expired || ipadMismatch) return
+    const controller = new AbortController()
+    const probeStart = performance.now()
+    void probeLAN(href, controller.signal).then((ticket) => {
+      if (controller.signal.aborted) return
+      const probeMs = Math.round(performance.now() - probeStart)
+      preprobedLAN.current = { href, ticket, fetchedAt: Date.now() }
+      const isOfficeOnly = Boolean(release.uploading && !ticket)
+      setOfficeOnly(isOfficeOnly)
+      trackTelemetry({
+        type: 'lan.probe',
+        productID: data.product.id,
+        variantID: variant.id,
+        releaseID: release.id,
+        status: ticket ? 'ok' : isOfficeOnly ? 'office_only' : 'miss',
+        durationMs: probeMs,
+        extra: {
+          product_id: data.product.id,
+          platform: variant.platform,
+          href,
+          path: window.location.pathname,
+          hit: Boolean(ticket),
+          uploading: Boolean(release.uploading),
+          preprobe: true,
+        },
+      })
+    })
+    return () => controller.abort()
+  }, [build, data.product.id, variant.id, variant.platform, release.id, release.lan_cache, release.uploading, release.actions.download, webview, expired, ipadMismatch])
 
   useEffect(() => {
     if (visitedBuild.current === build) return
@@ -458,10 +503,22 @@ export function MobilePage({
   let isStatePage = false
   let body: ReactNode
 
-  if (!webview && isIOS && !client.ipad && release.device_family === 'ipad') {
+  if (ipadMismatch) {
     isStatePage = true
     body = (
-      <StateBody data={data} meta={releaseMetaParts(release)}>
+      <StateBody
+        data={data}
+        meta={releaseMetaParts(release)}
+        footer={
+          <div className="sub-action-row">
+            <button type="button" className="foot-link" onClick={() => setSheet('share')}>{t('mobile.scanOnIpad')}</button>
+            {data.variants.length > 1 ? (
+              <button type="button" className="foot-link" onClick={() => setSheet('platforms')}>{t('mobile.switchOtherPlatform')}</button>
+            ) : null}
+            <button type="button" className="foot-link" onClick={() => setSheet('history')}>{t('mobile.viewReleaseNotes')}</button>
+          </div>
+        }
+      >
         <div className="status-pill status-pill--warn" role="status">
           <span className="dot" aria-hidden="true" />
           <span>{t('mobile.ipadOnlyPill')}</span>
@@ -522,39 +579,63 @@ export function MobilePage({
     )
   } else {
     const isDone = !webview && ((!isAndroid && phase === 'done') || (isAndroid && started))
-    const statusText = officeOnly && release.uploading
-      ? t('mobile.officeOnlyStatus')
-      : isAndroid
-        ? (started ? t('mobile.androidDownloadStatus') : '')
-        : phase === 'profile'
-          ? t('mobile.profileStepStatus')
-          : phase === 'done'
-            ? t('mobile.iosDoneStatus')
-            : ''
-    const statusTone = officeOnly && release.uploading ? 'warn' : isAndroid || phase === 'done' ? 'ready' : 'info'
+    const syncingExternal = Boolean(release.uploading && !release.lan_cache)
+    const statusText = syncingExternal
+      ? t('mobile.syncingCloudStatus')
+      : officeOnly && release.uploading
+        ? t('mobile.officeOnlyStatus')
+        : isAndroid
+          ? (started ? t('mobile.androidDownloadStatus') : '')
+          : phase === 'profile'
+            ? t('mobile.profileStepStatus')
+            : phase === 'done'
+              ? (retryCount >= 1 ? t('mobile.retryTroubleHint') : t('mobile.iosDoneStatus'))
+              : ''
+    const statusTone = syncingExternal || (officeOnly && release.uploading) || (phase === 'done' && retryCount >= 1)
+      ? 'warn'
+      : isAndroid || phase === 'done'
+        ? 'ready'
+        : 'info'
     const ctaLabel = probingLAN
       ? t('mobile.probingFastest')
-      : isAndroid
-        ? (started ? t('mobile.startedDownload') : t('mobile.downloadPackage'))
-        : phase === 'unbound'
-          ? (checkingReg ? t('mobile.identifyingDevice') : t('mobile.enrollDevice'))
-          : phase === 'profile'
-            ? (progress ? t('mobile.checkingStatus') : t('mobile.profileInstalledBtn'))
-            : phase === 'done'
-              ? t('mobile.installDispatched')
-              : canInstall
-                ? (preparedLAN === null ? t('mobile.installApp') : t('mobile.continueInstall'))
-                : t('mobile.notInstallable')
+      : syncingExternal
+        ? t('common.uploading')
+        : isAndroid
+          ? (started ? t('mobile.startedDownload') : t('mobile.downloadPackage'))
+          : phase === 'unbound'
+            ? (checkingReg ? t('mobile.identifyingDevice') : t('mobile.enrollDevice'))
+            : phase === 'profile'
+              ? (progress ? t('mobile.checkingStatus') : t('mobile.profileInstalledBtn'))
+              : phase === 'done'
+                ? t('mobile.installDispatched')
+                : canInstall
+                  ? (preparedLAN === null ? t('mobile.installApp') : t('mobile.continueInstall'))
+                  : t('mobile.notInstallable')
     const ctaClass = joinClasses(
       'cta',
       isDone && 'cta--done',
       !isAndroid && (phase === 'profile' || (phase === 'ready' && !canInstall)) && 'cta--secondary',
-      ((!isAndroid && (phase === 'unbound' || (phase === 'ready' && canInstall))) || (isAndroid && !started)) && 'cta--primary',
+      ((!isAndroid && (phase === 'unbound' || (phase === 'ready' && canInstall))) || (isAndroid && !started)) && !syncingExternal && 'cta--primary',
     )
-    const subLabel = isAndroid && started ? t('mobile.redownload') : phase === 'profile' ? t('mobile.redownloadProfile') : phase === 'done' ? t('mobile.retryInstall') : ''
+    const subLabel = retryCooling
+      ? t('mobile.retryCooldown')
+      : isAndroid && started
+        ? t('mobile.redownload')
+        : phase === 'profile'
+          ? t('mobile.redownloadProfile')
+          : phase === 'done'
+            ? t('mobile.retryInstall')
+            : ''
 
     async function startDownload(mode: 'normal' | 'retry' | 'switch_public' = 'normal') {
+      if (probingLAN || (mode === 'retry' && retryCooling) || syncingExternal) return
       const start = isAndroid ? downloadAndroid : installIOS
+      if (mode === 'retry') {
+        setRetryCount((n) => n + 1)
+        setRetryCooling(true)
+        if (retryTimer.current !== null) window.clearTimeout(retryTimer.current)
+        retryTimer.current = window.setTimeout(() => { retryTimer.current = null; setRetryCooling(false) }, 3000)
+      }
       if (preparedLAN !== null) {
         setPreparedLAN(null)
         start(preparedLAN, mode)
@@ -562,6 +643,15 @@ export function MobilePage({
       }
       if (!release.lan_cache || !release.actions.download || (isAndroid && started && !release.uploading)) {
         start('', mode)
+        return
+      }
+      // Use fresh background pre-probe result synchronously so iOS Safari keeps userActivation.
+      const cached = preprobedLAN.current
+      if (cached && cached.href === release.actions.download && Date.now() - cached.fetchedAt < 240_000) {
+        const isOfficeOnly = Boolean(release.uploading && !cached.ticket)
+        setOfficeOnly(isOfficeOnly)
+        if (isOfficeOnly) return
+        start(cached.ticket, mode)
         return
       }
       const controller = new AbortController()
@@ -573,6 +663,7 @@ export function MobilePage({
       if (controller.signal.aborted) return
       lanProbe.current = null
       setProbingLAN(false)
+      preprobedLAN.current = { href: release.actions.download, ticket, fetchedAt: Date.now() }
       const isOfficeOnly = Boolean(release.uploading && !ticket)
       setOfficeOnly(isOfficeOnly)
       track('lan.probe', release.actions.download, { hit: Boolean(ticket), uploading: Boolean(release.uploading) }, {
@@ -704,7 +795,7 @@ export function MobilePage({
                   type="button"
                   className={ctaClass}
                   onClick={onCta}
-                  disabled={probingLAN || checkingReg || (isIOS && phase === 'unbound' && !validLabel) || (!isAndroid && (phase === 'done' || (phase === 'ready' && !canInstall)))}
+                  disabled={probingLAN || checkingReg || syncingExternal || (isIOS && phase === 'unbound' && !validLabel) || (!isAndroid && (phase === 'done' || (phase === 'ready' && !canInstall)))}
                 >
                   {isDone ? <CheckDrawIcon size={16} /> : !probingLAN && !checkingReg && (isAndroid || phase === 'ready') ? <Icon name="download" size={16} /> : null}
                   <span>{ctaLabel}</span>
@@ -724,6 +815,7 @@ export function MobilePage({
                       <button
                         type="button"
                         className="sub-action"
+                        disabled={probingLAN || retryCooling}
                         onClick={isAndroid
                           ? () => { setStarted(false); void startDownload('retry') }
                           : () => (phase === 'done' ? void startDownload('retry') : startProfile(true))}

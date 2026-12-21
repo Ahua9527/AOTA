@@ -221,7 +221,7 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
   const recDesktopKey = recDesktopVariant ? downloadKey(recDesktopVariant, recDesktopRel) : ''
   const recDesktopDone = matchesReleaseKey(downloaded, recDesktopKey)
   const recDesktopProbing = matchesReleaseKey(probingKey, recDesktopKey)
-  const recDesktopOfficeOnly = Boolean(recDesktopRel?.uploading) && matchesReleaseKey(officeOnly, recDesktopKey)
+  const recDesktopOfficeOnly = Boolean(recDesktopRel?.uploading) && (!recDesktopRel?.lan_cache || matchesReleaseKey(officeOnly, recDesktopKey))
 
   const iosCopyKey = iosRel ? `ios:${iosRel.id}` : ''
   const iosCopied = matchesReleaseKey(copiedKey, iosCopyKey)
@@ -229,7 +229,7 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
   const androidKey = androidVariant ? downloadKey(androidVariant, androidRel) : ''
   const androidDone = matchesReleaseKey(downloaded, androidKey)
   const androidProbing = matchesReleaseKey(probingKey, androidKey)
-  const androidOfficeOnly = Boolean(androidRel?.uploading) && matchesReleaseKey(officeOnly, androidKey)
+  const androidOfficeOnly = Boolean(androidRel?.uploading) && (!androidRel?.lan_cache || matchesReleaseKey(officeOnly, androidKey))
   const desktopGroups = DESKTOP_PLATFORMS.map((p) => [p, variants.filter((v) => v.platform === p)] as const).filter(([, vs]) => vs.length > 0)
   const isMobileClient = client.ios || client.android
 
@@ -356,7 +356,7 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
                 const rel = selectedRelease(v, active)
                 const key = downloadKey(v, rel)
                 const done = matchesReleaseKey(downloaded, key)
-                const showOfficeOnly = Boolean(rel?.uploading) && matchesReleaseKey(officeOnly, key)
+                const showOfficeOnly = Boolean(rel?.uploading) && (!rel?.lan_cache || matchesReleaseKey(officeOnly, key))
                 const probing = matchesReleaseKey(probingKey, key)
                 const isRec = Boolean(rel) && !done && rec?.id === v.id
                 const ext = extLabel(v, rel)

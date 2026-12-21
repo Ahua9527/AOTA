@@ -59,7 +59,11 @@ func ProductDetailJSON(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		key := coalesceFirstNonEmpty(c.Param("productID"), c.Param("slug"))
 		domains := resolvePublicDomains(c, db, cfg)
+		officeClient := cfg.Server.LANCache.Origin != "" && isOfficeClient(cfg.Server.LANCache.OfficeNetworks, c.ClientIP())
 		cacheKey := "prod:" + key + "\x00" + domains.Primary + "\x00" + domains.DownloadBase
+		if officeClient {
+			cacheKey += "\x00lan"
+		}
 		cached, gen, ok := cacheGet[[]byte](db, cacheKey)
 		if ok {
 			c.Data(http.StatusOK, "application/json; charset=utf-8", cached)
@@ -72,7 +76,7 @@ func ProductDetailJSON(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			return
 		}
 		if !product.Published {
-			errJSON(c, http.StatusNotFound, "NOT_FOUND", "product not published")
+			errJSON(c, http.StatusNotFound, "NOT_PUBLISHED", "product not published")
 			return
 		}
 		allowed, grant, err := productAccess(c, db, product)
@@ -111,7 +115,7 @@ func ProductDetailJSON(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 				if r.LANOnly {
 					rd["uploading"] = true
 				}
-				if cfg.Server.LANCache.Origin != "" && strings.HasPrefix(r.StoragePath, "s3://") {
+				if officeClient && strings.HasPrefix(r.StoragePath, "s3://") {
 					rd["lan_cache"] = true
 				}
 				if p, ok := profileMap[r.ID]; ok {

@@ -356,3 +356,76 @@ func TestProductLatestReleasePicksHighestBuildAndFilters(t *testing.T) {
 		t.Fatalf("non-public product must omit download_url: %d %v", code, d)
 	}
 }
+
+func TestProductDetailJSONOfficeLANCacheAndUnpublishedCode(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db := openProductsAPITestDB(t)
+	cfg := config.Default()
+	cfg.Server.PrivateS3 = true
+	cfg.Server.LANCache.Origin = "https://lan.example.com"
+	cfg.Server.LANCache.OfficeNetworks = []string{"203.0.113.10/32", "2001:db8:abcd::/48"}
+
+	pub := store.Product{ID: "prd_lan_pub", Slug: "lan-pub", Name: "LAN Pub", Published: true}
+	draft := store.Product{ID: "prd_lan_draft", Slug: "lan-draft", Name: "LAN Draft", Published: false}
+	v := store.Variant{ID: "var_lan_ios", ProductID: pub.ID, Platform: "ios", Identifier: "com.example.lan", Published: true}
+	rel := store.Release{ID: "rel_lan_1", VariantID: v.ID, Version: "1.0.0", Build: 1, StoragePath: "s3://bucket/app.ipa"}
+	for _, rec := range []any{&pub, &draft, &v, &rel} {
+		if err := db.Create(rec).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Model(&draft).Update("published", false).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	g := gin.New()
+	if err := g.SetTrustedProxies([]string{"127.0.0.1"}); err != nil {
+		t.Fatal(err)
+	}
+	g.GET("/api/products/:productID", ProductDetailJSON(db, cfg))
+
+	fetch := func(path, forwarded string) (int, map[string]any) {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.RemoteAddr = "127.0.0.1:12345"
+		if forwarded != "" {
+			req.Header.Set("X-Forwarded-For", forwarded)
+		}
+		g.ServeHTTP(w, req)
+		var env map[string]any
+		_ = json.Unmarshal(w.Body.Bytes(), &env)
+		return w.Code, env
+	}
+
+	// External client must NOT get lan_cache: true
+	code, env := fetch("/api/products/lan-pub", "198.51.100.7")
+	if code != http.StatusOK {
+		t.Fatalf("external status = %d", code)
+	}
+	extRel := env["data"].(map[string]any)["variants"].([]any)[0].(map[string]any)["latest_release"].(map[string]any)
+	if extRel["lan_cache"] != nil {
+		t.Fatalf("external client should omit lan_cache, got %v", extRel["lan_cache"])
+	}
+
+	// Office IPv4 and IPv6 clients MUST get lan_cache: true (cache must not cross-contaminate)
+	for _, officeIP := range []string{"203.0.113.10", "2001:db8:abcd:1234::5"} {
+		code, env = fetch("/api/products/lan-pub", officeIP)
+		if code != http.StatusOK {
+			t.Fatalf("office %s status = %d", officeIP, code)
+		}
+		offRel := env["data"].(map[string]any)["variants"].([]any)[0].(map[string]any)["latest_release"].(map[string]any)
+		if offRel["lan_cache"] != true {
+			t.Fatalf("office %s expected lan_cache=true, got %v", officeIP, offRel["lan_cache"])
+		}
+	}
+
+	// Unpublished product returns NOT_PUBLISHED
+	code, env = fetch("/api/products/lan-draft", "198.51.100.7")
+	if code != http.StatusNotFound {
+		t.Fatalf("draft status = %d, want 404", code)
+	}
+	errObj := env["error"].(map[string]any)
+	if errObj["code"] != "NOT_PUBLISHED" {
+		t.Fatalf("draft error code = %v, want NOT_PUBLISHED", errObj["code"])
+	}
+}
