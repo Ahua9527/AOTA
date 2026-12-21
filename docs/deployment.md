@@ -46,6 +46,10 @@ Verify health:
 curl -fsS http://127.0.0.1:8000/healthz
 ```
 
+### Sparkle appcast for macOS
+
+For a public product, configure Sparkle 2 with `https://your-domain.example/sparkle/<product-slug>/appcast.xml`. Generate the EdDSA signature on the build host and pass it with `--sparkle-ed-signature` or `sparkle_ed_signature` in the release manifest. The server preserves the package and publisher-provided signature, and does not perform macOS signing, notarization, or Sparkle private-key signing. Releases without a Sparkle signature remain publishable and are listed without `sparkle:edSignature`.
+
 ### Reverse Proxy (HTTPS Required for iOS OTA)
 
 iOS `itms-services://` OTA installation requires a valid HTTPS certificate. Example Caddyfile:

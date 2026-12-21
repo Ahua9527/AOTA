@@ -136,6 +136,11 @@ func (p *lanPublisher) upload(smart bool) gin.HandlerFunc {
 			params = smartUploadParams(prep.Target, formUploadFields(c), parsed)
 			name = smartUploadFilename(file.Filename, params.Version, ext)
 		}
+		params.SparkleEdSignature, err = normalizeSparkleEdSignature(params.SparkleEdSignature)
+		if err != nil {
+			errJSON(c, http.StatusBadRequest, "BAD_REQUEST", err.Error())
+			return
+		}
 
 		notarized, err := p.sign(c, prep, params, path)
 		if err != nil {
@@ -153,7 +158,7 @@ func (p *lanPublisher) upload(smart bool) gin.HandlerFunc {
 		}
 		commit := lanPublishCommit{
 			VariantID: params.VariantID, FileName: name, Identifier: params.Identifier, Version: params.Version,
-			Build: params.Build, Channel: params.Channel, MinOS: params.MinOS, Changelog: params.Changelog,
+			Build: params.Build, Channel: params.Channel, MinOS: params.MinOS, Changelog: params.Changelog, SparkleEdSignature: params.SparkleEdSignature,
 			SHA256: sha, Size: size, Notarized: notarized, Icon: extractUploadIcon(ctx, params, path, ext),
 			IconExplicit: params.IconBase64 != "",
 			ClientIP:     c.ClientIP(), UserAgent: c.Request.UserAgent(), Smart: smart, UpdateIcon: params.UpdateIcon,

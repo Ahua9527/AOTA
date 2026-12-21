@@ -386,6 +386,9 @@ func uploadFields(req UploadRequest) map[string]string {
 			fields[k] = v
 		}
 	}
+	if req.SparkleEdSignature != "" {
+		fields["sparkle_ed_signature"] = req.SparkleEdSignature
+	}
 	if req.Build > 0 {
 		fields["build"] = strconv.FormatInt(req.Build, 10)
 	}

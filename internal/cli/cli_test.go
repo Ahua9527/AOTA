@@ -521,6 +521,9 @@ func TestReleaseUpdateCLI(t *testing.T) {
 	if rel := release("--channel", ""); rel["channel"] != nil || rel["min_os"] != "13" || rel["changelog"] != "from file" {
 		t.Errorf("after clearing channel: %v", rel)
 	}
+	if rel := release("--sparkle-ed-signature", strings.Repeat("A", 86)); rel["sparkle_ed_signature"] == nil {
+		t.Errorf("after setting Sparkle signature: %v", rel)
+	}
 
 	if code, _, _, _ := runCLI(t, "", "release", "update", "rel_missing", "--channel", "x"); code != client.ExitNotFound {
 		t.Errorf("missing release: exit %d, want %d", code, client.ExitNotFound)
@@ -538,7 +541,7 @@ func TestReleaseUpdateCLI(t *testing.T) {
 	for _, c := range env["data"].(map[string]any)["commands"].([]any) {
 		if m := c.(map[string]any); m["path"] == "release update <release-id>" {
 			found = true
-			for _, f := range []string{"--changelog", "--changelog-file", "--channel", "--min-os"} {
+			for _, f := range []string{"--changelog", "--changelog-file", "--channel", "--min-os", "--sparkle-ed-signature"} {
 				if !strings.Contains(fmt.Sprint(m["flags"]), f) {
 					t.Errorf("schema missing flag %s", f)
 				}

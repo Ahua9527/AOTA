@@ -38,10 +38,11 @@ type uploadRequest struct {
 	Version      string `json:"version"`
 	// Build is nil when the client sent none, so a smart upload takes the
 	// package's build; a sent build, even 0, replaces it.
-	Build     *int64 `json:"build,omitempty"`
-	Channel   string `json:"channel"`
-	MinOS     string `json:"min_os"`
-	Changelog string `json:"changelog"`
+	Build              *int64 `json:"build,omitempty"`
+	Channel            string `json:"channel"`
+	MinOS              string `json:"min_os"`
+	Changelog          string `json:"changelog"`
+	SparkleEdSignature string `json:"sparkle_ed_signature,omitempty"`
 }
 
 var requestKeyPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
@@ -60,6 +61,7 @@ func formUploadRequest(c *gin.Context, smart bool) uploadRequest {
 	r := uploadRequest{
 		RequestKey: c.PostForm("request_key"), SourceSHA256: c.PostForm("source_sha256"), Smart: smart,
 		Version: f.Version, Channel: f.Channel, MinOS: f.MinOS, Changelog: f.Changelog,
+		SparkleEdSignature: f.SparkleEdSignature,
 	}
 	// As the upload reads it: any sent value replaces the package's build.
 	if f.Build != "" {

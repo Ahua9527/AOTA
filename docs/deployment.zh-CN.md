@@ -46,6 +46,10 @@ docker compose up -d
 curl -fsS http://127.0.0.1:8000/healthz
 ```
 
+### macOS 的 Sparkle Appcast
+
+公开产品可以将 Sparkle 2 配置为使用 `https://your-domain.example/sparkle/<product-slug>/appcast.xml`。请在构建机生成 EdDSA 签名，再通过 `--sparkle-ed-signature` 或发布清单中的 `sparkle_ed_signature` 传入。服务端会保留安装包和发布者提供的签名，不执行 macOS 签名、公证或 Sparkle 私钥签名。没有 Sparkle 签名的版本仍可发布，Appcast 中不会包含 `sparkle:edSignature`。
+
 ### 配置 HTTPS 反向代理（iOS 安装必需）
 
 iOS `itms-services://` 在线安装必须通过有效 HTTPS 域名提供服务。以 Caddy 为例：

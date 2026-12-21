@@ -43,16 +43,17 @@ const (
 var directUploadQueue = make(chan string, 64)
 
 type directUploadRequest struct {
-	VariantID  string `json:"variant_id"`
-	FileName   string `json:"file_name"`
-	Size       int64  `json:"size"`
-	Smart      bool   `json:"smart"`
-	UpdateIcon bool   `json:"update_icon"`
-	Version    string `json:"version"`
-	Build      int64  `json:"build"`
-	Channel    string `json:"channel"`
-	MinOS      string `json:"min_os"`
-	Changelog  string `json:"changelog"`
+	VariantID          string `json:"variant_id"`
+	FileName           string `json:"file_name"`
+	Size               int64  `json:"size"`
+	Smart              bool   `json:"smart"`
+	UpdateIcon         bool   `json:"update_icon"`
+	Version            string `json:"version"`
+	Build              int64  `json:"build"`
+	Channel            string `json:"channel"`
+	MinOS              string `json:"min_os"`
+	Changelog          string `json:"changelog"`
+	SparkleEdSignature string `json:"sparkle_ed_signature"`
 	// Optional, see uploadRequest.
 	RequestKey   string `json:"request_key"`
 	SourceSHA256 string `json:"source_sha256"`
@@ -62,7 +63,7 @@ type directUploadRequest struct {
 // when it was started without a request key.
 func directUploadReceipt(s store.UploadSession) (*store.UploadReceipt, error) {
 	r := uploadRequest{
-		RequestKey: s.RequestKey, SourceSHA256: s.SourceSHA256, Smart: s.Smart, Version: s.Version,
+		RequestKey: s.RequestKey, SourceSHA256: s.SourceSHA256, Smart: s.Smart, Version: s.Version, SparkleEdSignature: s.SparkleEdSignature,
 		Channel: s.Channel, MinOS: s.MinOS, Changelog: s.Changelog,
 	}
 	// Processing uses only a positive build; anything else means none was sent.
@@ -125,6 +126,11 @@ func StartDirectUpload(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			errJSON(c, http.StatusBadRequest, "BAD_REQUEST", err.Error())
 			return
 		}
+		req.SparkleEdSignature, err = normalizeSparkleEdSignature(req.SparkleEdSignature)
+		if err != nil {
+			errJSON(c, http.StatusBadRequest, "BAD_REQUEST", err.Error())
+			return
+		}
 		ext := detectFileExt(req.FileName)
 		if !isAllowedVariantFileExt(target.Variant.Platform, ext) {
 			recordUploadFailureIssue(c, db, cfg, http.StatusBadRequest, "BAD_REQUEST", "file extension mismatch", target.Product.ID, target.Variant.ID, "", map[string]string{
@@ -138,7 +144,7 @@ func StartDirectUpload(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 		s := store.UploadSession{
 			ID: "upl_" + randHexN(8), ProductID: target.Product.ID, VariantID: target.Variant.ID, ReleaseID: "rel_" + randHexN(8),
 			FileName: safeUploadFilename(req.FileName, ext), SizeBytes: req.Size, PartSize: directPartSize, Smart: req.Smart, UpdateIcon: req.UpdateIcon,
-			Version: req.Version, Build: req.Build, Channel: req.Channel, MinOS: req.MinOS, Changelog: req.Changelog,
+			Version: req.Version, Build: req.Build, Channel: req.Channel, MinOS: req.MinOS, Changelog: req.Changelog, SparkleEdSignature: req.SparkleEdSignature,
 			ClientIP: c.ClientIP(), UserAgent: c.Request.UserAgent(), Status: directUploading,
 			RequestKey: req.RequestKey, SourceSHA256: req.SourceSHA256,
 		}
@@ -497,7 +503,7 @@ func runDirectUpload(ctx context.Context, db *gorm.DB, cfg *config.Config, cloud
 	if requiresZipMagic(ext) && !hasZipMagicFile(destPath) {
 		return &uploadFailure{http.StatusBadRequest, "BAD_FILE", "invalid archive"}
 	}
-	fields := uploadFields{Version: s.Version, Channel: s.Channel, MinOS: s.MinOS, Changelog: s.Changelog, UpdateIcon: s.UpdateIcon}
+	fields := uploadFields{Version: s.Version, Channel: s.Channel, MinOS: s.MinOS, Changelog: s.Changelog, SparkleEdSignature: s.SparkleEdSignature, UpdateIcon: s.UpdateIcon}
 	if s.Build > 0 {
 		fields.Build = strconv.FormatInt(s.Build, 10)
 	}

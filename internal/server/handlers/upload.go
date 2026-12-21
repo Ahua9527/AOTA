@@ -42,6 +42,7 @@ import (
 type uploadParams struct {
 	VariantID, ProductID, ProductSlug, ProductName, LegacyAppID string
 	Platform, Identifier, Version, Channel, MinOS, Changelog    string
+	SparkleEdSignature                                          string
 	Build                                                       int64
 	IconBase64, Filename, SavedFilePath                         string
 	BackfillIdentifier                                          bool
@@ -141,8 +142,8 @@ func parseUploadFormTarget(c *gin.Context, db *gorm.DB, cfg *config.Config) (upl
 
 // uploadFields are the optional release fields a client sends with a package.
 type uploadFields struct {
-	Version, Build, Channel, MinOS, Changelog, IconBase64 string
-	UpdateIcon                                            bool
+	Version, Build, Channel, MinOS, Changelog, IconBase64, SparkleEdSignature string
+	UpdateIcon                                                                bool
 }
 
 func parseBoolFormField(raw string) bool {
@@ -157,7 +158,7 @@ func parseBoolFormField(raw string) bool {
 func formUploadFields(c *gin.Context) uploadFields {
 	return uploadFields{
 		Version: c.PostForm("version"), Build: c.PostForm("build"), Channel: c.PostForm("channel"),
-		MinOS: c.PostForm("min_os"), Changelog: c.PostForm("changelog"), IconBase64: c.PostForm("icon_base64"),
+		MinOS: c.PostForm("min_os"), Changelog: c.PostForm("changelog"), IconBase64: c.PostForm("icon_base64"), SparkleEdSignature: c.PostForm("sparkle_ed_signature"),
 		UpdateIcon: parseBoolFormField(c.PostForm("update_icon")),
 	}
 }
@@ -168,7 +169,7 @@ func plainUploadParams(target uploadTarget, f uploadFields) uploadParams {
 		VariantID: target.Variant.ID, ProductID: target.Product.ID, ProductSlug: target.Product.Slug,
 		ProductName: target.Product.Name, LegacyAppID: target.LegacyAppID, Platform: target.Variant.Platform,
 		Identifier: target.Variant.Identifier, Version: f.Version, Build: build,
-		Channel: f.Channel, MinOS: coalesceFirstNonEmpty(f.MinOS, target.Variant.MinOS),
+		Channel: f.Channel, MinOS: coalesceFirstNonEmpty(f.MinOS, target.Variant.MinOS), SparkleEdSignature: f.SparkleEdSignature,
 		Changelog: f.Changelog, IconBase64: f.IconBase64,
 		HasIcon: target.Product.IconPath != "", IconVariantID: target.Product.IconVariantID,
 		IconCustom: target.Product.IconCustom, UpdateIcon: f.UpdateIcon,
@@ -192,7 +193,7 @@ func smartUploadParams(target uploadTarget, f uploadFields, parsed gin.H) upload
 	p := uploadParams{
 		VariantID: target.Variant.ID, ProductID: target.Product.ID, ProductSlug: target.Product.Slug,
 		ProductName: target.Product.Name, LegacyAppID: target.LegacyAppID, Platform: target.Variant.Platform,
-		Identifier: target.Variant.Identifier, MinOS: target.Variant.MinOS,
+		Identifier: target.Variant.Identifier, MinOS: target.Variant.MinOS, SparkleEdSignature: f.SparkleEdSignature,
 		HasIcon: target.Product.IconPath != "", IconVariantID: target.Product.IconVariantID,
 		IconCustom: target.Product.IconCustom, UpdateIcon: f.UpdateIcon,
 	}
@@ -238,6 +239,12 @@ func Upload(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			return
 		}
 		p := plainUploadParams(target, formUploadFields(c))
+		var signatureErr error
+		p.SparkleEdSignature, signatureErr = normalizeSparkleEdSignature(p.SparkleEdSignature)
+		if signatureErr != nil {
+			errJSON(c, http.StatusBadRequest, "BAD_REQUEST", signatureErr.Error())
+			return
+		}
 		p.Receipt = receipt
 		p.UploadChannel = "server"
 		p.UploadSource = detectUploadSource(c)
@@ -294,6 +301,12 @@ func SmartUpload(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			return
 		}
 		p := smartUploadParams(target, formUploadFields(c), parsed)
+		var signatureErr error
+		p.SparkleEdSignature, signatureErr = normalizeSparkleEdSignature(p.SparkleEdSignature)
+		if signatureErr != nil {
+			errJSON(c, http.StatusBadRequest, "BAD_REQUEST", signatureErr.Error())
+			return
+		}
 		p.SavedFilePath = origPath
 		p.Filename = smartUploadFilename(file.Filename, p.Version, ext)
 		p.Receipt = receipt
@@ -465,7 +478,7 @@ type uploadFailure struct {
 func newUploadRelease(p uploadParams, releaseID, ext string) store.Release {
 	return store.Release{
 		ID: releaseID, AppID: p.LegacyAppID, VariantID: p.VariantID, Version: p.Version, Build: p.Build,
-		Channel: p.Channel, MinOS: p.MinOS, Changelog: p.Changelog, FileExt: ext, MimeType: contentTypeForExt(ext),
+		Channel: p.Channel, MinOS: p.MinOS, Changelog: p.Changelog, SparkleEdSignature: p.SparkleEdSignature, FileExt: ext, MimeType: contentTypeForExt(ext),
 	}
 }
 
@@ -559,6 +572,7 @@ func finishUpload(ctx context.Context, db *gorm.DB, cfg *config.Config, p upload
 		return false, false, &uploadFailure{http.StatusUnprocessableEntity, "SIGNING_FAILED", err.Error()}
 	}
 	release.Notarized = notarized
+	release.SparkleEdSignature = p.SparkleEdSignature
 	if !signed && preHash != "" {
 		release.SHA256, release.SizeBytes = preHash, preSize
 	} else if release.SHA256, release.SizeBytes, err = hashReleaseFile(destPath); err != nil {
@@ -754,7 +768,7 @@ func uploadResponse(c *gin.Context, db *gorm.DB, cfg *config.Config, p uploadPar
 	manifestURL := domains.Primary + "/ios/" + release.ID + "/manifest.plist"
 	return gin.H{
 		"app":     gin.H{"id": p.LegacyAppID, "name": p.ProductName, "platform": p.Platform, "bundle_id": p.Identifier, "product_id": p.ProductID, "variant_id": p.VariantID},
-		"release": gin.H{"id": release.ID, "version": release.Version, "build": release.Build, "created_at": release.CreatedAt, "notarized": release.Notarized, "lan_only": release.LANOnly},
+		"release": gin.H{"id": release.ID, "version": release.Version, "build": release.Build, "created_at": release.CreatedAt, "notarized": release.Notarized, "sparkle_ed_signature": release.SparkleEdSignature, "lan_only": release.LANOnly},
 		"urls": gin.H{
 			"page": domains.Primary + "/products/" + key, "release_page": fmt.Sprintf("%s/products/%s?r=%s&variant=%s", domains.Primary, key, release.ID, p.VariantID),
 			"download": domains.DownloadBase + "/d/" + release.ID, "ios_manifest": manifestURL,

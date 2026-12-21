@@ -77,36 +77,37 @@ func (ObjectCleanup) TableName() string { return "object_cleanup_tasks" }
 // UploadSession tracks a package a client sends straight to S3. The server
 // processes it after the client reports the upload complete.
 type UploadSession struct {
-	ID           string `gorm:"primaryKey;size:64"`
-	ProductID    string `gorm:"size:64"`
-	VariantID    string `gorm:"size:64"`
-	ReleaseID    string `gorm:"size:64"`
-	FileName     string `gorm:"size:255"`
-	SizeBytes    int64
-	PartSize     int64
-	ObjectKey    string `gorm:"size:512"`
-	MultipartID  string `gorm:"size:1024"`
-	S3Endpoint   string `gorm:"size:512"`
-	S3Bucket     string `gorm:"size:255"`
-	Smart        bool
-	UpdateIcon   bool
-	Version      string `gorm:"size:64"`
-	Build        int64
-	Channel      string `gorm:"size:64"`
-	MinOS        string `gorm:"size:64"`
-	Changelog    string `gorm:"type:text"`
-	ClientIP     string `gorm:"size:64"`
-	UserAgent    string `gorm:"size:512"`
-	Identifier   string `gorm:"size:255"`
-	RequestKey   string `gorm:"size:128"` // optional, see UploadReceipt
-	SourceSHA256 string `gorm:"size:64"`
-	TransferMs   int64
-	Status       string `gorm:"index;size:16"` // uploading, processing, done or failed
-	ErrorStatus  int
-	ErrorCode    string `gorm:"size:64"`
-	ErrorMessage string `gorm:"type:text"`
-	CreatedAt    time.Time
-	UpdatedAt    time.Time
+	ID                 string `gorm:"primaryKey;size:64"`
+	ProductID          string `gorm:"size:64"`
+	VariantID          string `gorm:"size:64"`
+	ReleaseID          string `gorm:"size:64"`
+	FileName           string `gorm:"size:255"`
+	SizeBytes          int64
+	PartSize           int64
+	ObjectKey          string `gorm:"size:512"`
+	MultipartID        string `gorm:"size:1024"`
+	S3Endpoint         string `gorm:"size:512"`
+	S3Bucket           string `gorm:"size:255"`
+	Smart              bool
+	UpdateIcon         bool
+	Version            string `gorm:"size:64"`
+	Build              int64
+	Channel            string `gorm:"size:64"`
+	MinOS              string `gorm:"size:64"`
+	Changelog          string `gorm:"type:text"`
+	SparkleEdSignature string `gorm:"size:128"`
+	ClientIP           string `gorm:"size:64"`
+	UserAgent          string `gorm:"size:512"`
+	Identifier         string `gorm:"size:255"`
+	RequestKey         string `gorm:"size:128"` // optional, see UploadReceipt
+	SourceSHA256       string `gorm:"size:64"`
+	TransferMs         int64
+	Status             string `gorm:"index;size:16"` // uploading, processing, done or failed
+	ErrorStatus        int
+	ErrorCode          string `gorm:"size:64"`
+	ErrorMessage       string `gorm:"type:text"`
+	CreatedAt          time.Time
+	UpdatedAt          time.Time
 }
 
 type Variant struct {
@@ -137,25 +138,26 @@ type App struct {
 }
 
 type Release struct {
-	ID            string    `gorm:"primaryKey;size:64" json:"id"`
-	AppID         string    `gorm:"index;index:idx_releases_app_created,priority:1;size:64" json:"app_id"`
-	VariantID     string    `gorm:"index;index:idx_releases_var_build_created,priority:1;size:64" json:"variant_id"`
-	Version       string    `gorm:"size:64" json:"version"`
-	Build         int64     `gorm:"index;index:idx_releases_var_build_created,priority:2,sort:desc" json:"build"`
-	Changelog     string    `gorm:"type:text" json:"changelog"`
-	MinOS         string    `gorm:"size:64" json:"min_os"`
-	SizeBytes     int64     `json:"size_bytes"`
-	SHA256        string    `gorm:"size:128" json:"sha256"`
-	StoragePath   string    `gorm:"size:512" json:"storage_path"`
-	FileName      string    `gorm:"size:255" json:"file_name"`
-	FileExt       string    `gorm:"size:32" json:"file_ext"`
-	MimeType      string    `gorm:"size:128" json:"mime_type"`
-	Notarized     bool      `json:"notarized"`
-	DownloadCount int64     `gorm:"index" json:"download_count"`
-	Channel       string    `gorm:"size:64" json:"channel"`
-	DeviceFamily  string    `gorm:"size:32" json:"device_family"`        // iOS only: "iphone", "ipad" or "iphone,ipad"
-	LANOnly       bool      `gorm:"index;default:false" json:"lan_only"` // published through the office cache, not in S3 yet
-	CreatedAt     time.Time `gorm:"index;index:idx_releases_var_build_created,priority:3,sort:desc;index:idx_releases_app_created,priority:2,sort:desc" json:"created_at"`
+	ID                 string    `gorm:"primaryKey;size:64" json:"id"`
+	AppID              string    `gorm:"index;index:idx_releases_app_created,priority:1;size:64" json:"app_id"`
+	VariantID          string    `gorm:"index;index:idx_releases_var_build_created,priority:1;size:64" json:"variant_id"`
+	Version            string    `gorm:"size:64" json:"version"`
+	Build              int64     `gorm:"index;index:idx_releases_var_build_created,priority:2,sort:desc" json:"build"`
+	Changelog          string    `gorm:"type:text" json:"changelog"`
+	MinOS              string    `gorm:"size:64" json:"min_os"`
+	SizeBytes          int64     `json:"size_bytes"`
+	SHA256             string    `gorm:"size:128" json:"sha256"`
+	StoragePath        string    `gorm:"size:512" json:"storage_path"`
+	FileName           string    `gorm:"size:255" json:"file_name"`
+	FileExt            string    `gorm:"size:32" json:"file_ext"`
+	MimeType           string    `gorm:"size:128" json:"mime_type"`
+	Notarized          bool      `json:"notarized"`
+	SparkleEdSignature string    `gorm:"size:128" json:"sparkle_ed_signature,omitempty"`
+	DownloadCount      int64     `gorm:"index" json:"download_count"`
+	Channel            string    `gorm:"size:64" json:"channel"`
+	DeviceFamily       string    `gorm:"size:32" json:"device_family"`        // iOS only: "iphone", "ipad" or "iphone,ipad"
+	LANOnly            bool      `gorm:"index;default:false" json:"lan_only"` // published through the office cache, not in S3 yet
+	CreatedAt          time.Time `gorm:"index;index:idx_releases_var_build_created,priority:3,sort:desc;index:idx_releases_app_created,priority:2,sort:desc" json:"created_at"`
 }
 
 type AuthToken struct {

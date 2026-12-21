@@ -10,20 +10,21 @@ import (
 )
 
 type ArtifactSpec struct {
-	FilePath      string `json:"file_path"`
-	FileName      string `json:"file_name"`
-	Platform      string `json:"platform"`
-	Arch          string `json:"arch,omitempty"`
-	InstallerType string `json:"installer_type,omitempty"`
-	VariantID     string `json:"variant_id,omitempty"`
-	DisplayName   string `json:"display_name,omitempty"`
-	Identifier    string `json:"identifier,omitempty"`
-	MinOS         string `json:"min_os,omitempty"`
-	Version       string `json:"version,omitempty"`
-	Build         int64  `json:"build,omitempty"`
-	Channel       string `json:"channel,omitempty"`
-	Changelog     string `json:"changelog,omitempty"`
-	DetectedBy    string `json:"detected_by,omitempty"`
+	FilePath           string `json:"file_path"`
+	FileName           string `json:"file_name"`
+	Platform           string `json:"platform"`
+	Arch               string `json:"arch,omitempty"`
+	InstallerType      string `json:"installer_type,omitempty"`
+	VariantID          string `json:"variant_id,omitempty"`
+	DisplayName        string `json:"display_name,omitempty"`
+	Identifier         string `json:"identifier,omitempty"`
+	MinOS              string `json:"min_os,omitempty"`
+	Version            string `json:"version,omitempty"`
+	Build              int64  `json:"build,omitempty"`
+	Channel            string `json:"channel,omitempty"`
+	Changelog          string `json:"changelog,omitempty"`
+	SparkleEdSignature string `json:"sparkle_ed_signature,omitempty"`
+	DetectedBy         string `json:"detected_by,omitempty"`
 }
 
 type ArtifactDetectionRule struct {

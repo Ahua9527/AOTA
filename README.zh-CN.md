@@ -54,6 +54,21 @@
 | **办公室局域网加速** | 直接下载或 S3/R2 | 共享办公室局域网缓存（`aota-server cache`）：发布即刻内网可装（`lan_only: true`）、按办公室出口 IP 自动分流下载与私有 S3 兜底、缓存侧接管 iOS 重签 |
 | **运维与集成** | — | 钉钉 / JSON 合并更新通知与新设备提醒（`X-AOTA-Signature`）、应用内更新检查 API（`/api/products/<slug>/latest`）、按平台保留最近 N 个版本、定时 S3 SQLite 备份 |
 
+### macOS 的 Sparkle 更新
+
+每个公开产品都提供 Sparkle 2 Appcast，地址为 `/sparkle/<product-slug>/appcast.xml`。发布者在构建阶段生成 Sparkle EdDSA 签名，再通过 CLI 或发布清单传入。AOTA 只校验 Base64 编码的 Ed25519 签名格式，将签名随版本保存并原样写入 `sparkle:edSignature`，服务端不会为 macOS 安装包签名或公证。
+
+```sh
+aota release publish \
+  --product my-app \
+  --version 1.2.3 \
+  --build 123 \
+  --sparkle-ed-signature '<base64-ed25519-signature>' \
+  dist/MyApp-macos-arm64.dmg
+```
+
+发布清单也可以在单个 artifact 上设置 `sparkle_ed_signature`。没有提供签名时仍允许正常发布，但 Sparkle 客户端无法验证该更新，直到发布者补充签名。
+
 ---
 
 ## 快速部署服务端（Docker）

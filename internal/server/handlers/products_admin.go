@@ -264,7 +264,7 @@ func adminReleaseItem(r store.Release) gin.H {
 		"id": r.ID, "version": r.Version, "build": r.Build, "created_at": r.CreatedAt,
 		"download_count": r.DownloadCount, "size_bytes": r.SizeBytes, "channel": r.Channel,
 		"min_os": r.MinOS, "changelog": r.Changelog, "file_ext": r.FileExt, "file_name": r.FileName,
-		"sha256": r.SHA256, "lan_only": r.LANOnly,
+		"sha256": r.SHA256, "sparkle_ed_signature": r.SparkleEdSignature, "lan_only": r.LANOnly,
 	}
 }
 
@@ -759,9 +759,10 @@ func AdminDeleteRelease(db *gorm.DB) gin.HandlerFunc {
 }
 
 type adminReleaseUpdateInput struct {
-	Changelog *string `json:"changelog"`
-	Channel   *string `json:"channel"`
-	MinOS     *string `json:"min_os"`
+	Changelog          *string `json:"changelog"`
+	Channel            *string `json:"channel"`
+	MinOS              *string `json:"min_os"`
+	SparkleEdSignature *string `json:"sparkle_ed_signature"`
 }
 
 // validReleaseLabel reports whether v is at most 64 runes with no ASCII control characters.
@@ -783,6 +784,13 @@ func releaseFieldUpdates(input adminReleaseUpdateInput) (map[string]any, error) 
 	if input.Changelog != nil {
 		updates["changelog"] = *input.Changelog
 	}
+	if input.SparkleEdSignature != nil {
+		signature, err := normalizeSparkleEdSignature(*input.SparkleEdSignature)
+		if err != nil {
+			return nil, inputError(err.Error())
+		}
+		updates["sparkle_ed_signature"] = signature
+	}
 	for col, v := range map[string]*string{"channel": input.Channel, "min_os": input.MinOS} {
 		if v == nil {
 			continue
@@ -793,7 +801,7 @@ func releaseFieldUpdates(input adminReleaseUpdateInput) (map[string]any, error) 
 		updates[col] = *v
 	}
 	if len(updates) == 0 {
-		return nil, inputError("specify at least one of changelog, channel, min_os")
+		return nil, inputError("specify at least one of changelog, channel, min_os, sparkle_ed_signature")
 	}
 	return updates, nil
 }
