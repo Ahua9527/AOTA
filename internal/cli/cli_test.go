@@ -553,6 +553,39 @@ func TestReleaseUpdateCLI(t *testing.T) {
 	}
 }
 
+func TestReleaseUploadSparkleEdSignatureAndIdentity(t *testing.T) {
+	backend, workDir := startTestAOTAServer(t)
+	t.Setenv("AOTA_SERVER", backend.URL)
+	t.Setenv("AOTA_UPLOAD_URL", backend.URL)
+	t.Setenv("AOTA_TOKEN", "test-admin-token")
+	t.Setenv("AOTA_CONFIG", filepath.Join(workDir, "cli-config.json"))
+
+	artifact := filepath.Join(workDir, "SparkleApp-1.2.0-arm64.dmg")
+	if err := os.WriteFile(artifact, []byte("dmg-bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sig := strings.Repeat("A", 86) + "=="
+	code, env, _, stderr := runCLI(t, "", "release", "upload", artifact,
+		"--product", "sparkle-app", "--create-missing",
+		"--version", "1.2.0", "--build", "120",
+		"--sparkle-ed-signature", sig, "--json")
+	if code != client.ExitOK {
+		t.Fatalf("release upload with sparkle sig: exit %d stderr=%s", code, stderr)
+	}
+	rel := env["data"].(map[string]any)["release"].(map[string]any)
+	if got, _ := rel["sparkle_ed_signature"].(string); got != sig {
+		t.Fatalf("uploaded release sparkle_ed_signature = %q, want %q", got, sig)
+	}
+
+	keys := &uploadKeys{server: backend.URL}
+	r1 := client.UploadRequest{VariantID: "var_1", FilePath: artifact, Version: "1.2.0", Build: 120, SparkleEdSignature: sig}
+	r2 := r1
+	r2.SparkleEdSignature = strings.Repeat("B", 86) + "=="
+	if keys.uploadIdentity(&r1, "deadbeef") == keys.uploadIdentity(&r2, "deadbeef") {
+		t.Fatal("uploadIdentity must differ when SparkleEdSignature changes")
+	}
+}
+
 func TestSkillInstallAutoDetectsExistingAgentHomes(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)

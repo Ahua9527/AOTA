@@ -98,7 +98,7 @@ To discover new UDID submissions, poll `aota_list_events` with `type: "device.pe
 | Action | Tool | Notes |
 | :--- | :--- | :--- |
 | Find products | `aota_list_products` | Supports `q`, `published`, `limit`, `offset` |
-| Inspect product | `aota_inspect_product` | Returns variants, releases, download URLs, and `lan_only` status |
+| Inspect product | `aota_inspect_product` | Returns variants, releases, download URLs, `sparkle_ed_signature`, and `lan_only` status |
 | Create product | `aota_create_product` | Creates unpublished product (`prd_...`) |
 | Update product | `aota_update_product` | Name, slug, description, `retain_releases` |
 | Ensure variant | `aota_ensure_variant` | Idempotently finds or creates platform/arch/installer variant (`var_...`) |
@@ -175,30 +175,38 @@ Optional query parameters: `variant=<var_id>`, `arch=<arm64|x86_64|universal>`, 
 
 1. **Configure the macOS app (once)**:
    - Integrate [Sparkle 2](https://github.com/sparkle-project/Sparkle) and run Sparkle's `generate_keys` on the build host (keep the private key in Keychain / CI secrets; never send it to AOTA).
-   - Set `SUPublicEDKey` (base64 public key) and `SUFeedURL` (`<AOTA_SERVER>/sparkle/<product-slug>/appcast.xml`, plus optional `?arch=` / `?channel=`) in `Info.plist`.
-2. **Generate the EdDSA signature on the build host** after creating (and optionally signing/notarizing/stapling) the final `.dmg`, `.zip`, or `.pkg`:
+   - Set `SUPublicEDKey` (base64 public key) and `SUFeedURL` (`<AOTA_SERVER>/sparkle/<product-slug>/appcast.xml`) in `Info.plist`. Do **not** enable `SURequireSignedFeed` (AOTA generates dynamic unsigned appcast XML).
+   - If the product ships separate `arm64` and `x86_64` builds or multiple macOS installer types (e.g. `.dmg` and `.pkg`), pin `?arch=<arm64|x86_64>` or `?variant=<var_id>` in each build's `SUFeedURL`; otherwise `appcast.xml` merges releases across all published `macos` variants.
+2. **Generate the EdDSA signature on the build host** strictly **after** all Apple Developer ID signing, notarization, `xcrun stapler staple`, and final archive creation (any later byte change invalidates the signature). Pass `-p` so `sign_update` prints only the bare base64 64-byte signature (without `-p`, the `sparkle:edSignature="..." length="..."` XML fragment is rejected with HTTP `400`):
    ```sh
-   ED_SIG=$(./bin/sign_update -p ./dist/MyApp.dmg)
+   # Local macOS login Keychain:
+   ED_SIG=$(<sparkle-bin>/sign_update -p ./dist/MyApp.dmg)
+   # Headless CI / key file (never use Sparkle's deprecated -s flag):
+   ED_SIG=$(<sparkle-bin>/sign_update --ed-key-file "$SPARKLE_KEY_FILE" -p ./dist/MyApp.dmg)
+   # Or via stdin from a CI secret:
+   ED_SIG=$(printf '%s' "$SPARKLE_PRIVATE_KEY" | <sparkle-bin>/sign_update --ed-key-file - -p ./dist/MyApp.dmg)
    ```
-3. **Upload with `--sparkle-ed-signature`** (or set `"sparkle_ed_signature"` on the artifact entry in `--manifest`):
+3. **Upload with `--sparkle-ed-signature`** (single archive):
    ```sh
    aota release upload ./dist/MyApp.dmg \
      --variant <macos_var_id> \
      --version 1.4.0 \
      --build 140 \
      --min-os 14.0 \
-     --channel canary \
      --changelog "Release notes" \
      --sparkle-ed-signature "$ED_SIG" \
      --json
    ```
-   - Ensure `--build` strictly increases and matches `CFBundleVersion` (`sparkle:version`), while `--version` matches `CFBundleShortVersionString` (`sparkle:shortVersionString`).
-   - `.pkg` installers automatically emit `sparkle:installationType="package"`, and `arch=arm64` variants automatically emit `sparkle:hardwareRequirements="arm64"`.
+   - **Default channel rule:** Omit `--channel` for standard/production Sparkle releases (do **not** pass `--channel stable`). Setting any non-empty `--channel <name>` emits `<sparkle:channel><name></sparkle:channel>`, which Sparkle 2's default `SPUStandardUpdaterController` silently ignores unless the macOS app also implements `SPUUpdaterDelegate.allowedChannels(for:)` (appending `?channel=<name>` to `SUFeedURL` alone only filters the server feed).
+   - **Batch publishes:** For multi-artifact publishes (`aota release publish --manifest <file>`), each archive has distinct bytes and its own Ed25519 signature — set `"sparkle_ed_signature"` per macOS artifact entry in the manifest rather than a shared top-level `--sparkle-ed-signature` flag.
+   - **Version & XML mapping:** `--build` must be a strictly increasing positive integer matching an integer `CFBundleVersion` (`sparkle:version`), while `--version` matches `CFBundleShortVersionString` (`sparkle:shortVersionString`). `.pkg` installers automatically emit the `<enclosure sparkle:installationType="package">` attribute, and `arch=arm64` variants emit the `<sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>` item element (Sparkle 2.9+).
    - Releases uploaded without a signature remain publishable (omitting `sparkle:edSignature`); backfill or fix a signature afterwards via `aota release update <rel_id> --sparkle-ed-signature "$ED_SIG" --json` or MCP `aota_update_release`.
-4. **Verify the live feed** (once `lan_only` clears):
-   ```sh
-   curl -fsS "<AOTA_SERVER>/sparkle/<product-slug>/appcast.xml"
-   ```
+4. **Verify**:
+   - Immediately check the stored `sparkle_ed_signature` via `aota_inspect_product` (works even while `lan_only: true`).
+   - Once `lan_only` clears, verify the live feed:
+     ```sh
+     curl -fsS "<AOTA_SERVER>/sparkle/<product-slug>/appcast.xml"
+     ```
 
 ## 5. Irreducible Operational Rules
 

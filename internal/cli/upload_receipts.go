@@ -152,7 +152,7 @@ func newUploadKeys(ctx context.Context, c *client.Client, conf *client.ResolvedC
 // uploadIdentity names one upload: same server, variant, package, file name
 // and release fields.
 func (k *uploadKeys) uploadIdentity(req *client.UploadRequest, sum string) string {
-	id, _ := json.Marshal([]any{k.server, req.VariantID, sum, filepath.Base(req.FilePath), req.Smart, req.Version, req.Build, req.Channel, req.MinOS, req.Changelog})
+	id, _ := json.Marshal([]any{k.server, req.VariantID, sum, filepath.Base(req.FilePath), req.Smart, req.Version, req.Build, req.Channel, req.MinOS, req.Changelog, req.SparkleEdSignature})
 	idSum := sha256.Sum256(id)
 	return hex.EncodeToString(idSum[:16])
 }
