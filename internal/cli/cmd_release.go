@@ -509,7 +509,7 @@ func (a *App) runReleaseUpload(ctx context.Context, args []string) error {
 	smart := useSmartUpload(meta.noSmart, spec)
 	req := client.UploadRequest{
 		VariantID: targetVID, FilePath: pos[0], Version: spec.Version, Build: spec.Build,
-		Channel: spec.Channel, MinOS: spec.MinOS, Changelog: spec.Changelog, Smart: smart, NoLANCache: meta.noLANCache, UpdateIcon: meta.updateIcon, OnProgress: a.progressPrinter(spec.FileName),
+		Channel: spec.Channel, MinOS: spec.MinOS, Changelog: spec.Changelog, SparkleEdSignature: spec.SparkleEdSignature, Smart: smart, NoLANCache: meta.noLANCache, UpdateIcon: meta.updateIcon, OnProgress: a.progressPrinter(spec.FileName),
 	}
 	res, pending, err := keys.prepare(ctx, &req, meta.idempotencyKey.value)
 	if err != nil {
@@ -868,7 +868,7 @@ func (a *App) runReleasePublish(ctx context.Context, args []string) error {
 			if err != nil {
 				absPath = filepath.Clean(req.FilePath)
 			}
-			id, _ := json.Marshal([]any{req.VariantID, absPath, req.Smart, req.Version, req.Build, req.Channel, req.MinOS, req.Changelog})
+			id, _ := json.Marshal([]any{req.VariantID, absPath, req.Smart, req.Version, req.Build, req.Channel, req.MinOS, req.Changelog, req.SparkleEdSignature})
 			opKey = string(id)
 		}
 		if idx, exists := opByKey[opKey]; exists {

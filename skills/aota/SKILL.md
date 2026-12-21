@@ -98,12 +98,12 @@ To discover new UDID submissions, poll `aota_list_events` with `type: "device.pe
 | Action | Tool | Notes |
 | :--- | :--- | :--- |
 | Find products | `aota_list_products` | Supports `q`, `published`, `limit`, `offset` |
-| Inspect product | `aota_inspect_product` | Returns variants, releases, download URLs, and `lan_only` status |
+| Inspect product | `aota_inspect_product` | Returns variants, releases, download URLs, `sparkle_ed_signature`, and `lan_only` status |
 | Create product | `aota_create_product` | Creates unpublished product (`prd_...`) |
 | Update product | `aota_update_product` | Name, slug, description, `retain_releases` |
 | Ensure variant | `aota_ensure_variant` | Idempotently finds or creates platform/arch/installer variant (`var_...`) |
 | Update variant | `aota_update_variant` | Display name, `min_os`, `published`, `sort_order` |
-| Update release | `aota_update_release` | Changelog, channel, `min_os` (omitted unchanged; empty clears) |
+| Update release | `aota_update_release` | Changelog, channel, `min_os`, `sparkle_ed_signature` (omitted unchanged; empty clears) |
 | Re-sign iOS release | `aota_resign_release` | Manually queue an iOS release to re-sign with the latest Ad Hoc profile |
 | Publish / unpublish | `aota_publish_product`, `aota_unpublish_product` | Refuses publish if no published variant has a release |
 | Delete resources | `aota_delete_product`, `aota_delete_variant`, `aota_delete_release` | Requires `confirm` repeating the exact `prd_`/`var_`/`rel_` ID |
@@ -164,6 +164,50 @@ When the user asks to publish a brand-new product (e.g., *"Use AOTA to publish a
    aota release publish --product <slug> --version 1.4.0 --create-missing --json ./dist/*
    ```
 
+### Workflow D: macOS Sparkle 2 Auto-Updates
+AOTA serves a standard Sparkle 2 Appcast for every **published, `public`** product that has at least one published `macos` variant:
+```text
+<AOTA_SERVER>/sparkle/<product-slug>/appcast.xml
+```
+Optional query parameters: `variant=<var_id>`, `arch=<arm64|x86_64|universal>`, `channel=<name>`, `limit=<1-100>` (default `20`). Password-protected and share-link-only products return `404` on the appcast endpoint. Releases that are still `lan_only: true` appear automatically once cloud storage sync finishes.
+
+**Signing boundary:** AOTA preserves macOS artifacts byte-for-byte — it does **not** perform macOS Apple Developer ID signing, notarization, or Sparkle private-key signing. It only inspects local stapled notarization tickets read-only and validates publisher-provided base64 64-byte Ed25519 signatures.
+
+1. **Configure the macOS app (once)**:
+   - Integrate [Sparkle 2](https://github.com/sparkle-project/Sparkle) and run Sparkle's `generate_keys` on the build host (keep the private key in Keychain / CI secrets; never send it to AOTA).
+   - Set `SUPublicEDKey` (base64 public key) and `SUFeedURL` (`<AOTA_SERVER>/sparkle/<product-slug>/appcast.xml`) in `Info.plist`. Do **not** enable `SURequireSignedFeed` (AOTA generates dynamic unsigned appcast XML).
+   - If the product ships separate `arm64` and `x86_64` builds or multiple macOS installer types (e.g. `.dmg` and `.pkg`), pin `?arch=<arm64|x86_64>` or `?variant=<var_id>` in each build's `SUFeedURL`; otherwise `appcast.xml` merges releases across all published `macos` variants.
+2. **Generate the EdDSA signature on the build host** strictly **after** all Apple Developer ID signing, notarization, `xcrun stapler staple`, and final archive creation (any later byte change invalidates the signature). Pass `-p` so `sign_update` prints only the bare base64 64-byte signature (without `-p`, the `sparkle:edSignature="..." length="..."` XML fragment is rejected with HTTP `400`):
+   ```sh
+   # Local macOS login Keychain:
+   ED_SIG=$(<sparkle-bin>/sign_update -p ./dist/MyApp.dmg)
+   # Headless CI / key file (never use Sparkle's deprecated -s flag):
+   ED_SIG=$(<sparkle-bin>/sign_update --ed-key-file "$SPARKLE_KEY_FILE" -p ./dist/MyApp.dmg)
+   # Or via stdin from a CI secret:
+   ED_SIG=$(printf '%s' "$SPARKLE_PRIVATE_KEY" | <sparkle-bin>/sign_update --ed-key-file - -p ./dist/MyApp.dmg)
+   ```
+3. **Upload with `--sparkle-ed-signature`** (single archive):
+   ```sh
+   aota release upload ./dist/MyApp.dmg \
+     --variant <macos_var_id> \
+     --version 1.4.0 \
+     --build 140 \
+     --min-os 14.0 \
+     --changelog "Release notes" \
+     --sparkle-ed-signature "$ED_SIG" \
+     --json
+   ```
+   - **Default channel rule:** Omit `--channel` for standard/production Sparkle releases (do **not** pass `--channel stable`). Setting any non-empty `--channel <name>` emits `<sparkle:channel><name></sparkle:channel>`, which Sparkle 2's default `SPUStandardUpdaterController` silently ignores unless the macOS app also implements `SPUUpdaterDelegate.allowedChannels(for:)` (appending `?channel=<name>` to `SUFeedURL` alone only filters the server feed).
+   - **Batch publishes:** For multi-artifact publishes (`aota release publish --manifest <file>`), each archive has distinct bytes and its own Ed25519 signature — set `"sparkle_ed_signature"` per macOS artifact entry in the manifest rather than a shared top-level `--sparkle-ed-signature` flag.
+   - **Version & XML mapping:** `--build` must be a strictly increasing positive integer matching an integer `CFBundleVersion` (`sparkle:version`), while `--version` matches `CFBundleShortVersionString` (`sparkle:shortVersionString`). `.pkg` installers automatically emit the `<enclosure sparkle:installationType="package">` attribute, and `arch=arm64` variants emit the `<sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>` item element (Sparkle 2.9+).
+   - Releases uploaded without a signature remain publishable (omitting `sparkle:edSignature`); backfill or fix a signature afterwards via `aota release update <rel_id> --sparkle-ed-signature "$ED_SIG" --json` or MCP `aota_update_release`.
+4. **Verify**:
+   - Immediately check the stored `sparkle_ed_signature` via `aota_inspect_product` (works even while `lan_only: true`).
+   - Once `lan_only` clears, verify the live feed:
+     ```sh
+     curl -fsS "<AOTA_SERVER>/sparkle/<product-slug>/appcast.xml"
+     ```
+
 ## 5. Irreducible Operational Rules
 
 1. **Always pass `--json` on CLI commands** for deterministic structured parsing. On partial batch failures (exit `6` or `PRODUCT_PUBLISH_FAILED`), preserve any returned release IDs and retry only failed uploads or `aota product publish <id> --json`.
@@ -171,3 +215,4 @@ When the user asks to publish a brand-new product (e.g., *"Use AOTA to publish a
 3. **Recover safely using upload receipts.** Once the cache or server accepts a file, network errors (such as `ORIGIN_UNREACHABLE`) may still mean the release was recorded. When upload receipts are active, the CLI stores request keys locally in `pending-uploads/` until confirmed: **rerun the exact same command** (in CI, pass the same `--idempotency-key` across retries) so AOTA replays the recorded release instead of creating duplicates. Otherwise inspect `aota release list <product> --json` or `aota_inspect_product` before retrying.
 4. **Destructive & visibility changes require explicit user intent.** Never pass `--yes` to `product|variant|release|token|webhook delete`, never call `aota_delete_*`, and never publish/unpublish unless the user explicitly asked.
 5. **Auto-detected issues require explicit user approval before reporting to GitHub.** When upload, publish, product/variant creation, or re-signing encounters a problem, the CLI attaches `issue_report` to stderr (and partial-publish JSON) and saves a sanitized draft locally, while MCP attaches `[AOTA_DETECTED_ISSUE]` to failed tool calls and surfaces open `detected_issues` on `aota_inspect_product`. Explain the issue to the user and **always ask whether they want to report it to GitHub Issues (`Ahua9527/AOTA`)** — never pass `aota issue report --yes` or call `aota_report_issue` without explicit approval. If the user agrees, preview with `aota issue show <id> --json` / `aota_prepare_issue_report` if helpful, then submit via `aota issue report <id> --yes --json` (uses `GITHUB_TOKEN`/`GH_TOKEN`, local `gh` CLI, or returns a pre-filled `github_new_issue_url`) or `aota_report_issue` (`confirm` == `<id>`). If the user declines, dismiss it via `aota issue dismiss <id> --json` or `aota_dismiss_detected_issue`.
+6. **Keep macOS Sparkle private keys on the build host.** Never ask for or pass a Sparkle EdDSA private key to AOTA; generate signatures locally with `sign_update` and send only the base64 64-byte signature via `--sparkle-ed-signature` or `sparkle_ed_signature`.
