@@ -9,6 +9,21 @@ export class AccessRequiredError extends Error {
   constructor(public mode: AccessMode, public product: ProductInfo) { super(i18n.t('common.accessRequired')) }
 }
 
+/** Structured API error carrying server error code and HTTP status. */
+export class ApiError extends Error {
+  constructor(message: string, public code?: string, public status?: number) { super(message) }
+}
+
+/** True for transient network glitches (e.g. Safari foreground resume "Load failed") or 5xx responses. */
+export function isTransientLoadError(err: unknown): boolean {
+  if (err instanceof AccessRequiredError) return false
+  if (err instanceof DOMException && err.name === 'AbortError') return false
+  if (err instanceof ApiError) {
+    return typeof err.status === 'number' && (err.status >= 500 || err.status === 408 || err.status === 429)
+  }
+  return true
+}
+
 async function request<T>(url: string, init?: RequestInit, fallbackKey = 'common.invalidResponse', mapErr?: (m?: string) => string): Promise<T> {
   const res = await fetch(url, init)
   let payload: ApiEnvelope<T>
@@ -18,7 +33,11 @@ async function request<T>(url: string, init?: RequestInit, fallbackKey = 'common
     throw new AccessRequiredError(payload.error.mode, payload.error.product)
   }
   if (!res.ok || !payload.ok || !payload.data) {
-    throw new Error(mapErr ? mapErr(payload.error?.message) : payload.error?.message || i18n.t(fallbackKey))
+    throw new ApiError(
+      mapErr ? mapErr(payload.error?.message) : payload.error?.message || i18n.t(fallbackKey),
+      payload.error?.code,
+      res.status,
+    )
   }
   return payload.data
 }

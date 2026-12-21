@@ -585,6 +585,45 @@ func resolveTelemetryWindow(c *gin.Context) (fromStr, toStr string, days int, fr
 	return
 }
 
+var automatedTelemetryUATokens = []string{
+	"curl/",
+	"wget/",
+	"httpie/",
+	"go-http-client",
+	"python-requests",
+	"python-urllib",
+	"postmanruntime",
+	"insomnia/",
+	"dingtalkbot",
+	"slackbot",
+	"twitterbot",
+	"facebookexternalhit",
+	"telegrambot",
+	"linkedinbot",
+	"googlebot",
+	"bingbot",
+	"bytespider",
+	"yandexbot",
+	"baiduspider",
+	"duckduckbot",
+	"applebot",
+	"headlesschrome",
+	"uptime",
+}
+
+func isAutomatedTelemetryUA(ua string) bool {
+	low := strings.ToLower(strings.TrimSpace(ua))
+	if low == "" {
+		return false
+	}
+	for _, tok := range automatedTelemetryUATokens {
+		if strings.Contains(low, tok) {
+			return true
+		}
+	}
+	return false
+}
+
 // AdminTelemetrySummary aggregates the full distribution funnel, stage latencies,
 // blockers/failures/friction signals, user feedback, delivery channels (upload
 // path, storage destination, download sources), and recent user journeys.
@@ -598,6 +637,7 @@ func AdminTelemetrySummary(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 		variantFilter := strings.TrimSpace(c.Query("variant_id"))
 		releaseFilter := strings.TrimSpace(c.Query("release_id"))
 		platformFilter := strings.ToLower(strings.TrimSpace(c.Query("platform")))
+		includeBots := strings.EqualFold(strings.TrimSpace(c.Query("include_bots")), "true") || strings.TrimSpace(c.Query("include_bots")) == "1"
 		fromStr, toStr, days, fromTime, toTime := resolveTelemetryWindow(c)
 
 		if productFilter != "" {
@@ -667,12 +707,25 @@ func AdminTelemetrySummary(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 		q := applyScope(qdb.Model(&store.Event{}).Where("type NOT IN ?", []string{"upload", "upload.s3_synced"}))
 
 		// Fetch newest rows first when hitting the scan cap, then replay chronologically.
-		var evs []store.Event
-		if err := q.Order("ts desc, id desc").Limit(maxTelemetryScanRows).Find(&evs).Error; err != nil {
+		var rawEvs []store.Event
+		if err := q.Order("ts desc, id desc").Limit(maxTelemetryScanRows).Find(&rawEvs).Error; err != nil {
 			errJSON(c, http.StatusInternalServerError, "DB", "failed to load telemetry events")
 			return
 		}
-		slices.Reverse(evs)
+		truncated := len(rawEvs) >= maxTelemetryScanRows
+		slices.Reverse(rawEvs)
+
+		filteredBotEvents := 0
+		evs := make([]store.Event, 0, len(rawEvs))
+		for _, ev := range rawEvs {
+			if isAutomatedTelemetryUA(ev.UA) {
+				filteredBotEvents++
+				if !includeBots {
+					continue
+				}
+			}
+			evs = append(evs, ev)
+		}
 
 		var uploadEvs []store.Event
 		uq := applyScope(qdb.Model(&store.Event{}).Where("type IN ?", []string{"upload", "upload.s3_synced"}))
@@ -1442,9 +1495,11 @@ func AdminTelemetrySummary(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 		okJSON(c, http.StatusOK, gin.H{
 			"window": gin.H{
 				"from": fromStr, "to": toStr, "days": days,
-				"total_events":   len(evs),
-				"total_sessions": len(journeys),
-				"truncated":      len(evs) >= maxTelemetryScanRows,
+				"total_events":        len(evs),
+				"total_sessions":      len(journeys),
+				"truncated":           truncated,
+				"filtered_bot_events": filteredBotEvents,
+				"include_bots":        includeBots,
 			},
 			"funnel": funnel,
 			"latencies": gin.H{
@@ -1485,7 +1540,7 @@ func emptyTelemetrySummary(fromStr, toStr string, days int, platform string, del
 		funnel = append(funnel, telemetryFunnelStep{Key: s.key, IOSOnly: s.iosOnly})
 	}
 	return gin.H{
-		"window": gin.H{"from": fromStr, "to": toStr, "days": days, "total_events": 0, "total_sessions": 0, "truncated": false},
+		"window": gin.H{"from": fromStr, "to": toStr, "days": days, "total_events": 0, "total_sessions": 0, "truncated": false, "filtered_bot_events": 0, "include_bots": false},
 		"funnel": funnel,
 		"latencies": gin.H{
 			"profile_install":     telemetryLatencyStat{},

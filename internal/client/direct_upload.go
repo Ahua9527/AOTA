@@ -21,7 +21,7 @@ import (
 var errDirectUnavailable = errors.New("direct upload unavailable")
 
 const (
-	directPartWorkers  = 4
+	directPartWorkers  = 6
 	directPartAttempts = 3
 	directPollInterval = 3 * time.Second
 	// directPollRetries rides out about two minutes of failed status checks,
@@ -148,6 +148,7 @@ func (c *Client) putPart(ctx context.Context, part *io.SectionReader, partURL st
 	if hc == nil {
 		hc = c.HTTP
 	}
+	attemptTimeout := max(90*time.Second, time.Duration(part.Size()/(64*1024))*time.Second)
 	var lastErr error
 	for attempt := range directPartAttempts {
 		if attempt > 0 {
@@ -157,9 +158,11 @@ func (c *Client) putPart(ctx context.Context, part *io.SectionReader, partURL st
 			case <-time.After(time.Duration(attempt) * 2 * time.Second):
 			}
 		}
+		attemptCtx, cancel := context.WithTimeout(ctx, attemptTimeout)
 		body := &countingReader{r: io.NewSectionReader(part, 0, part.Size()), report: report}
-		req, err := http.NewRequestWithContext(ctx, http.MethodPut, partURL, body)
+		req, err := http.NewRequestWithContext(attemptCtx, http.MethodPut, partURL, body)
 		if err != nil {
+			cancel()
 			return "", err
 		}
 		req.ContentLength = part.Size()
@@ -168,10 +171,12 @@ func (c *Client) putPart(ctx context.Context, part *io.SectionReader, partURL st
 			detail, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 			resp.Body.Close()
 			if etag := resp.Header.Get("ETag"); resp.StatusCode == http.StatusOK && etag != "" {
+				cancel()
 				return etag, nil
 			}
 			err = fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(detail)))
 		}
+		cancel()
 		report(-body.n)
 		lastErr = err
 	}

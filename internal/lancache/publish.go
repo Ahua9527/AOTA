@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -170,11 +171,28 @@ var PendingMu sync.Mutex
 // minute, until each succeeds or the server no longer needs it.
 func RunUploads(ctx context.Context, dir, origin string, key []byte, wake <-chan struct{}) {
 	hc := &http.Client{Timeout: 2 * time.Minute}
-	parts := &client.Client{UploadHTTP: &http.Client{}}
+	uploadTransport := http.DefaultTransport.(*http.Transport).Clone()
+	uploadTransport.ResponseHeaderTimeout = 60 * time.Second
+	uploadTransport.MaxIdleConnsPerHost = 8
+	uploadTransport.IdleConnTimeout = 90 * time.Second
+	parts := &client.Client{UploadHTTP: &http.Client{Transport: uploadTransport}}
 	for {
 		pending, err := ListPending(dir)
 		if err != nil {
 			log.Printf("[lan-cache] list uploads: %v", err)
+		}
+		// Upload smaller packages first so mobile/desktop releases become publicly
+		// downloadable quickly instead of waiting behind much larger artifacts.
+		if len(pending) > 1 {
+			sizes := make(map[string]int64, len(pending))
+			for _, p := range pending {
+				if st, err := os.Stat(filepath.Join(dir, p.SHA256)); err == nil {
+					sizes[p.ReleaseID] = st.Size()
+				}
+			}
+			sort.SliceStable(pending, func(i, j int) bool {
+				return sizes[pending[i].ReleaseID] < sizes[pending[j].ReleaseID]
+			})
 		}
 		for _, p := range pending {
 			PendingMu.Lock()

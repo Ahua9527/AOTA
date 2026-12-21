@@ -174,6 +174,7 @@ export interface TelemetrySummaryFilters {
   days?: string
   from?: string
   to?: string
+  includeBots?: boolean
 }
 export const getTelemetrySummary = (f: TelemetrySummaryFilters = {}) => {
   const q = new URLSearchParams()
@@ -184,6 +185,7 @@ export const getTelemetrySummary = (f: TelemetrySummaryFilters = {}) => {
   if (f.days) q.set('days', f.days)
   if (f.from) q.set('from', f.from)
   if (f.to) q.set('to', f.to)
+  if (f.includeBots) q.set('include_bots', '1')
   const qs = q.toString()
   return api<TelemetrySummary>(`/admin/api/telemetry/summary${qs ? `?${qs}` : ''}`)
 }
