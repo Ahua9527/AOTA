@@ -18,7 +18,6 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/Ahua9527/AOTA/internal/lancache"
-	"github.com/Ahua9527/AOTA/internal/store"
 )
 
 // LANPublishHandler runs on the office cache. It takes the same /upload and
@@ -139,10 +138,6 @@ func (p *lanPublisher) upload(smart bool) gin.HandlerFunc {
 		}
 
 		notarized, err := p.sign(c, prep, params, path)
-		if errors.Is(err, errNotNotarized) {
-			errJSON(c, http.StatusUnprocessableEntity, "NOT_NOTARIZED", err.Error())
-			return
-		}
 		if err != nil {
 			errJSON(c, http.StatusUnprocessableEntity, "SIGNING_FAILED", err.Error())
 			return
@@ -270,15 +265,14 @@ func replayed(answer json.RawMessage) bool {
 	return json.Unmarshal(answer, &out) == nil && out.Replayed
 }
 
-// sign processes the package as the server would. A macOS package without a
-// signing policy must already be notarized; the server keeps macOS variants
-// with a policy, as notarizing needs its App Store Connect key.
+// sign processes packages that have a server-side signing policy. macOS
+// packages pass through unchanged.
 func (p *lanPublisher) sign(c *gin.Context, prep lanPublishPrepared, params uploadParams, path string) (bool, error) {
+	if params.Platform == "macos" {
+		return detectMacNotarization(path), nil
+	}
 	kit := prep.Signing
 	if kit == nil {
-		if params.Platform == "macos" {
-			return true, requireNotarizedMac(c.Request.Context(), path)
-		}
 		return false, nil
 	}
 	var fetch func(string, *x509.Certificate, []byte) ([]byte, error)
@@ -293,6 +287,6 @@ func (p *lanPublisher) sign(c *gin.Context, prep lanPublishPrepared, params uplo
 		}
 	}
 	stage := func(dir string) error { return writeMaterialFiles(dir, kit.Files) }
-	_, notarized, err := signPackage(c.Request.Context(), params.Platform, path, kit.Policy, "", stage, fetch, store.SystemSettings{})
+	_, notarized, err := signPackage(c.Request.Context(), params.Platform, path, kit.Policy, "", stage, fetch)
 	return notarized, err
 }

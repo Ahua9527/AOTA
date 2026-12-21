@@ -4,23 +4,18 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
-	"crypto/ecdsa"
 	"crypto/x509"
-	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"encoding/pem"
 	"encoding/xml"
 	"errors"
 	"fmt"
-	"io"
-	"io/fs"
 	"log"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -113,17 +108,17 @@ func findSigningSource(db *gorm.DB, root, variantID, platform string) (*signingS
 }
 
 // prepareSignedRelease signs filename in place when the variant has a signing
-// policy; without one, a macOS package must already be notarized. It reports
-// whether the file was processed (and may have changed) and whether it is notarized.
+// policy. macOS packages pass through unchanged and only receive a read-only
+// local stapled-ticket check.
 func prepareSignedRelease(ctx context.Context, db *gorm.DB, cfg *config.Config, variantID, platform, filename string, settings store.SystemSettings) (bool, bool, error) {
+	if platform == "macos" {
+		return false, detectMacNotarization(filename), nil
+	}
 	src, err := findSigningSource(db, cfg.Server.SigningDir, variantID, platform)
 	if err != nil {
 		return false, false, err
 	}
 	if src == nil {
-		if platform == "macos" {
-			return true, true, requireNotarizedMac(ctx, filename)
-		}
 		return false, false, nil
 	}
 	var stage func(dir string) error
@@ -134,13 +129,13 @@ func prepareSignedRelease(ctx context.Context, db *gorm.DB, cfg *config.Config, 
 			fetch = adHocProfileFetcher(db, cfg.Server.SecretKey, settings, variantID)
 		}
 	}
-	return signPackage(ctx, platform, filename, src.policy, src.dir, stage, fetch, settings)
+	return signPackage(ctx, platform, filename, src.policy, src.dir, stage, fetch)
 }
 
 // signPackage applies a signing policy to filename in place. The materials are
 // in dir, or stage writes them into a private directory. fetch, when set,
-// renews iOS Ad Hoc profiles; settings hold the Apple key for notarization.
-func signPackage(ctx context.Context, platform, filename string, policy releaseSigningPolicy, dir string, stage func(dir string) error, fetch func(string, *x509.Certificate, []byte) ([]byte, error), settings store.SystemSettings) (bool, bool, error) {
+// renews iOS Ad Hoc profiles.
+func signPackage(ctx context.Context, platform, filename string, policy releaseSigningPolicy, dir string, stage func(dir string) error, fetch func(string, *x509.Certificate, []byte) ([]byte, error)) (bool, bool, error) {
 	input, err := filepath.Abs(filename)
 	if err != nil {
 		return true, false, errors.New("installation package path is invalid")
@@ -166,8 +161,6 @@ func signPackage(ctx context.Context, platform, filename string, policy releaseS
 		replace, err = signAndroidRelease(ctx, work, dir, input, output, policy)
 	case "ios":
 		replace, err = signIOSRelease(ctx, work, dir, input, output, policy.Identifier, fetch)
-	case "macos":
-		replace, err = notarizeMacRelease(ctx, work, dir, input, output, settings)
 	default:
 		return true, false, errors.New("the variant platform does not support automatic signing")
 	}
@@ -179,7 +172,144 @@ func signPackage(ctx context.Context, platform, filename string, policy releaseS
 			return true, false, errors.New("could not save the processed installation package")
 		}
 	}
-	return true, platform == "macos", nil
+	return true, false, nil
+}
+
+const (
+	notarizationTicketMagic       = "s8ch"
+	xarNotarizationTrailerMagic   = "t8lr"
+	xarNotarizationTrailerSize    = 16
+	dmgKolySize                   = 512
+	dmgCodeSignatureOffset        = 296
+	dmgCodeSignatureSize          = 304
+	notarizationTicketSlot        = 0x10002
+	codeSignatureSuperBlobMagic   = 0xfade0cc0
+	codeSignatureBlobWrapperMagic = 0xfade0b01
+)
+
+// detectMacNotarization reports whether filename contains a locally stapled
+// Apple notarization ticket. It never contacts Apple and never modifies the
+// package. A missing or malformed ticket is simply reported as false.
+func detectMacNotarization(filename string) bool {
+	switch detectFileExt(filename) {
+	case ".dmg":
+		return detectDMGNotarization(filename)
+	case ".pkg":
+		return detectXARNotarization(filename)
+	case ".zip":
+		return detectZipNotarization(filename)
+	default:
+		return false
+	}
+}
+
+func detectDMGNotarization(filename string) bool {
+	f, err := os.Open(filename)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.Size() < dmgKolySize {
+		return false
+	}
+
+	footer := make([]byte, dmgKolySize)
+	if _, err := f.ReadAt(footer, info.Size()-dmgKolySize); err != nil || string(footer[:4]) != "koly" {
+		return false
+	}
+	signatureOffset := int64(binary.BigEndian.Uint64(footer[dmgCodeSignatureOffset : dmgCodeSignatureOffset+8]))
+	signatureSize := int64(binary.BigEndian.Uint64(footer[dmgCodeSignatureSize : dmgCodeSignatureSize+8]))
+	if signatureOffset < 0 || signatureSize < 12 || signatureOffset > info.Size()-signatureSize-dmgKolySize {
+		return false
+	}
+
+	header := make([]byte, 12)
+	if _, err := f.ReadAt(header, signatureOffset); err != nil || binary.BigEndian.Uint32(header[:4]) != codeSignatureSuperBlobMagic {
+		return false
+	}
+	totalSize := int64(binary.BigEndian.Uint32(header[4:8]))
+	count := int64(binary.BigEndian.Uint32(header[8:12]))
+	if totalSize < 12 || totalSize > signatureSize || count < 0 || count > (totalSize-12)/8 {
+		return false
+	}
+	for i := int64(0); i < count; i++ {
+		index := make([]byte, 8)
+		if _, err := f.ReadAt(index, signatureOffset+12+i*8); err != nil {
+			return false
+		}
+		if binary.BigEndian.Uint32(index[:4]) != notarizationTicketSlot {
+			continue
+		}
+		blobOffset := int64(binary.BigEndian.Uint32(index[4:8]))
+		if blobOffset < 12 || blobOffset > totalSize-8 {
+			return false
+		}
+		blobHeader := make([]byte, 8)
+		if _, err := f.ReadAt(blobHeader, signatureOffset+blobOffset); err != nil || binary.BigEndian.Uint32(blobHeader[:4]) != codeSignatureBlobWrapperMagic {
+			return false
+		}
+		blobSize := int64(binary.BigEndian.Uint32(blobHeader[4:8]))
+		if blobSize < 12 || blobOffset > totalSize-blobSize {
+			return false
+		}
+		magic := make([]byte, 4)
+		_, err := f.ReadAt(magic, signatureOffset+blobOffset+8)
+		return err == nil && string(magic) == notarizationTicketMagic
+	}
+	return false
+}
+
+func detectXARNotarization(filename string) bool {
+	f, err := os.Open(filename)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.Size() < 2*xarNotarizationTrailerSize {
+		return false
+	}
+
+	trailer := make([]byte, xarNotarizationTrailerSize)
+	if _, err := f.ReadAt(trailer, info.Size()-xarNotarizationTrailerSize); err != nil || string(trailer[:4]) != xarNotarizationTrailerMagic {
+		return false
+	}
+	if binary.LittleEndian.Uint16(trailer[6:8]) != 2 {
+		return false
+	}
+	ticketSize := int64(binary.LittleEndian.Uint32(trailer[8:12]))
+	ticketOffset := info.Size() - xarNotarizationTrailerSize - ticketSize
+	terminatorOffset := ticketOffset - xarNotarizationTrailerSize
+	if ticketSize < 4 || terminatorOffset < 0 {
+		return false
+	}
+	terminator := make([]byte, xarNotarizationTrailerSize)
+	if _, err := f.ReadAt(terminator, terminatorOffset); err != nil || string(terminator[:4]) != xarNotarizationTrailerMagic || binary.LittleEndian.Uint16(terminator[6:8]) != 1 || binary.LittleEndian.Uint32(terminator[8:12]) != 0 {
+		return false
+	}
+	ticketMagic := make([]byte, 4)
+	_, err = f.ReadAt(ticketMagic, ticketOffset)
+	return err == nil && string(ticketMagic) == notarizationTicketMagic
+}
+
+func detectZipNotarization(filename string) bool {
+	zr, err := zip.OpenReader(filename)
+	if err != nil {
+		return false
+	}
+	defer zr.Close()
+	for _, entry := range zr.File {
+		name := strings.TrimSuffix(entry.Name, "/")
+		if !strings.HasSuffix(name, "/Contents/CodeResources") && !strings.HasSuffix(name, "/Contents/_CodeSignature/CodeResources") {
+			continue
+		}
+		data := readZipLimited(entry, 1<<20)
+		if bytes.HasPrefix(data, []byte(notarizationTicketMagic)) {
+			return true
+		}
+	}
+	return false
 }
 
 func signAndroidRelease(ctx context.Context, work, dir, input, output string, policy releaseSigningPolicy) (bool, error) {
@@ -465,266 +595,6 @@ func validAdHocProfile(data []byte, identifier string, cert *x509.Certificate) b
 	return false
 }
 
-// notarizeMacRelease notarizes and staples a dmg, pkg, or zipped .app. With a
-// Developer ID identity configured, it first signs the dmg or pkg itself, or
-// the app inside a zip (with the hardened runtime, keeping its entitlements).
-func notarizeMacRelease(ctx context.Context, work, dir, input, output string, settings store.SystemSettings) (bool, error) {
-	ext := detectFileExt(input)
-	identity := filepath.Join(dir, "developer-id.p12")
-	sign := []string{"sign", "-C", "/dev/null", "--p12-file", identity, "--p12-password-file", filepath.Join(dir, "password")}
-	_, err := os.Stat(identity)
-	hasIdentity := err == nil
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return false, errors.New("could not read the macOS Developer ID identity")
-	}
-	target, app := output, ""
-	if ext == ".zip" {
-		if app, err = extractMacApp(input, filepath.Join(work, "app")); err != nil {
-			return false, err
-		}
-		if hasIdentity && runSigningTool(ctx, work, "rcodesign", append(sign, "--for-notarization", app)...) != nil {
-			return false, errors.New("could not sign the macOS app with the configured Developer ID")
-		}
-		target = app
-	} else {
-		if err := copyFile(input, output); err != nil {
-			return false, errors.New("could not stage macOS installer for notarization")
-		}
-		if runSigningTool(ctx, work, "rcodesign", "staple", "-C", "/dev/null", output) == nil {
-			return true, nil
-		}
-		if hasIdentity && runSigningTool(ctx, work, "rcodesign", append(sign, output)...) != nil {
-			return false, errors.New("could not sign the macOS installer with the configured Developer ID")
-		}
-	}
-	key, _ := pem.Decode([]byte(settings.ApplePrivateKey))
-	if key == nil || settings.AppleKeyID == "" || settings.AppleIssuerID == "" {
-		return false, errors.New("Apple Notary API credentials are not configured")
-	}
-	parsed, err := x509.ParsePKCS8PrivateKey(key.Bytes)
-	if pk, ok := parsed.(*ecdsa.PrivateKey); err != nil || !ok || pk.Params().BitSize != 256 {
-		return false, errors.New("Apple Notary API key is invalid")
-	}
-	creds, _ := json.Marshal(map[string]string{
-		"issuer_id": settings.AppleIssuerID, "key_id": settings.AppleKeyID, "private_key": base64.StdEncoding.EncodeToString(key.Bytes),
-	})
-	credsPath := filepath.Join(work, "notary-key.json")
-	if os.WriteFile(credsPath, creds, 0o600) != nil {
-		return false, errors.New("could not stage notarization credentials")
-	}
-	if runSigningTool(ctx, work, "rcodesign", "notarize", "-C", "/dev/null", "--api-key-file", credsPath,
-		"--wait", "--max-wait-seconds", "1200", "--staple", target) != nil {
-		return false, errors.New("Apple notarization or stapling failed; check the Developer ID signatures and the Apple Notary history")
-	}
-	if app != "" {
-		if err := zipMacApp(app, output); err != nil {
-			return false, errors.New("could not package the notarized macOS app")
-		}
-	}
-	return true, nil
-}
-
-// errNotNotarized rejects a macOS package Apple has no notarization ticket for.
-var errNotNotarized = errors.New("only notarized macOS packages are accepted: sign the dmg, pkg, or app itself with Developer ID, notarize and staple it (xcrun notarytool submit --wait, then xcrun stapler staple), or turn on automatic signing and notarization for this platform; if it is notarized, Apple may have been unreachable, so try again")
-
-// requireNotarizedMac accepts a dmg, pkg, or zipped .app only if Apple holds a
-// notarization ticket for it, which rcodesign staple looks up. A dmg or pkg is
-// replaced by its stapled copy, so it also opens offline; a zip is kept as
-// uploaded, since only the app inside can carry the ticket.
-func requireNotarizedMac(ctx context.Context, filename string) error {
-	input, err := filepath.Abs(filename)
-	if err != nil {
-		return errors.New("installation package path is invalid")
-	}
-	work, err := os.MkdirTemp(filepath.Dir(input), ".notary-check-")
-	if err != nil {
-		return errors.New("could not create a private working directory")
-	}
-	defer os.RemoveAll(work)
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-	defer cancel()
-	target, isZip := filepath.Join(work, filepath.Base(input)), detectFileExt(input) == ".zip"
-	if isZip {
-		if target, err = extractMacApp(input, filepath.Join(work, "app")); err != nil {
-			return err
-		}
-	} else if err := copyFile(input, target); err != nil {
-		return errors.New("could not stage the macOS package")
-	}
-	if err := runSigningTool(ctx, work, "rcodesign", "staple", "-C", "/dev/null", target); err != nil {
-		if errors.Is(err, exec.ErrNotFound) {
-			return errors.New("rcodesign is not installed, so notarization cannot be checked")
-		}
-		if ctx.Err() != nil {
-			return errors.New("checking notarization with Apple timed out; try again")
-		}
-		return errNotNotarized
-	}
-	if !isZip && os.Rename(target, input) != nil {
-		return errors.New("could not save the stapled macOS package")
-	}
-	return nil
-}
-
-// maxMacAppBytes caps the unpacked size of a zipped macOS app.
-const maxMacAppBytes = 4 << 30
-
-// extractMacApp unpacks a zip holding one top-level .app into dir and returns
-// the app's path. AppleDouble files ("._*", __MACOSX/) are dropped: on a Mac
-// they are extended attributes, and sealing them as files would break the
-// signature once the zip is opened. Symlinks may only point down within their
-// own directory, so nothing is written outside the app.
-func extractMacApp(zipPath, dir string) (string, error) {
-	zr, err := zip.OpenReader(zipPath)
-	if err != nil {
-		return "", errors.New("could not open the macOS zip")
-	}
-	defer zr.Close()
-	badEntry := errors.New("macOS zip contains an unsupported archive entry")
-	app, left := "", int64(maxMacAppBytes)
-	for _, f := range zr.File {
-		name := strings.TrimSuffix(f.Name, "/")
-		if name == "__MACOSX" || strings.HasPrefix(name, "__MACOSX/") || strings.HasPrefix(path.Base(name), "._") {
-			continue
-		}
-		if name == "" || path.Clean(name) != name || path.IsAbs(name) || name == ".." || strings.HasPrefix(name, "../") || strings.ContainsAny(name, "\\\x00") {
-			return "", badEntry
-		}
-		top, _, _ := strings.Cut(name, "/")
-		if !strings.HasSuffix(top, ".app") || (app != "" && top != app) {
-			return "", errors.New("macOS zip must hold exactly one .app at its top level")
-		}
-		app = top
-		dst := filepath.Join(dir, filepath.FromSlash(name))
-		mode := f.Mode()
-		if mode.IsDir() {
-			if err := os.MkdirAll(dst, 0o755); err != nil {
-				return "", errors.New("could not unpack the macOS app")
-			}
-			continue
-		}
-		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-			return "", errors.New("could not unpack the macOS app")
-		}
-		if mode&os.ModeSymlink != 0 {
-			target := string(readZipLimited(f, 4096))
-			if target == "" || path.IsAbs(target) || slices.Contains(strings.Split(target, "/"), "..") {
-				return "", badEntry
-			}
-			if err := os.Symlink(target, dst); err != nil {
-				return "", badEntry
-			}
-			continue
-		}
-		if !mode.IsRegular() {
-			return "", badEntry
-		}
-		perm := os.FileMode(0o644)
-		if mode&0o111 != 0 {
-			perm = 0o755
-		}
-		n, err := extractZipFile(f, dst, perm, left)
-		if err != nil {
-			return "", err
-		}
-		left -= n
-	}
-	if app == "" {
-		return "", errors.New("macOS zip must hold exactly one .app at its top level")
-	}
-	return filepath.Join(dir, app), nil
-}
-
-// extractZipFile writes one entry to a new file at dst, failing on duplicates
-// or once more than limit bytes would be written.
-func extractZipFile(f *zip.File, dst string, perm os.FileMode, limit int64) (int64, error) {
-	rc, err := f.Open()
-	if err != nil {
-		return 0, errors.New("could not read the macOS zip")
-	}
-	defer rc.Close()
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
-	if err != nil {
-		return 0, errors.New("macOS zip contains an unsupported archive entry")
-	}
-	n, err := io.Copy(out, io.LimitReader(rc, limit+1))
-	if cerr := out.Close(); err == nil {
-		err = cerr
-	}
-	if err != nil {
-		return 0, errors.New("could not unpack the macOS app")
-	}
-	if n > limit {
-		return 0, errors.New("macOS app is too large")
-	}
-	return n, nil
-}
-
-// zipMacApp archives app with the bundle at the top level, keeping symlinks
-// and executable bits so Archive Utility restores it intact.
-func zipMacApp(app, output string) error {
-	out, err := os.Create(output)
-	if err != nil {
-		return err
-	}
-	zw := zip.NewWriter(out)
-	base := filepath.Dir(app)
-	err = filepath.WalkDir(app, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		info, err := d.Info()
-		if err != nil {
-			return err
-		}
-		h, err := zip.FileInfoHeader(info)
-		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(base, p)
-		if err != nil {
-			return err
-		}
-		h.Name = filepath.ToSlash(rel)
-		switch {
-		case d.IsDir():
-			h.Name += "/"
-			_, err = zw.CreateHeader(h)
-			return err
-		case info.Mode()&os.ModeSymlink != 0:
-			target, err := os.Readlink(p)
-			if err != nil {
-				return err
-			}
-			w, err := zw.CreateHeader(h)
-			if err != nil {
-				return err
-			}
-			_, err = io.WriteString(w, target)
-			return err
-		}
-		h.Method = zip.Deflate
-		w, err := zw.CreateHeader(h)
-		if err != nil {
-			return err
-		}
-		f, err := os.Open(p)
-		if err != nil {
-			return err
-		}
-		defer f.Close()
-		_, err = io.Copy(w, f)
-		return err
-	})
-	if cerr := zw.Close(); err == nil {
-		err = cerr
-	}
-	if cerr := out.Close(); err == nil {
-		err = cerr
-	}
-	return err
-}
-
 func runSigningTool(ctx context.Context, work, tool string, args ...string) error {
 	cmd := exec.CommandContext(ctx, tool, args...)
 	cmd.Dir = work
@@ -733,7 +603,7 @@ func runSigningTool(ctx context.Context, work, tool string, args ...string) erro
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if !((tool == "java" && len(args) > 2 && args[2] == "verify") || (tool == "rcodesign" && len(args) > 0 && args[0] == "staple")) {
+		if !(tool == "java" && len(args) > 2 && args[2] == "verify") {
 			log.Printf("[signing] %s failed: %v", tool, err)
 		}
 		return err

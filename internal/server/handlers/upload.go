@@ -555,9 +555,6 @@ func finishUpload(ctx context.Context, db *gorm.DB, cfg *config.Config, p upload
 	release.StoragePath = filepath.ToSlash(destPath)
 	settings, _ := getCachedSettings(db)
 	signed, notarized, err := prepareSignedRelease(ctx, db, cfg, p.VariantID, p.Platform, destPath, settings)
-	if errors.Is(err, errNotNotarized) {
-		return false, false, &uploadFailure{http.StatusUnprocessableEntity, "NOT_NOTARIZED", err.Error()}
-	}
 	if err != nil {
 		return false, false, &uploadFailure{http.StatusUnprocessableEntity, "SIGNING_FAILED", err.Error()}
 	}

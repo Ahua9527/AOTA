@@ -122,8 +122,8 @@ func lanPublishStorage(c *gin.Context, db *gorm.DB) bool {
 }
 
 // LANPublishPrepare returns the variant and the decrypted signing materials.
-// Variants signed from AOTA_SIGNING_DIR, and macOS variants, which need the
-// App Store Connect key to notarize, are left to the normal upload paths.
+// macOS variants pass through the cache unchanged and never receive signing
+// materials.
 // When the request key already has a release, it answers with that release
 // instead ("replayed": true), and the cache passes it on to the uploader.
 func LANPublishPrepare(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
@@ -146,12 +146,16 @@ func LANPublishPrepare(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			return
 		}
 		platform := target.Variant.Platform
+		out := lanPublishPrepared{Target: target}
+		if platform == "macos" {
+			okJSON(c, http.StatusOK, out)
+			return
+		}
 		src, err := findSigningSource(db, cfg.Server.SigningDir, target.Variant.ID, platform)
 		if err != nil {
 			errJSON(c, http.StatusUnprocessableEntity, "SIGNING_FAILED", err.Error())
 			return
 		}
-		out := lanPublishPrepared{Target: target}
 		if src != nil {
 			if !src.fromDB || platform == "macos" {
 				errJSON(c, http.StatusConflict, lanPublishUnavailable, "this variant is signed on the server")

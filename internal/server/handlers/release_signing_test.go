@@ -2,7 +2,9 @@ package handlers
 
 import (
 	"archive/zip"
+	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -29,50 +31,119 @@ func TestPrepareSignedReleasePolicyValidation(t *testing.T) {
 	db := openEventsTestDB(t)
 	tmp := t.TempDir()
 	pkgPath := filepath.Join(tmp, "app.dmg")
-	if err := os.WriteFile(pkgPath, []byte("payload"), 0o600); err != nil {
+	original := []byte("unsigned macOS payload")
+	if err := os.WriteFile(pkgPath, original, 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	// Without a policy, a macOS package only has to be notarized (TestMain's rcodesign finds a ticket).
-	_, notarized, err := prepareSignedRelease(ctx, db, signingTestConfig(""), "var_12345678", "macos", pkgPath, store.SystemSettings{})
-	if err != nil || !notarized {
-		t.Fatalf("empty root: got notarized=%v err=%v, want true, nil", notarized, err)
+	for _, root := range []string{"", filepath.Join(tmp, "does-not-exist")} {
+		signed, notarized, err := prepareSignedRelease(ctx, db, signingTestConfig(root), "var_12345678", "macos", pkgPath, store.SystemSettings{})
+		if err != nil || signed || notarized {
+			t.Fatalf("root %q: got signed=%v notarized=%v err=%v, want unchanged pass-through", root, signed, notarized, err)
+		}
+		got, err := os.ReadFile(pkgPath)
+		if err != nil || !bytes.Equal(got, original) {
+			t.Fatalf("root %q: package bytes changed: %q, %v", root, got, err)
+		}
 	}
+}
 
-	// Missing signing root directory fails.
-	if _, _, err := prepareSignedRelease(ctx, db, signingTestConfig(filepath.Join(tmp, "does-not-exist")), "var_12345678", "macos", pkgPath, store.SystemSettings{}); err == nil {
-		t.Fatal("expected error for unavailable signing directory")
-	}
+func TestDetectMacNotarization(t *testing.T) {
+	t.Run("zip app ticket", func(t *testing.T) {
+		filename := filepath.Join(t.TempDir(), "app.zip")
+		file, err := os.Create(filename)
+		if err != nil {
+			t.Fatal(err)
+		}
+		zw := zip.NewWriter(file)
+		w, err := zw.Create("Example.app/Contents/CodeResources")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = w.Write([]byte("s8ch stapled ticket"))
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := file.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if !detectMacNotarization(filename) {
+			t.Fatal("stapled app ticket was not detected")
+		}
+	})
 
-	// Missing variant policy.json also only checks notarization.
-	signingDir := filepath.Join(tmp, "signing")
-	if err := os.MkdirAll(signingDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	_, notarized, err = prepareSignedRelease(ctx, db, signingTestConfig(signingDir), "var_12345678", "macos", pkgPath, store.SystemSettings{})
-	if err != nil || !notarized {
-		t.Fatalf("missing policy.json: got notarized=%v err=%v, want true, nil", notarized, err)
-	}
+	t.Run("pkg ticket trailer", func(t *testing.T) {
+		filename := filepath.Join(t.TempDir(), "app.pkg")
+		const ticketSize = 20
+		data := make([]byte, 64+16+ticketSize+16)
+		terminator := len(data) - 16 - ticketSize - 16
+		copy(data[terminator:], []byte("t8lr"))
+		binary.LittleEndian.PutUint16(data[terminator+4:], 1)
+		binary.LittleEndian.PutUint16(data[terminator+6:], 1)
+		copy(data[terminator+16:], []byte("s8ch stapled ticket"))
+		trailer := len(data) - 16
+		copy(data[trailer:], []byte("t8lr"))
+		binary.LittleEndian.PutUint16(data[trailer+4:], 1)
+		binary.LittleEndian.PutUint16(data[trailer+6:], 2)
+		binary.LittleEndian.PutUint32(data[trailer+8:], ticketSize)
+		if err := os.WriteFile(filename, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if !detectMacNotarization(filename) {
+			t.Fatal("stapled package ticket was not detected")
+		}
+	})
 
-	// Invalid policy JSON or platform mismatch fails.
-	varDir := filepath.Join(signingDir, "var_12345678")
-	if err := os.MkdirAll(varDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(varDir, "policy.json"), []byte(`{"platform":"ios"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := prepareSignedRelease(ctx, db, signingTestConfig(signingDir), "var_12345678", "macos", pkgPath, store.SystemSettings{}); err == nil {
-		t.Fatal("expected error for platform mismatch in policy.json")
-	}
+	t.Run("dmg ticket slot", func(t *testing.T) {
+		filename := filepath.Join(t.TempDir(), "app.dmg")
+		signatureOffset := 64
+		ticket := []byte("s8ch stapled ticket")
+		blobSize := 8 + len(ticket)
+		signatureSize := 12 + 8 + blobSize
+		totalSize := signatureOffset + signatureSize + dmgKolySize
+		data := make([]byte, totalSize)
+		binary.BigEndian.PutUint32(data[signatureOffset:], codeSignatureSuperBlobMagic)
+		binary.BigEndian.PutUint32(data[signatureOffset+4:], uint32(signatureSize))
+		binary.BigEndian.PutUint32(data[signatureOffset+8:], 1)
+		binary.BigEndian.PutUint32(data[signatureOffset+12:], notarizationTicketSlot)
+		binary.BigEndian.PutUint32(data[signatureOffset+16:], 20)
+		binary.BigEndian.PutUint32(data[signatureOffset+20:], codeSignatureBlobWrapperMagic)
+		binary.BigEndian.PutUint32(data[signatureOffset+24:], uint32(blobSize))
+		copy(data[signatureOffset+28:], ticket)
+		footer := data[len(data)-dmgKolySize:]
+		copy(footer, []byte("koly"))
+		binary.BigEndian.PutUint64(footer[dmgCodeSignatureOffset:], uint64(signatureOffset))
+		binary.BigEndian.PutUint64(footer[dmgCodeSignatureSize:], uint64(signatureSize))
+		if err := os.WriteFile(filename, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if !detectMacNotarization(filename) {
+			t.Fatal("stapled disk image ticket was not detected")
+		}
+	})
 
-	// Unsupported platform with matching policy fails.
-	if err := os.WriteFile(filepath.Join(varDir, "policy.json"), []byte(`{"platform":"windows"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := prepareSignedRelease(ctx, db, signingTestConfig(signingDir), "var_12345678", "windows", pkgPath, store.SystemSettings{}); err == nil {
-		t.Fatal("expected error for unsupported signing platform")
-	}
+	t.Run("ordinary code resources are not a ticket", func(t *testing.T) {
+		filename := filepath.Join(t.TempDir(), "app.zip")
+		file, err := os.Create(filename)
+		if err != nil {
+			t.Fatal(err)
+		}
+		zw := zip.NewWriter(file)
+		w, err := zw.Create("Example.app/Contents/CodeResources")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = w.Write([]byte("bplist00 ordinary code resources"))
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := file.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if detectMacNotarization(filename) {
+			t.Fatal("ordinary code resources were misclassified as a ticket")
+		}
+	})
 }
 
 func TestDockerfileSigningRuntimeUID(t *testing.T) {

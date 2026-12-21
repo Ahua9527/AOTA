@@ -24,15 +24,6 @@ FROM alpine:3.24 AS signing-tools
 RUN apk add --no-cache ca-certificates build-base openssl-dev pkgconf
 WORKDIR /tools
 RUN set -eu; \
-    case "$(apk --print-arch)" in \
-      aarch64) rc_arch=aarch64; rc_hash=4af92c87ddf52f5f2d1258a3b4e56c7dcb8f1b2468df744976c5f139e031961f ;; \
-      x86_64) rc_arch=x86_64; rc_hash=dbe85cedd8ee4217b64e9a0e4c2aef92ab8bcaaa41f20bde99781ff02e600002 ;; \
-      *) exit 1 ;; \
-    esac; \
-    rc_archive="apple-codesign-0.29.0-${rc_arch}-unknown-linux-musl"; \
-    wget -q "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign/0.29.0/${rc_archive}.tar.gz"; \
-    echo "${rc_hash}  ${rc_archive}.tar.gz" | sha256sum -c; \
-    tar -xzf "${rc_archive}.tar.gz" --strip-components=1 "${rc_archive}/rcodesign"; \
     wget -q -O zsign.tar.gz https://codeload.github.com/zhlynn/zsign/tar.gz/refs/tags/v1.1.3; \
     echo 'a18493f399208dde3293efd753642cdda05e0506c3b05270ad6eb893d0a061af  zsign.tar.gz' | sha256sum -c; \
     tar -xzf zsign.tar.gz; \
@@ -47,7 +38,7 @@ RUN apk add --no-cache ca-certificates sqlite-libs tzdata su-exec 7zip icoutils 
     && adduser -D -H -u 10001 appuser
 WORKDIR /app
 COPY --from=go-builder /out/aota-server /app/aota-server
-COPY --from=signing-tools /tools/rcodesign /tools/zsign /usr/local/bin/
+COPY --from=signing-tools /tools/zsign /usr/local/bin/
 COPY --from=signing-tools /tools/apksigner.jar /opt/aota-signing/apksigner.jar
 COPY scripts/entrypoint.sh /app/entrypoint.sh
 RUN chmod +x /app/entrypoint.sh

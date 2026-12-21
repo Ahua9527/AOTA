@@ -1,6 +1,6 @@
 # Deploying AOTA
 
-AOTA ships as a multi-architecture container image (`ghcr.io/ahua9527/aota`, supporting `linux/amd64` and `linux/arm64`) with embedded web apps, SQLite, and signing tools (`zsign`, `rcodesign`, `apksigner`, JRE 21). The exact same image runs both the **primary server** and the optional **office LAN cache node**.
+AOTA ships as a multi-architecture container image (`ghcr.io/ahua9527/aota`, supporting `linux/amd64` and `linux/arm64`) with embedded web apps, SQLite, iOS/Android signing tools (`zsign`, `apksigner`, JRE 21), and read-only local macOS notarization-ticket detection. The exact same image runs both the **primary server** and the optional **office LAN cache node**.
 
 ---
 
@@ -30,7 +30,7 @@ Generate secrets and fill `.env`:
 # 1) Admin token (used to sign into /admin and CLI)
 openssl rand -hex 32
 
-# 2) Encryption key for automated signing certificates (32-byte base64)
+# 2) Encryption key for automated iOS/Android signing certificates (32-byte base64)
 openssl rand -base64 32
 ```
 
@@ -151,7 +151,7 @@ All environment variables override corresponding keys in `config.json` (see [`do
 | :--- | :---: | :--- | :--- |
 | `AOTA_ADMIN_TOKEN` | Yes* | — | Primary administrator token (or set `auth.admin_tokens` in `config.json`) |
 | `AOTA_PRIMARY_DOMAIN` | Yes | `http://localhost:8000` | Public HTTPS origin of the server (e.g., `https://ota.example.com`) |
-| `AOTA_SECRET_KEY` | Recommended | — | 32-byte base64 key encrypting iOS/macOS/Android signing credentials in SQLite |
+| `AOTA_SECRET_KEY` | Recommended | — | 32-byte base64 key encrypting iOS/Android signing credentials in SQLite |
 | `AOTA_PORT` | No | `8000` | HTTP listen port |
 | `AOTA_ORGANIZATION` | No | `AOTA Distribution` | Default organization display name |
 | `AOTA_MCP_ENABLED` | No | `false` | Enable Remote Streamable HTTP MCP endpoint at `/mcp` |
@@ -165,7 +165,7 @@ All environment variables override corresponding keys in `config.json` (see [`do
 | `AOTA_DB_PATH` | No | `<data_dir>/aota.db` | Explicit SQLite database file path |
 | `AOTA_SECONDARY_DOMAINS` | No | — | Comma-separated alternate download origins |
 | `AOTA_BUNDLE_ID_PREFIX` | No | `com.aota.profile` | Prefix used for generated UDID enrollment profiles |
-| `AOTA_SIGNING_DIR` | No | — | Optional host directory for file-based signing policies |
+| `AOTA_SIGNING_DIR` | No | — | Optional host directory for file-based iOS/Android signing policies |
 
 ---
 
