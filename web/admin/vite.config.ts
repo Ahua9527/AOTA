@@ -14,8 +14,6 @@ export default defineConfig({
       '/d': 'http://localhost:8000',
       '/ios': 'http://localhost:8000',
       '/udid': 'http://localhost:8000',
-      '/upload': 'http://localhost:8000',
-      '/smart-upload': 'http://localhost:8000',
       '/icon': 'http://localhost:8000',
     },
   },
