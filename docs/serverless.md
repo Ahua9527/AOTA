@@ -33,6 +33,12 @@ AOTA supports two independent serverless deployment modes designed to stay insid
 
 ## Option 1: Pure Cloudflare Serverless (Primary)
 
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/Ahua9527/AOTA)
+
+Clicking the button reads the repository-root [`wrangler.jsonc`](../wrangler.jsonc) and [`package.json`](../package.json) to build `web/front` + `web/admin`, provision D1 (`DB`) and R2 (`BUCKET`), apply `deploy/cloudflare/migrations/0001_init.sql`, and deploy the Worker. `PRIMARY_DOMAIN` is left unset so your `*.workers.dev` URL works immediately until you attach a custom domain, and you can add `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` later to switch from R2 binding streaming to SigV4 presigned URLs and direct multipart uploads.
+
+For manual CLI deployment:
+
 ### 1. Create Cloudflare D1 & R2 Resources
 
 ```sh
@@ -79,6 +85,10 @@ Expected response includes `"edge": true` and `"mode": "cloudflare"`.
 ---
 
 ## Option 2: Standalone Google Cloud Run (+ Cloudflare D1 & R2)
+
+[![Run on Google Cloud](https://deploy.cloud.run/button.svg)](https://deploy.cloud.run?git_repo=https://github.com/Ahua9527/AOTA)
+
+Clicking the button builds the root [`Dockerfile`](../Dockerfile) using [`app.json`](../app.json), auto-generates `AOTA_ADMIN_TOKEN` and `AOTA_SERVERLESS_SECRET`, and prompts for your Cloudflare D1 & R2 settings. Pick an Always Free region (`us-central1`, `us-east1`, or `us-west1`). To optionally enable Google Cloud Tasks or Cloud Scheduler afterward, run [`deploy/gcp/deploy.sh`](../deploy/gcp/deploy.sh) with `--with-cloud-tasks` / `--with-scheduler`.
 
 Use this mode when you need full feature parity (`zsign`, `apksigner`, desktop icon extraction, Apple Developer API, and MCP) with scale-to-zero compute.
 

@@ -1,0 +1,46 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "aota",
+  "main": "deploy/cloudflare/src/index.ts",
+  "compatibility_date": "2026-01-01",
+  "workers_dev": true,
+  // Static Assets: served directly at the edge (unlimited & free, 0 Worker CPU ms).
+  // Do NOT set run_worker_first = true, so /static/front/* and /static/admin/*
+  // never consume your Workers Free Tier 100k req/day quota.
+  "assets": {
+    "directory": "./deploy/cloudflare/dist/assets",
+    "binding": "ASSETS"
+  },
+  // Primary SQLite database on Cloudflare D1 (Free: 5M reads/day, 100k writes/day, 5 GB).
+  // Cloudflare Deploy Button automatically creates a D1 database and replaces database_id.
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "aota-db",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "deploy/cloudflare/migrations"
+    }
+  ],
+  // Zero-egress object storage on Cloudflare R2 (Free: 10 GB, unlimited egress).
+  "r2_buckets": [
+    {
+      "binding": "BUCKET",
+      "bucket_name": "aota-releases"
+    }
+  ],
+  // Cron Triggers (Free: up to 5 per account).
+  // Delivers webhooks, aborts expired multipart uploads, and drains object_cleanup_tasks.
+  "triggers": {
+    "crons": ["*/5 * * * *"]
+  },
+  // PRIMARY_DOMAIN is intentionally omitted so fresh *.workers.dev deployments
+  // automatically derive the live origin from the request Host header.
+  "vars": {
+    "ORGANIZATION": "AOTA Distribution",
+    "BUNDLE_ID_PREFIX": "com.aota.profile",
+    "PRIVATE_S3": "true"
+  },
+  "secrets": {
+    "required": ["ADMIN_TOKEN"]
+  }
+}

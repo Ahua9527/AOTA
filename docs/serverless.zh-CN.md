@@ -33,6 +33,12 @@ AOTA 支持两种独立的 Serverless 部署模式，围绕 **Cloudflare 免费�
 
 ## 方案一：纯 Cloudflare Serverless 模式（优先推荐）
 
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/Ahua9527/AOTA)
+
+点击按钮会读取仓库根目录的 [`wrangler.jsonc`](../wrangler.jsonc) 与 [`package.json`](../package.json)，自动构建 `web/front` 与 `web/admin`、创建并绑定 D1（`DB`）和 R2（`BUCKET`）、应用 `deploy/cloudflare/migrations/0001_init.sql` 并完成上线。默认未写死 `PRIMARY_DOMAIN`，因此 `*.workers.dev` 地址开箱即用；绑定自定义域名或后续补充 `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` 后，即可从 R2 绑定直传切换为 SigV4 预签名下载与分片直传。
+
+如需手动通过 CLI 部署：
+
 ### 1. 创建 Cloudflare D1 与 R2
 
 ```sh
@@ -79,6 +85,10 @@ curl -fsS https://ota.example.com/healthz
 ---
 
 ## 方案二：独立 Google Cloud Run 模式（+ Cloudflare D1 & R2）
+
+[![Run on Google Cloud](https://deploy.cloud.run/button.svg)](https://deploy.cloud.run?git_repo=https://github.com/Ahua9527/AOTA)
+
+点击按钮会使用根目录 [`Dockerfile`](../Dockerfile) 与 [`app.json`](../app.json) 构建镜像、自动生成 `AOTA_ADMIN_TOKEN` 与 `AOTA_SERVERLESS_SECRET`，并交互式引导填写 Cloudflare D1 / R2 参数。请选择 Always Free 区域（`us-central1`、`us-east1` 或 `us-west1`）。如需进一步启用 Cloud Tasks 或 Cloud Scheduler，可运行 [`deploy/gcp/deploy.sh`](../deploy/gcp/deploy.sh) 并传入 `--with-cloud-tasks` / `--with-scheduler`。
 
 当需要完整的服务端签名（`zsign`、`apksigner`）、桌面端图标提取、Apple Developer API 或 MCP，并希望按需缩容至 0 时使用此模式。
 

@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Cloudflare Workers edge runtime, D1 SQL bridge, R2 zero-egress download server, and cron orchestrator for AOTA",
+  "description": "Cloudflare Workers edge runtime, R2 zero-egress download server, and cron orchestrator for AOTA",
   "scripts": {
     "prepare:assets": "node ./scripts/prepare-assets.mjs",
     "test": "node --test ./src/test/*.test.ts",
