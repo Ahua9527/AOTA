@@ -6,23 +6,7 @@ import {
   parseAccessGrant,
   presignR2Url,
   signAccessGrant,
-  signBridgeRequest,
-  verifyBridgeRequest,
 } from '../crypto.ts'
-
-test('bridge HMAC verification accepts valid signatures and rejects tampered/expired ones', async () => {
-  const secret = 'test-secret-0123456789'
-  const body = new TextEncoder().encode('{"sql":"SELECT 1","mode":"query"}')
-  const ts = String(Math.floor(Date.now() / 1000))
-  const sig = await signBridgeRequest(secret, ts, 'POST', '/_internal/d1/query', body)
-
-  assert.equal(await verifyBridgeRequest(secret, ts, sig, 'POST', '/_internal/d1/query', body), true)
-  assert.equal(await verifyBridgeRequest(secret, ts, sig, 'POST', '/_internal/d1/batch', body), false)
-  assert.equal(await verifyBridgeRequest(secret, ts, sig, 'POST', '/_internal/d1/query', new TextEncoder().encode('{}')), false)
-  const oldTS = String(Math.floor(Date.now() / 1000) - 600)
-  const oldSig = await signBridgeRequest(secret, oldTS, 'POST', '/_internal/d1/query', body)
-  assert.equal(await verifyBridgeRequest(secret, oldTS, oldSig, 'POST', '/_internal/d1/query', body), false)
-})
 
 test('PBKDF2 hashes respect Workers 100k limit and detect >100k hashes', async () => {
   const hash = await hashAccessPasswordEdge('s3cr3t-pass')

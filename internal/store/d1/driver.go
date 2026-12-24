@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -28,16 +27,14 @@ var (
 	safeIdentRe   = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
 )
 
-// Config selects either the Cloudflare Worker D1 bridge (ProxyURL + ProxySecret)
-// or direct Cloudflare D1 REST API access (AccountID + DatabaseID + APIToken).
+// Config configures direct Cloudflare D1 REST API access
+// (AccountID + DatabaseID + APIToken).
 type Config struct {
-	ProxyURL    string
-	ProxySecret []byte
-	AccountID   string
-	DatabaseID  string
-	APIToken    string
-	APIBaseURL  string // optional override for tests
-	HTTPClient  *http.Client
+	AccountID  string
+	DatabaseID string
+	APIToken   string
+	APIBaseURL string // optional override for tests
+	HTTPClient *http.Client
 }
 
 type queryResult struct {
@@ -48,33 +45,17 @@ type queryResult struct {
 }
 
 type connector struct {
-	cfg       Config
-	useProxy  bool
-	proxyBase string
-	proxyPath string
-	restURL   string
-	client    *http.Client
+	cfg     Config
+	restURL string
+	client  *http.Client
 }
 
-// NewConnector builds a database/sql driver.Connector backed by Cloudflare D1.
+// NewConnector builds a database/sql driver.Connector backed by the
+// Cloudflare D1 REST API.
 func NewConnector(cfg Config) (driver.Connector, error) {
 	hc := cfg.HTTPClient
 	if hc == nil {
 		hc = &http.Client{Timeout: defaultHTTPTimeout}
-	}
-	c := &connector{cfg: cfg, client: hc}
-	if raw := strings.TrimRight(strings.TrimSpace(cfg.ProxyURL), "/"); raw != "" {
-		u, err := url.Parse(raw)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
-			return nil, errors.New("d1: invalid proxy URL")
-		}
-		if len(cfg.ProxySecret) == 0 {
-			return nil, errors.New("d1: proxy secret is required")
-		}
-		c.useProxy = true
-		c.proxyBase = raw
-		c.proxyPath = u.EscapedPath()
-		return c, nil
 	}
 	if cfg.AccountID == "" || cfg.DatabaseID == "" || cfg.APIToken == "" {
 		return nil, errors.New("d1: account ID, database ID, and API token are required")
@@ -83,9 +64,12 @@ func NewConnector(cfg Config) (driver.Connector, error) {
 	if apiBase == "" {
 		apiBase = defaultAPIBaseURL
 	}
-	c.restURL = fmt.Sprintf("%s/accounts/%s/d1/database/%s/query",
-		apiBase, url.PathEscape(cfg.AccountID), url.PathEscape(cfg.DatabaseID))
-	return c, nil
+	return &connector{
+		cfg:    cfg,
+		client: hc,
+		restURL: fmt.Sprintf("%s/accounts/%s/d1/database/%s/query",
+			apiBase, url.PathEscape(cfg.AccountID), url.PathEscape(cfg.DatabaseID)),
+	}, nil
 }
 
 func (c *connector) Connect(context.Context) (driver.Conn, error) {
@@ -102,79 +86,8 @@ func (d1Driver) Open(string) (driver.Conn, error) {
 	return nil, errors.New("d1: use sql.OpenDB(d1.NewConnector(...))")
 }
 
-func (c *connector) execute(ctx context.Context, query string, args []driver.NamedValue, mode string) (*queryResult, error) {
-	if c.useProxy {
-		return c.executeProxy(ctx, query, args, mode)
-	}
+func (c *connector) execute(ctx context.Context, query string, args []driver.NamedValue) (*queryResult, error) {
 	return c.executeREST(ctx, query, args)
-}
-
-func (c *connector) executeProxy(ctx context.Context, query string, args []driver.NamedValue, mode string) (*queryResult, error) {
-	params, err := encodeProxyParams(args)
-	if err != nil {
-		return nil, err
-	}
-	payload := struct {
-		SQL    string `json:"sql"`
-		Params []any  `json:"params,omitempty"`
-		Mode   string `json:"mode"`
-	}{
-		SQL:    query,
-		Params: params,
-		Mode:   mode,
-	}
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return nil, fmt.Errorf("d1: marshal query: %w", err)
-	}
-	endpoint := c.proxyBase + "/query"
-	signPath := c.proxyPath + "/query"
-	ts := strconv.FormatInt(time.Now().Unix(), 10)
-	sig := SignProxyRequest(c.cfg.ProxySecret, ts, http.MethodPost, signPath, body)
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
-	if err != nil {
-		return nil, errors.New("d1: failed to build proxy request")
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-AOTA-D1-Timestamp", ts)
-	req.Header.Set("X-AOTA-D1-Signature", sig)
-
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("d1: proxy request failed: %s", sanitizeErr(err, c.cfg))
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
-	if err != nil {
-		return nil, fmt.Errorf("d1: read proxy response: %w", err)
-	}
-	var env struct {
-		OK      bool     `json:"ok"`
-		Columns []string `json:"columns"`
-		Rows    [][]any  `json:"rows"`
-		Meta    struct {
-			Changes   int64 `json:"changes"`
-			LastRowID int64 `json:"last_row_id"`
-		} `json:"meta"`
-		Error string `json:"error"`
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	if err := dec.Decode(&env); err != nil {
-		if resp.StatusCode >= 400 {
-			return nil, fmt.Errorf("d1: proxy HTTP %d", resp.StatusCode)
-		}
-		return nil, fmt.Errorf("d1: decode proxy response: %w", err)
-	}
-	if resp.StatusCode >= 400 || !env.OK {
-		msg := strings.TrimSpace(env.Error)
-		if msg == "" {
-			msg = fmt.Sprintf("HTTP %d", resp.StatusCode)
-		}
-		return nil, fmt.Errorf("d1: %s", msg)
-	}
-	return buildQueryResult(env.Columns, env.Rows, env.Meta.LastRowID, env.Meta.Changes)
 }
 
 func (c *connector) executeREST(ctx context.Context, query string, args []driver.NamedValue) (*queryResult, error) {
@@ -309,34 +222,10 @@ func extractFirstObjectKeys(raw []byte) []string {
 	return keys
 }
 
-func buildQueryResult(cols []string, rawRows [][]any, lastID, changes int64) (*queryResult, error) {
-	rows := make([][]driver.Value, len(rawRows))
-	for i, rr := range rawRows {
-		row := make([]driver.Value, len(rr))
-		for j, cell := range rr {
-			dv, err := decodeCellValue(cell)
-			if err != nil {
-				return nil, err
-			}
-			row[j] = dv
-		}
-		rows[i] = row
-	}
-	return &queryResult{
-		columns:      cols,
-		rows:         rows,
-		lastInsertID: lastID,
-		rowsAffected: changes,
-	}, nil
-}
-
 func sanitizeErr(err error, cfg Config) string {
 	msg := err.Error()
 	if cfg.APIToken != "" {
 		msg = strings.ReplaceAll(msg, cfg.APIToken, "[redacted]")
-	}
-	if len(cfg.ProxySecret) > 0 {
-		msg = strings.ReplaceAll(msg, string(cfg.ProxySecret), "[redacted]")
 	}
 	return msg
 }
@@ -366,12 +255,12 @@ func (cn *conn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
 }
 
 func (cn *conn) Ping(ctx context.Context) error {
-	_, err := cn.c.execute(ctx, "SELECT 1", nil, "query")
+	_, err := cn.c.execute(ctx, "SELECT 1", nil)
 	return err
 }
 
 func (cn *conn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
-	res, err := cn.c.execute(ctx, query, args, "exec")
+	res, err := cn.c.execute(ctx, query, args)
 	if err != nil {
 		return nil, err
 	}
@@ -379,7 +268,7 @@ func (cn *conn) ExecContext(ctx context.Context, query string, args []driver.Nam
 }
 
 func (cn *conn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
-	res, err := cn.c.execute(ctx, query, args, "query")
+	res, err := cn.c.execute(ctx, query, args)
 	if err != nil {
 		return nil, err
 	}
@@ -394,7 +283,7 @@ func (cn *conn) QueryContext(ctx context.Context, query string, args []driver.Na
 }
 
 func (cn *conn) tableColumns(ctx context.Context, table string) ([]string, error) {
-	res, err := cn.c.execute(ctx, `PRAGMA table_info("`+table+`")`, nil, "query")
+	res, err := cn.c.execute(ctx, `PRAGMA table_info("`+table+`")`, nil)
 	if err != nil {
 		return nil, err
 	}

@@ -78,36 +78,6 @@ export async function hmacSha256Hex(key: Uint8Array | string, data: Uint8Array |
   return bytesToHex(await hmacSha256Bytes(key, data))
 }
 
-export async function signBridgeRequest(
-  secret: string,
-  timestamp: string,
-  method: string,
-  path: string,
-  body: Uint8Array,
-): Promise<string> {
-  const bodyHash = await sha256Hex(body)
-  const payload = `${timestamp}\n${method.toUpperCase()}\n${path}\n${bodyHash}`
-  return `sha256=${await hmacSha256Hex(secret, payload)}`
-}
-
-export async function verifyBridgeRequest(
-  secret: string | undefined,
-  timestamp: string | null,
-  signature: string | null,
-  method: string,
-  path: string,
-  body: Uint8Array,
-  maxSkewSec = 300,
-): Promise<boolean> {
-  if (!secret || !timestamp || !signature) return false
-  if (!/^\d+$/.test(timestamp)) return false
-  const ts = Number(timestamp)
-  const nowSec = Math.floor(Date.now() / 1000)
-  if (!Number.isFinite(ts) || Math.abs(nowSec - ts) > maxSkewSec) return false
-  const want = await signBridgeRequest(secret, timestamp, method, path, body)
-  return constantTimeEqualString(want, signature.trim())
-}
-
 // --- PBKDF2 compatible with Go internal/server/handlers/product_access.go ---
 // Cloudflare workerd caps WebCrypto PBKDF2 at 100,000 iterations.
 export async function hashAccessPasswordEdge(password: string, iterations = MAX_WORKERS_PBKDF2_ITER): Promise<string> {

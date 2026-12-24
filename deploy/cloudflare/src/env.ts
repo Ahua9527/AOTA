@@ -68,20 +68,13 @@ export interface Env {
   BUNDLE_ID_PREFIX?: string
   PRIVATE_S3?: string
 
-  COMPUTE_ORIGIN?: string
   ADMIN_TOKEN?: string
-  D1_PROXY_SECRET?: string
-  SERVERLESS_SECRET?: string
-  EDGE_SECRET?: string
   SECRET_KEY?: string
 
   R2_ENDPOINT?: string
   R2_BUCKET?: string
   R2_ACCESS_KEY_ID?: string
   R2_SECRET_ACCESS_KEY?: string
-
-  OFFICE_NETWORKS?: string
-  LAN_CACHE_ORIGIN?: string
 }
 
 export interface SystemSettingsRow {
@@ -180,35 +173,6 @@ export function parseCookies(cookieHeader: string | null): Record<string, string
     out[k] = decodeURIComponent(v)
   }
   return out
-}
-
-export function parseIPv4(ip: string): number | null {
-  const parts = ip.trim().split('.')
-  if (parts.length !== 4) return null
-  let num = 0
-  for (const p of parts) {
-    if (!/^\d{1,3}$/.test(p)) return null
-    const n = Number(p)
-    if (n < 0 || n > 255) return null
-    num = ((num << 8) | n) >>> 0
-  }
-  return num
-}
-
-export function isOfficeIP(networksRaw: string | undefined, ip: string): boolean {
-  const cidrs = parseCSV(networksRaw)
-  if (cidrs.length === 0 || !ip) return false
-  const addr = parseIPv4(ip)
-  if (addr === null) return false
-  for (const cidr of cidrs) {
-    const [baseStr, prefixStr] = cidr.split('/')
-    const base = parseIPv4(baseStr)
-    const prefix = Number(prefixStr)
-    if (base === null || !Number.isInteger(prefix) || prefix < 0 || prefix > 32) continue
-    const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0
-    if ((addr & mask) === (base & mask)) return true
-  }
-  return false
 }
 
 export function xmlEscape(s: string): string {

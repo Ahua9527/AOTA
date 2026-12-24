@@ -19,39 +19,21 @@ import (
 	"github.com/Ahua9527/AOTA/internal/store"
 )
 
-func TestServerlessSecretAndEdgeSecretAuth(t *testing.T) {
+func TestServerlessSecretAuth(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	cfg := config.Default()
 	cfg.Server.Serverless = true
 	cfg.Server.ServerlessSecret = []byte("serverless-test-secret-key")
-	cfg.Server.EdgeSecret = "edge-test-secret-key"
 
 	r := gin.New()
-	r.Use(RequireEdgeSecret(cfg))
 	r.GET("/healthz", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"ok": true}) })
-	r.GET("/api/public", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"ok": true}) })
 	grp := r.Group("/internal/serverless", RequireServerlessSecret(cfg))
 	grp.POST("/tick", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"ok": true}) })
 
-	// /healthz bypasses edge secret.
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/healthz", nil))
 	if w.Code != http.StatusOK {
-		t.Fatalf("/healthz blocked by edge secret: %d", w.Code)
-	}
-
-	// Public route requires edge secret when configured.
-	w = httptest.NewRecorder()
-	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/public", nil))
-	if w.Code != http.StatusForbidden {
-		t.Fatalf("/api/public without edge secret: got %d, want 403", w.Code)
-	}
-	req := httptest.NewRequest(http.MethodGet, "/api/public", nil)
-	req.Header.Set(edgeSecretHeader, cfg.Server.EdgeSecret)
-	w = httptest.NewRecorder()
-	r.ServeHTTP(w, req)
-	if w.Code != http.StatusOK {
-		t.Fatalf("/api/public with valid edge secret: got %d, want 200", w.Code)
+		t.Fatalf("/healthz unexpected status: %d", w.Code)
 	}
 
 	// /internal/serverless/tick rejects missing or invalid credentials.
@@ -62,7 +44,7 @@ func TestServerlessSecretAndEdgeSecretAuth(t *testing.T) {
 	}
 
 	// Shared secret header succeeds.
-	req = httptest.NewRequest(http.MethodPost, "/internal/serverless/tick", nil)
+	req := httptest.NewRequest(http.MethodPost, "/internal/serverless/tick", nil)
 	req.Header.Set(serverlessSecretHeader, string(cfg.Server.ServerlessSecret))
 	w = httptest.NewRecorder()
 	r.ServeHTTP(w, req)
@@ -232,7 +214,7 @@ func TestServerlessTickDeliversWebhooksAndProcessesEmptyQueue(t *testing.T) {
 	}
 }
 
-func TestCompleteDirectUploadEmitsAsyncJobHeaderInServerlessMode(t *testing.T) {
+func TestCompleteDirectUploadDispatchesTaskInServerlessMode(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	db := openAdminProductsTestDB(t)
 	s3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -248,6 +230,19 @@ func TestCompleteDirectUploadEmitsAsyncJobHeaderInServerlessMode(t *testing.T) {
 		}
 	}))
 	defer s3Srv.Close()
+
+	var mu sync.Mutex
+	var gotBody map[string]string
+	var gotSig string
+	dispatchSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		_ = json.Unmarshal(raw, &gotBody)
+		gotSig = r.Header.Get(serverlessSigHeader)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer dispatchSrv.Close()
 
 	oldPrivate := privateS3Client
 	privateS3Client = func(settings store.SystemSettings) (*s3client.Client, error) {
@@ -276,6 +271,8 @@ func TestCompleteDirectUploadEmitsAsyncJobHeaderInServerlessMode(t *testing.T) {
 	cfg := config.Default()
 	cfg.Server.Serverless = true
 	cfg.Server.PrivateS3 = true
+	cfg.Server.ServerlessSecret = []byte("serverless-secret-123456")
+	cfg.Server.TaskDispatchURL = dispatchSrv.URL + "/dispatch"
 
 	r := gin.New()
 	r.POST("/admin/api/uploads/:uploadID/complete", CompleteDirectUpload(db, cfg))
@@ -286,7 +283,9 @@ func TestCompleteDirectUploadEmitsAsyncJobHeaderInServerlessMode(t *testing.T) {
 	if w.Code != http.StatusAccepted {
 		t.Fatalf("complete status=%d body=%s", w.Code, w.Body.String())
 	}
-	if got := w.Header().Get(asyncJobHeader); got != "upload:upl_srv1" {
-		t.Fatalf("X-AOTA-Async-Job = %q, want upload:upl_srv1", got)
+	mu.Lock()
+	defer mu.Unlock()
+	if gotBody["kind"] != "upload" || gotBody["id"] != "upl_srv1" || !strings.HasPrefix(gotSig, "sha256=") {
+		t.Fatalf("unexpected task dispatch: body=%v sig=%q", gotBody, gotSig)
 	}
 }

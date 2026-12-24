@@ -206,9 +206,6 @@ export function createMockEnv(overrides: Partial<Env> = {}): {
     ORGANIZATION: 'AOTA Test',
     PRIVATE_S3: 'true',
     ADMIN_TOKEN: 'admin-token-secret',
-    D1_PROXY_SECRET: 'd1-proxy-secret-123456',
-    SERVERLESS_SECRET: 'serverless-secret-123456',
-    EDGE_SECRET: 'edge-secret-123456',
     ...overrides,
   }
   return {

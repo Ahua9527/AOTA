@@ -121,21 +121,21 @@ func TestLoadSupportsServerlessCloudflareD1AndCloudRunEnv(t *testing.T) {
 	t.Setenv("AOTA_SERVERLESS", "true")
 	t.Setenv("AOTA_AUTO_MIGRATE", "false")
 	t.Setenv("AOTA_DB_DRIVER", "d1")
-	t.Setenv("AOTA_D1_PROXY_URL", "https://ota.example.com/_internal/d1/")
-	t.Setenv("AOTA_D1_PROXY_SECRET", "super-secret-proxy-key")
+	t.Setenv("AOTA_D1_ACCOUNT_ID", "acct-1")
+	t.Setenv("AOTA_D1_DATABASE_ID", "db-1")
+	t.Setenv("AOTA_D1_API_TOKEN", "tok-1")
 	t.Setenv("AOTA_STORAGE_TYPE", "s3")
 	t.Setenv("AOTA_S3_ENDPOINT", "https://acct.r2.cloudflarestorage.com")
 	t.Setenv("AOTA_S3_BUCKET", "aota")
 	t.Setenv("AOTA_S3_ACCESS_KEY", "ak")
 	t.Setenv("AOTA_S3_SECRET_KEY", "sk")
 	t.Setenv("AOTA_SERVERLESS_SECRET", "serverless-secret-12345")
-	t.Setenv("AOTA_EDGE_SECRET", "edge-secret-12345")
 	t.Setenv("AOTA_GCP_CLOUD_TASKS_QUEUE", "projects/p1/locations/us-central1/queues/aota")
 	t.Setenv("AOTA_GCP_CLOUD_TASKS_TARGET_ORIGIN", "https://aota.run.app")
 
 	cfg, err := Load("")
 	if err != nil {
-		t.Fatalf("serverless proxy config failed: %v", err)
+		t.Fatalf("serverless direct D1 config failed: %v", err)
 	}
 	if cfg.Server.Port != "9090" {
 		t.Fatalf("Port = %q, want 9090 from PORT fallback", cfg.Server.Port)
@@ -143,7 +143,7 @@ func TestLoadSupportsServerlessCloudflareD1AndCloudRunEnv(t *testing.T) {
 	if !cfg.Server.Serverless || cfg.ShouldAutoMigrate() || cfg.ReadCacheTTL() != 0 {
 		t.Fatalf("unexpected serverless defaults: serverless=%v autoMigrate=%v ttl=%v", cfg.Server.Serverless, cfg.ShouldAutoMigrate(), cfg.ReadCacheTTL())
 	}
-	if cfg.Server.Database.Driver != "d1" || cfg.Server.Database.D1ProxyURL != "https://ota.example.com/_internal/d1" {
+	if cfg.Server.Database.Driver != "d1" || cfg.Server.Database.D1AccountID != "acct-1" || cfg.Server.Database.D1DatabaseID != "db-1" {
 		t.Fatalf("unexpected D1 config: %+v", cfg.Server.Database)
 	}
 	if cfg.Server.Storage.Type != "s3" || cfg.Server.Storage.S3Bucket != "aota" {
@@ -160,16 +160,6 @@ func TestLoadSupportsServerlessCloudflareD1AndCloudRunEnv(t *testing.T) {
 	if cfg2.Server.Port != "8080" || cfg2.ReadCacheTTL().Seconds() != 15 {
 		t.Fatalf("got port=%q ttl=%v, want 8080 / 15s", cfg2.Server.Port, cfg2.ReadCacheTTL())
 	}
-
-	// Direct D1 REST API mode.
-	t.Setenv("AOTA_D1_PROXY_URL", "")
-	t.Setenv("AOTA_D1_PROXY_SECRET", "")
-	t.Setenv("AOTA_D1_ACCOUNT_ID", "acct-1")
-	t.Setenv("AOTA_D1_DATABASE_ID", "db-1")
-	t.Setenv("AOTA_D1_API_TOKEN", "tok-1")
-	if _, err := Load(""); err != nil {
-		t.Fatalf("direct D1 REST API config failed: %v", err)
-	}
 }
 
 func TestLoadRejectsInvalidServerlessConfiguration(t *testing.T) {
@@ -178,8 +168,6 @@ func TestLoadRejectsInvalidServerlessConfiguration(t *testing.T) {
 		t.Chdir(t.TempDir())
 		t.Setenv("AOTA_ADMIN_TOKEN", "prod-admin-secret-token")
 		t.Setenv("AOTA_DB_DRIVER", "")
-		t.Setenv("AOTA_D1_PROXY_URL", "")
-		t.Setenv("AOTA_D1_PROXY_SECRET", "")
 		t.Setenv("AOTA_D1_ACCOUNT_ID", "")
 		t.Setenv("AOTA_D1_DATABASE_ID", "")
 		t.Setenv("AOTA_D1_API_TOKEN", "")
@@ -202,14 +190,6 @@ func TestLoadRejectsInvalidServerlessConfiguration(t *testing.T) {
 		t.Setenv("AOTA_DB_DRIVER", "d1")
 		if _, err := Load(""); err == nil {
 			t.Fatal("accepted d1 without credentials")
-		}
-	})
-	t.Run("d1 proxy without secret", func(t *testing.T) {
-		baseEnv(t)
-		t.Setenv("AOTA_DB_DRIVER", "d1")
-		t.Setenv("AOTA_D1_PROXY_URL", "https://ota.example.com/_internal/d1")
-		if _, err := Load(""); err == nil {
-			t.Fatal("accepted d1 proxy without secret")
 		}
 	})
 	t.Run("short serverless secret", func(t *testing.T) {

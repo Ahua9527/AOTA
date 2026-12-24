@@ -54,8 +54,10 @@ spec:
               value: "0"
             - name: AOTA_DB_DRIVER
               value: "d1"
-            - name: AOTA_D1_PROXY_URL
-              value: "https://ota.example.com/_internal/d1"
+            - name: AOTA_D1_ACCOUNT_ID
+              value: "<CLOUDFLARE_ACCOUNT_ID>"
+            - name: AOTA_D1_DATABASE_ID
+              value: "<CLOUDFLARE_D1_DATABASE_ID>"
             - name: AOTA_PRIMARY_DOMAIN
               value: "https://ota.example.com"
             - name: AOTA_ORGANIZATION
@@ -77,8 +79,7 @@ spec:
             # Mount these from Google Secret Manager (recommended) or pass via deploy.sh:
             # - AOTA_ADMIN_TOKEN
             # - AOTA_SECRET_KEY
-            # - AOTA_D1_PROXY_SECRET
+            # - AOTA_D1_API_TOKEN
             # - AOTA_SERVERLESS_SECRET
-            # - AOTA_EDGE_SECRET
             # - AOTA_S3_ACCESS_KEY
             # - AOTA_S3_SECRET_KEY

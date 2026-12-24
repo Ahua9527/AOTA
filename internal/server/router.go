@@ -65,9 +65,6 @@ func spaOrProxy(proxyBase string, root fs.FS, keepPath bool) gin.HandlerFunc {
 }
 
 func RegisterRoutes(g *gin.Engine, db *gorm.DB, cfg *config.Config) {
-	if cfg.Server.EdgeSecret != "" {
-		g.Use(handlers.RequireEdgeSecret(cfg))
-	}
 	g.GET("/healthz", handlers.Healthz(db))
 	g.GET("/api/whoami", middleware.RequirePrincipal(cfg, db), handlers.WhoAmI())
 	if cfg.Server.Serverless || len(cfg.Server.ServerlessSecret) > 0 {

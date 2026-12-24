@@ -84,7 +84,7 @@ docker compose up -d
 ```
 
 - **完整部署文档**：[`docs/deployment.zh-CN.md`](docs/deployment.zh-CN.md)（单机极简 · 私有 S3 / Cloudflare R2 · 办公室局域网缓存 · 纯环境变量配置 · 升级流程）
-- **Serverless 部署文档（Cloudflare 优先 / Google Cloud Run）**：[`docs/serverless.zh-CN.md`](docs/serverless.zh-CN.md)（Workers + D1 + R2 免费额度 · Cloud Run 混合模式 · 纯 Cloudflare 独立模式）
+- **Serverless 部署文档（Cloudflare 优先 / Google Cloud Run）**：[`docs/serverless.zh-CN.md`](docs/serverless.zh-CN.md)（纯 Cloudflare Workers + D1 + R2 免费额度 · 独立 Cloud Run + D1/R2）
 - **部署模板**：[`docker-compose.yml`](docker-compose.yml)（内置 `--profile cache` 办公室缓存节点）· [`.env.example`](.env.example) · [`docs/shared-lan-cache.zh-CN.md`](docs/shared-lan-cache.zh-CN.md)
 
 ---

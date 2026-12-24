@@ -39,11 +39,9 @@ func IsRemoteDB(db *gorm.DB) bool {
 func OpenDBWithConfig(cfg *config.Config) (*gorm.DB, error) {
 	if cfg != nil && cfg.Server.Database.Driver == "d1" {
 		conn, err := d1.NewConnector(d1.Config{
-			ProxyURL:    cfg.Server.Database.D1ProxyURL,
-			ProxySecret: cfg.Server.Database.D1ProxySecret,
-			AccountID:   cfg.Server.Database.D1AccountID,
-			DatabaseID:  cfg.Server.Database.D1DatabaseID,
-			APIToken:    cfg.Server.Database.D1APIToken,
+			AccountID:  cfg.Server.Database.D1AccountID,
+			DatabaseID: cfg.Server.Database.D1DatabaseID,
+			APIToken:   cfg.Server.Database.D1APIToken,
 		})
 		if err != nil {
 			return nil, err

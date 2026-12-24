@@ -20,7 +20,6 @@
     "read_cache_ttl_seconds": 30,
     "database": {
       "driver": "sqlite",
-      "d1_proxy_url": "",
       "d1_account_id": "",
       "d1_database_id": ""
     },

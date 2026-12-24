@@ -20,11 +20,8 @@ var cloudTasksQueueRe = regexp.MustCompile(`^projects/[^/]+/locations/[^/]+/queu
 
 type DatabaseConfig struct {
 	Driver       string `json:"driver"`
-	D1ProxyURL   string `json:"d1_proxy_url"`
 	D1AccountID  string `json:"d1_account_id"`
 	D1DatabaseID string `json:"d1_database_id"`
-	// D1ProxySecret authenticates Go -> Cloudflare Worker D1 bridge requests.
-	D1ProxySecret []byte `json:"-"`
 	// D1APIToken authenticates direct Go -> Cloudflare D1 REST API requests.
 	D1APIToken string `json:"-"`
 }
@@ -73,10 +70,6 @@ type Config struct {
 		SecretKey []byte `json:"-"`
 		// ServerlessSecret authenticates /internal/serverless/* invocations.
 		ServerlessSecret []byte `json:"-"`
-		// EdgeSecret, when set, requires requests proxied from the edge Worker
-		// to carry a matching X-AOTA-Edge-Secret header (excluding /healthz and
-		// /internal/serverless/*).
-		EdgeSecret string `json:"-"`
 		// GitHubIssueRepo is the target GitHub repository ("owner/repo") for
 		// auto-detected issue reports (default: "Ahua9527/AOTA").
 		GitHubIssueRepo string `json:"-"`
@@ -188,7 +181,6 @@ func applyEnv(c *Config, portFromFile bool) error {
 		{"AOTA_ORGANIZATION", &c.Server.Organization},
 		{"AOTA_BUNDLE_ID_PREFIX", &c.Server.BundleIDPrefix},
 		{"AOTA_DB_DRIVER", &c.Server.Database.Driver},
-		{"AOTA_D1_PROXY_URL", &c.Server.Database.D1ProxyURL},
 		{"AOTA_D1_ACCOUNT_ID", &c.Server.Database.D1AccountID},
 		{"AOTA_D1_DATABASE_ID", &c.Server.Database.D1DatabaseID},
 		{"AOTA_D1_API_TOKEN", &c.Server.Database.D1APIToken},
@@ -203,7 +195,6 @@ func applyEnv(c *Config, portFromFile bool) error {
 		{"AOTA_GCP_CLOUD_TASKS_QUEUE", &c.Server.CloudTasks.Queue},
 		{"AOTA_GCP_CLOUD_TASKS_TARGET_ORIGIN", &c.Server.CloudTasks.TargetOrigin},
 		{"AOTA_GCP_CLOUD_TASKS_SERVICE_ACCOUNT", &c.Server.CloudTasks.ServiceAccount},
-		{"AOTA_EDGE_SECRET", &c.Server.EdgeSecret},
 		{"AOTA_LAN_CACHE_ORIGIN", &c.Server.LANCache.Origin},
 		{"AOTA_GITHUB_ISSUE_REPO", &c.Server.GitHubIssueRepo},
 		{"AOTA_GITHUB_TOKEN", &c.Server.GitHubToken},
@@ -211,9 +202,6 @@ func applyEnv(c *Config, portFromFile bool) error {
 		if v := strings.TrimSpace(os.Getenv(pair.key)); v != "" {
 			*pair.dst = v
 		}
-	}
-	if v := strings.TrimSpace(os.Getenv("AOTA_D1_PROXY_SECRET")); v != "" {
-		c.Server.Database.D1ProxySecret = []byte(v)
 	}
 	if v := strings.TrimSpace(os.Getenv("AOTA_SERVERLESS_SECRET")); v != "" {
 		c.Server.ServerlessSecret = []byte(v)
@@ -297,18 +285,8 @@ func (c *Config) validateDatabase() error {
 		return nil
 	case "d1":
 		db := &c.Server.Database
-		db.D1ProxyURL = strings.TrimRight(strings.TrimSpace(db.D1ProxyURL), "/")
-		if db.D1ProxyURL != "" {
-			if !isValidHTTPURL(db.D1ProxyURL) {
-				return errors.New("database.d1_proxy_url must be a valid HTTP or HTTPS URL")
-			}
-			if len(db.D1ProxySecret) == 0 {
-				return errors.New("AOTA_D1_PROXY_SECRET is required when database.d1_proxy_url is set")
-			}
-			return nil
-		}
 		if db.D1AccountID == "" || db.D1DatabaseID == "" || db.D1APIToken == "" {
-			return errors.New("database.driver=d1 requires either d1_proxy_url + AOTA_D1_PROXY_SECRET, or all of d1_account_id, d1_database_id, and AOTA_D1_API_TOKEN")
+			return errors.New("database.driver=d1 requires all of d1_account_id, d1_database_id, and AOTA_D1_API_TOKEN")
 		}
 		return nil
 	default:

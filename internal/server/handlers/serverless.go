@@ -28,8 +28,6 @@ const (
 	serverlessSecretHeader = "X-AOTA-Serverless-Secret"
 	serverlessTSHeader     = "X-AOTA-Serverless-Timestamp"
 	serverlessSigHeader    = "X-AOTA-Serverless-Signature"
-	edgeSecretHeader       = "X-AOTA-Edge-Secret"
-	asyncJobHeader         = "X-AOTA-Async-Job"
 
 	serverlessMaxSkew     = 300
 	directUploadLeaseTTL  = 20 * time.Minute
@@ -111,40 +109,6 @@ func RequireServerlessSecret(cfg *config.Config) gin.HandlerFunc {
 		}
 		c.Next()
 	}
-}
-
-// RequireEdgeSecret rejects direct requests to Cloud Run that do not carry the
-// shared X-AOTA-Edge-Secret from the Cloudflare Worker, except /healthz and
-// /internal/serverless/* (which use their own secret authentication).
-func RequireEdgeSecret(cfg *config.Config) gin.HandlerFunc {
-	expected := []byte(strings.TrimSpace(cfg.Server.EdgeSecret))
-	return func(c *gin.Context) {
-		p := c.Request.URL.Path
-		if len(expected) == 0 || p == "/healthz" || strings.HasPrefix(p, "/internal/serverless/") {
-			c.Next()
-			return
-		}
-		got := []byte(strings.TrimSpace(c.GetHeader(edgeSecretHeader)))
-		if !constantTimeMatch(expected, got) {
-			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"ok": false, "error": gin.H{"code": "FORBIDDEN", "message": "missing or invalid edge secret"}})
-			return
-		}
-		c.Next()
-	}
-}
-
-// appendAsyncJobHeader advertises persisted serverless jobs to the Cloudflare
-// Worker proxy so it can trigger them immediately via ctx.waitUntil.
-func appendAsyncJobHeader(c *gin.Context, kind, id string) {
-	if c == nil || kind == "" || id == "" {
-		return
-	}
-	entry := kind + ":" + id
-	if cur := strings.TrimSpace(c.Writer.Header().Get(asyncJobHeader)); cur != "" {
-		c.Writer.Header().Set(asyncJobHeader, cur+","+entry)
-		return
-	}
-	c.Writer.Header().Set(asyncJobHeader, entry)
 }
 
 func dispatchServerlessJob(ctx context.Context, cfg *config.Config, kind, id string) {

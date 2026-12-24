@@ -4,7 +4,7 @@ import worker from '../index.ts'
 import { createMockEnv } from './mock_env.ts'
 
 test('standalone Cloudflare mode handles CRUD, R2 icon, password gate, personal tokens, and returns 501 for native binary routes', async () => {
-  const { env, ctx } = createMockEnv({ COMPUTE_ORIGIN: '' })
+  const { env, ctx } = createMockEnv()
   const auth = { 'X-Auth-Token': 'admin-token-secret', 'Content-Type': 'application/json' }
 
   // Unauthenticated rejected
@@ -79,7 +79,6 @@ test('standalone Cloudflare mode handles CRUD, R2 icon, password gate, personal 
 
 test('standalone Cloudflare mode supports Admin Web CRUD, multipart icon, direct R2 upload lifecycle, token rotation, RBAC, and CSV export', async () => {
   const { env, db, bucket, ctx } = createMockEnv({
-    COMPUTE_ORIGIN: '',
     R2_ENDPOINT: 'https://acct.r2.cloudflarestorage.com',
     R2_BUCKET: 'aota-releases',
     R2_ACCESS_KEY_ID: 'AKIAEXAMPLE',

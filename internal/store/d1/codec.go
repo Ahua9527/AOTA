@@ -1,8 +1,6 @@
 package d1
 
 import (
-	"crypto/hmac"
-	"crypto/sha256"
 	"database/sql/driver"
 	"encoding/base64"
 	"encoding/hex"
@@ -51,46 +49,6 @@ func ParseTimestamp(raw string) (time.Time, bool) {
 		}
 	}
 	return time.Time{}, false
-}
-
-// SignProxyRequest computes the HMAC-SHA256 header signature expected by the
-// Cloudflare Worker D1 bridge (/_internal/d1/query and /_internal/d1/batch).
-func SignProxyRequest(secret []byte, timestamp, method, path string, body []byte) string {
-	bodySum := sha256.Sum256(body)
-	mac := hmac.New(sha256.New, secret)
-	mac.Write([]byte(timestamp))
-	mac.Write([]byte("\n"))
-	mac.Write([]byte(strings.ToUpper(method)))
-	mac.Write([]byte("\n"))
-	mac.Write([]byte(path))
-	mac.Write([]byte("\n"))
-	mac.Write([]byte(hex.EncodeToString(bodySum[:])))
-	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
-}
-
-func encodeProxyParams(args []driver.NamedValue) ([]any, error) {
-	out := make([]any, len(args))
-	for i, arg := range args {
-		switch v := arg.Value.(type) {
-		case nil:
-			out[i] = nil
-		case []byte:
-			out[i] = map[string]any{"t": "blob", "v": base64.StdEncoding.EncodeToString(v)}
-		case bool:
-			if v {
-				out[i] = int64(1)
-			} else {
-				out[i] = int64(0)
-			}
-		case time.Time:
-			out[i] = FormatTimestamp(v)
-		case int64, float64, string:
-			out[i] = v
-		default:
-			return nil, fmt.Errorf("d1: unsupported parameter type %T", v)
-		}
-	}
-	return out, nil
 }
 
 // inlineBlobParams rewrites positional `?` placeholders bound to []byte values

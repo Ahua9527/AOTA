@@ -84,7 +84,7 @@ docker compose up -d
 ```
 
 - **Full Deployment Guide**: [`docs/deployment.md`](docs/deployment.md) (Single Container · Private S3 / Cloudflare R2 · Office LAN Cache · Pure-Env Reference · Upgrading)
-- **Serverless Guide (Cloudflare-First / Google Cloud Run)**: [`docs/serverless.md`](docs/serverless.md) (Workers + D1 + R2 Free Tier · Hybrid Cloud Run · Pure Cloudflare Standalone)
+- **Serverless Guide (Cloudflare-First / Google Cloud Run)**: [`docs/serverless.md`](docs/serverless.md) (Pure Cloudflare Workers + D1 + R2 Free Tier · Standalone Cloud Run + D1/R2)
 - **Templates**: [`docker-compose.yml`](docker-compose.yml) (includes `--profile cache` for office LAN acceleration) · [`.env.example`](.env.example)
 
 ---

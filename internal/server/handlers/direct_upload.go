@@ -261,7 +261,6 @@ func CompleteDirectUpload(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 		}
 		s.Status = directProcessing
 		if cfg.Server.Serverless {
-			appendAsyncJobHeader(c, "upload", s.ID)
 			dispatchServerlessJob(c.Request.Context(), cfg, "upload", s.ID)
 		} else {
 			go func() { directUploadQueue <- s.ID }()

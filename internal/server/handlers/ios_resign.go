@@ -160,13 +160,8 @@ func listsUDIDs(provisioned string, udids []string) bool {
 // queueLANResign). It returns how many releases it queued; each result is
 // recorded as a resign or resign_failed event.
 func resignForNewDevices(db *gorm.DB, cfg *config.Config, devices []store.IOSDevice) int {
-	n, _ := resignForNewDevicesWithJobs(db, cfg, devices)
-	return n
-}
-
-func resignForNewDevicesWithJobs(db *gorm.DB, cfg *config.Config, devices []store.IOSDevice) (int, []string) {
 	if len(devices) == 0 {
-		return 0, nil
+		return 0
 	}
 	udids := make([]string, 0, len(devices))
 	for _, d := range devices {
@@ -175,36 +170,32 @@ func resignForNewDevicesWithJobs(db *gorm.DB, cfg *config.Config, devices []stor
 		}
 	}
 	if len(udids) == 0 {
-		return 0, nil
+		return 0
 	}
 	rels, err := releasesMissingDevices(db, udids)
 	if err != nil {
 		log.Printf("[resign] find releases: %v", err)
-		return 0, nil
+		return 0
 	}
 	if len(rels) == 0 {
-		return 0, nil
+		return 0
 	}
 	// Builds in S3 go to the office cache when there is one; the rest are re-signed here.
 	toCache := func(r store.Release) bool {
 		return cfg.Server.LANCache.Origin != "" && strings.HasPrefix(r.StoragePath, "s3://")
 	}
 	if cfg.Server.Serverless {
-		var jobIDs []string
 		for _, rel := range rels {
 			if toCache(rel) {
 				addResignNotifyDevices(rel.ID, devices)
 				queueLANResign(db, cfg, rel)
 				continue
 			}
-			jobID, err := enqueueServerlessResignJob(db, cfg, rel, devices)
-			if err != nil {
+			if _, err := enqueueServerlessResignJob(db, cfg, rel, devices); err != nil {
 				log.Printf("[resign] enqueue serverless job for %s: %v", rel.ID, err)
-				continue
 			}
-			jobIDs = append(jobIDs, jobID)
 		}
-		return len(rels), jobIDs
+		return len(rels)
 	}
 	for _, rel := range rels {
 		addResignNotifyDevices(rel.ID, devices)
@@ -213,7 +204,7 @@ func resignForNewDevicesWithJobs(db *gorm.DB, cfg *config.Config, devices []stor
 		}
 	}
 	if !slices.ContainsFunc(rels, func(r store.Release) bool { return !toCache(r) }) {
-		return len(rels), nil
+		return len(rels)
 	}
 	origRels := rels
 	go func() {
@@ -241,7 +232,7 @@ func resignForNewDevicesWithJobs(db *gorm.DB, cfg *config.Config, devices []stor
 			}
 		}
 	}()
-	return len(rels), nil
+	return len(rels)
 }
 
 // ManualResignResult describes a manually queued iOS re-signing request.
@@ -354,9 +345,6 @@ func AdminResignRelease(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			}
 			errJSON(c, http.StatusInternalServerError, "RESIGN_FAILED", err.Error())
 			return
-		}
-		if res.JobID != "" {
-			appendAsyncJobHeader(c, "resign", res.JobID)
 		}
 		okJSON(c, http.StatusOK, res)
 	}

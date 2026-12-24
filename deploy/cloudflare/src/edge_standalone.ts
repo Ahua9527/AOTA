@@ -57,7 +57,7 @@ function computeRequired(feature: string): Response {
   return errResponse(
     501,
     'COMPUTE_BACKEND_REQUIRED',
-    `${feature} requires the native Go compute backend (configure COMPUTE_ORIGIN to enable full Hybrid mode).`,
+    `${feature} requires the native Go aota-server (deploy on Google Cloud Run or Docker/VPS for native signing, package parsing, and MCP).`,
   )
 }
 
@@ -1778,7 +1778,7 @@ export async function handleStandaloneRoute(req: Request, env: Env, url: URL): P
       return okResponse({
         configured,
         connected: false,
-        message: 'Apple Developer API requires Hybrid mode (COMPUTE_ORIGIN)',
+        message: 'Apple Developer API requires the Go aota-server (deploy on Google Cloud Run or Docker/VPS)',
       })
     }
 

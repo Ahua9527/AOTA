@@ -25,8 +25,8 @@ binding = "BUCKET"
 bucket_name = "aota-releases"
 
 # Cron Triggers (Free: up to 5 per account).
-# Runs every 5 minutes to deliver webhooks directly from the Worker, clean up
-# expired direct uploads, and wake Cloud Run ONLY when heavy compute jobs exist.
+# Runs every 5 minutes to deliver webhooks directly from the Worker, abort and
+# clean up expired direct uploads, and drain object_cleanup_tasks.
 [triggers]
 crons = ["*/5 * * * *"]
 
@@ -35,24 +35,15 @@ PRIMARY_DOMAIN = "https://ota.example.com"
 ORGANIZATION = "AOTA Distribution"
 BUNDLE_ID_PREFIX = "com.aota.profile"
 PRIVATE_S3 = "true"
-# Optional: set to your Cloud Run HTTPS origin for Hybrid mode (Tier 1).
-# Leave empty for Pure Cloudflare Standalone mode (Tier 2).
-COMPUTE_ORIGIN = ""
 # Optional: R2 S3 API endpoint & bucket for AWS SigV4 presigned downloads and
 # direct multipart uploads (recommended so large binaries bypass Worker memory).
 R2_ENDPOINT = "https://<account-id>.r2.cloudflarestorage.com"
 R2_BUCKET = "aota-releases"
-# Optional: comma-separated office egress CIDRs if using an office LAN cache node.
-OFFICE_NETWORKS = ""
-LAN_CACHE_ORIGIN = ""
 # Optional: comma-separated secondary download origins.
 SECONDARY_DOMAINS = ""
 
 # Set secrets via `wrangler secret put <NAME>`:
-#   ADMIN_TOKEN        (required for standalone admin endpoints)
-#   D1_PROXY_SECRET    (required for Hybrid mode: shared with Cloud Run AOTA_D1_PROXY_SECRET)
-#   SERVERLESS_SECRET  (required for Hybrid mode: shared with Cloud Run AOTA_SERVERLESS_SECRET)
-#   EDGE_SECRET        (optional: shared with Cloud Run AOTA_EDGE_SECRET)
-#   R2_ACCESS_KEY_ID   (required for SigV4 presigned R2 URLs & standalone multipart uploads)
+#   ADMIN_TOKEN        (required for admin endpoints)
+#   R2_ACCESS_KEY_ID   (required for SigV4 presigned R2 URLs & direct multipart uploads)
 #   R2_SECRET_ACCESS_KEY
 #   SECRET_KEY         (optional: 32-byte base64 key matching AOTA_SECRET_KEY)

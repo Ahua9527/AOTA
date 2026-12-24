@@ -184,24 +184,16 @@ func TestRouterServerlessAuthBoundaries(t *testing.T) {
 	cfg.Server.PrimaryDomain = "https://ota.example.com"
 	cfg.Server.Serverless = true
 	cfg.Server.ServerlessSecret = []byte("serverless-secret-123456")
-	cfg.Server.EdgeSecret = "edge-secret-123456"
 	cfg.Auth.AdminTokens = []string{"admin-secret"}
 
 	g := gin.New()
 	server.RegisterRoutes(g, db, cfg)
 
-	// /healthz bypasses edge secret.
+	// /healthz stays reachable.
 	rec := httptest.NewRecorder()
 	g.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("/healthz: got %d, want 200", rec.Code)
-	}
-
-	// Non-internal route rejects missing edge secret.
-	rec = httptest.NewRecorder()
-	g.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/products/missing", nil))
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("missing edge secret: got %d, want 403", rec.Code)
 	}
 
 	// Internal serverless routes reject missing serverless secret.

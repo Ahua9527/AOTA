@@ -12,7 +12,6 @@ import {
 import {
   clientIP,
   errResponse,
-  isOfficeIP,
   isTruthy,
   okResponse,
   parseCSV,
@@ -389,9 +388,6 @@ async function serveIcon(req: Request, env: Env, key: string, byApp: boolean): P
 }
 
 async function handleProductDetail(req: Request, env: Env, url: URL, key: string): Promise<Response | null> {
-  if (env.LAN_CACHE_ORIGIN && env.COMPUTE_ORIGIN && isOfficeIP(env.OFFICE_NETWORKS, clientIP(req))) {
-    return null
-  }
   const product = await env.DB.prepare('SELECT * FROM products WHERE id = ? OR slug = ? LIMIT 1')
     .bind(key, key)
     .first<ProductRow>()
@@ -554,9 +550,7 @@ async function handleProductLatest(req: Request, env: Env, url: URL, key: string
     clauses.push('r.channel = ?')
     args.push(channel)
   }
-  if (!env.LAN_CACHE_ORIGIN || !isOfficeIP(env.OFFICE_NETWORKS, clientIP(req))) {
-    clauses.push('r.lan_only = 0')
-  }
+  clauses.push('r.lan_only = 0')
   const row = await env.DB.prepare(
     `SELECT r.*, v.arch AS variant_arch FROM releases r JOIN variants v ON v.id = r.variant_id WHERE ${clauses.join(' AND ')} ORDER BY r.build DESC, r.created_at DESC LIMIT 1`,
   )
@@ -757,9 +751,6 @@ async function handleIOSManifest(req: Request, env: Env, ctx: ExecutionContext, 
   }
   const domains = resolvePublicDomains(env, await loadSettings(env), req)
   let dl = `${domains.downloadBase}/d/${rel.id}`
-  const lan = url.searchParams.get('lan') || ''
-  const useLAN = Boolean(env.LAN_CACHE_ORIGIN && lan && lan.length <= 96 && lan !== 'probe')
-  if (useLAN) dl = withQueryParam(dl, 'lan', lan)
   if (grantParam) dl = withQueryParam(dl, 'a', grantParam)
   if (sid) dl = withQueryParam(dl, 'sid', sid)
 
@@ -778,7 +769,7 @@ async function handleIOSManifest(req: Request, env: Env, ctx: ExecutionContext, 
       status: 'ok',
       ip: clientIP(req),
       ua,
-      extra: JSON.stringify({ lan: useLAN }),
+      extra: JSON.stringify({ lan: false }),
     }),
   )
   return new Response(plist, {
@@ -788,10 +779,6 @@ async function handleIOSManifest(req: Request, env: Env, ctx: ExecutionContext, 
 }
 
 async function handleDownload(req: Request, env: Env, ctx: ExecutionContext, url: URL, releaseID: string): Promise<Response | null> {
-  // Forward office LAN cache probe/ticket requests to Cloud Run when configured.
-  if (url.searchParams.get('lan') && env.LAN_CACHE_ORIGIN && env.COMPUTE_ORIGIN) {
-    return null
-  }
   const rel = await env.DB.prepare('SELECT * FROM releases WHERE id = ? LIMIT 1').bind(releaseID).first<ReleaseRow>()
   if (!rel) return errResponse(404, 'NOT_FOUND', 'release not found')
   const v = await env.DB.prepare('SELECT * FROM variants WHERE id = ? LIMIT 1').bind(rel.variant_id).first<VariantRow>()
@@ -1039,7 +1026,7 @@ export async function handlePublicRoute(
   if (method === 'GET' && pathname === '/healthz') {
     try {
       await env.DB.prepare('SELECT 1').first()
-      return okResponse({ status: 'ok', edge: true, mode: env.COMPUTE_ORIGIN ? 'hybrid' : 'cloudflare-standalone' })
+      return okResponse({ status: 'ok', edge: true, mode: 'cloudflare' })
     } catch (err) {
       return errResponse(503, 'DB_DOWN', err instanceof Error ? err.message : 'database error')
     }
