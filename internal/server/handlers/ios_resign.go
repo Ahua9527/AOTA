@@ -153,14 +153,20 @@ func listsUDIDs(provisioned string, udids []string) bool {
 	return true
 }
 
-// resignForNewDevices re-signs, in the background, the releases
-// releasesMissingDevices finds for devices just registered with Apple, so
-// their testers can install without a new upload. Builds in S3 go to the
-// office cache when there is one (see queueLANResign). It returns how many
-// releases it queued; each result is recorded as a resign or resign_failed event.
+// resignForNewDevices re-signs, in the background (or via durable ResignJob
+// rows in serverless mode), the releases releasesMissingDevices finds for
+// devices just registered with Apple, so their testers can install without a
+// new upload. Builds in S3 go to the office cache when there is one (see
+// queueLANResign). It returns how many releases it queued; each result is
+// recorded as a resign or resign_failed event.
 func resignForNewDevices(db *gorm.DB, cfg *config.Config, devices []store.IOSDevice) int {
+	n, _ := resignForNewDevicesWithJobs(db, cfg, devices)
+	return n
+}
+
+func resignForNewDevicesWithJobs(db *gorm.DB, cfg *config.Config, devices []store.IOSDevice) (int, []string) {
 	if len(devices) == 0 {
-		return 0
+		return 0, nil
 	}
 	udids := make([]string, 0, len(devices))
 	for _, d := range devices {
@@ -169,19 +175,36 @@ func resignForNewDevices(db *gorm.DB, cfg *config.Config, devices []store.IOSDev
 		}
 	}
 	if len(udids) == 0 {
-		return 0
+		return 0, nil
 	}
 	rels, err := releasesMissingDevices(db, udids)
 	if err != nil {
 		log.Printf("[resign] find releases: %v", err)
-		return 0
+		return 0, nil
 	}
 	if len(rels) == 0 {
-		return 0
+		return 0, nil
 	}
 	// Builds in S3 go to the office cache when there is one; the rest are re-signed here.
 	toCache := func(r store.Release) bool {
 		return cfg.Server.LANCache.Origin != "" && strings.HasPrefix(r.StoragePath, "s3://")
+	}
+	if cfg.Server.Serverless {
+		var jobIDs []string
+		for _, rel := range rels {
+			if toCache(rel) {
+				addResignNotifyDevices(rel.ID, devices)
+				queueLANResign(db, cfg, rel)
+				continue
+			}
+			jobID, err := enqueueServerlessResignJob(db, cfg, rel, devices)
+			if err != nil {
+				log.Printf("[resign] enqueue serverless job for %s: %v", rel.ID, err)
+				continue
+			}
+			jobIDs = append(jobIDs, jobID)
+		}
+		return len(rels), jobIDs
 	}
 	for _, rel := range rels {
 		addResignNotifyDevices(rel.ID, devices)
@@ -190,7 +213,7 @@ func resignForNewDevices(db *gorm.DB, cfg *config.Config, devices []store.IOSDev
 		}
 	}
 	if !slices.ContainsFunc(rels, func(r store.Release) bool { return !toCache(r) }) {
-		return len(rels)
+		return len(rels), nil
 	}
 	origRels := rels
 	go func() {
@@ -218,7 +241,7 @@ func resignForNewDevices(db *gorm.DB, cfg *config.Config, devices []store.IOSDev
 			}
 		}
 	}()
-	return len(rels)
+	return len(rels), nil
 }
 
 // ManualResignResult describes a manually queued iOS re-signing request.
@@ -231,6 +254,7 @@ type ManualResignResult struct {
 	Status    string `json:"status"`
 	Via       string `json:"via"`
 	SHA256    string `json:"sha256"`
+	JobID     string `json:"job_id,omitempty"`
 }
 
 type manualResignError struct {
@@ -283,6 +307,14 @@ func triggerManualIOSResign(db *gorm.DB, cfg *config.Config, rel store.Release, 
 		return res, nil
 	}
 	res.Via = "server"
+	if cfg.Server.Serverless {
+		jobID, err := enqueueServerlessResignJob(db, cfg, rel, nil)
+		if err != nil {
+			return ManualResignResult{}, &manualResignError{Status: http.StatusInternalServerError, Code: "RESIGN_FAILED", Message: err.Error()}
+		}
+		res.JobID = jobID
+		return res, nil
+	}
 	go resignOnServer(db, cfg, rel)
 	return res, nil
 }
@@ -322,6 +354,9 @@ func AdminResignRelease(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			}
 			errJSON(c, http.StatusInternalServerError, "RESIGN_FAILED", err.Error())
 			return
+		}
+		if res.JobID != "" {
+			appendAsyncJobHeader(c, "resign", res.JobID)
 		}
 		okJSON(c, http.StatusOK, res)
 	}
@@ -384,7 +419,11 @@ func recordResign(db *gorm.DB, cfg *config.Config, rel store.Release, err error)
 	}
 	_ = db.Create(&ev).Error
 	if err == nil && len(devs) > 0 {
-		go notifyDevicesReadyAfterResign(db, cfg, rel, devs)
+		if cfg != nil && cfg.Server.Serverless {
+			notifyDevicesReadyAfterResign(db, cfg, rel, devs)
+		} else {
+			go notifyDevicesReadyAfterResign(db, cfg, rel, devs)
+		}
 	}
 }
 

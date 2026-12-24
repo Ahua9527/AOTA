@@ -65,8 +65,19 @@ func spaOrProxy(proxyBase string, root fs.FS, keepPath bool) gin.HandlerFunc {
 }
 
 func RegisterRoutes(g *gin.Engine, db *gorm.DB, cfg *config.Config) {
+	if cfg.Server.EdgeSecret != "" {
+		g.Use(handlers.RequireEdgeSecret(cfg))
+	}
 	g.GET("/healthz", handlers.Healthz(db))
 	g.GET("/api/whoami", middleware.RequirePrincipal(cfg, db), handlers.WhoAmI())
+	if cfg.Server.Serverless || len(cfg.Server.ServerlessSecret) > 0 {
+		internal := g.Group("/internal/serverless", handlers.RequireServerlessSecret(cfg))
+		internal.POST("/tick", handlers.ServerlessTick(db, cfg))
+		internal.POST("/jobs/upload/:uploadID", handlers.ServerlessRunUploadJob(db, cfg))
+		internal.POST("/jobs/resign/:jobID", handlers.ServerlessRunResignJob(db, cfg))
+		internal.POST("/jobs/webhooks", handlers.ServerlessRunWebhooks(db, cfg))
+		internal.POST("/jobs/backup", handlers.ServerlessRunBackup(db))
+	}
 	if cfg.Server.MCPEnabled {
 		mcpHandler := gin.WrapH(mcpHTTPHandler(db, cfg))
 		g.POST("/mcp", mcpHandler)

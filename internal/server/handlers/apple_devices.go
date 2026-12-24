@@ -166,7 +166,11 @@ func RegisterDeviceToApple(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			errJSON(c, http.StatusInternalServerError, "APPLE_REGISTER_FAILED", err.Error())
 			return
 		}
-		okJSON(c, http.StatusOK, gin.H{"message": msg, "apple_device_id": appleID, "resigning": resignForNewDevices(db, cfg, []store.IOSDevice{dev})})
+		resigning, jobIDs := resignForNewDevicesWithJobs(db, cfg, []store.IOSDevice{dev})
+		for _, jid := range jobIDs {
+			appendAsyncJobHeader(c, "resign", jid)
+		}
+		okJSON(c, http.StatusOK, gin.H{"message": msg, "apple_device_id": appleID, "resigning": resigning})
 	}
 }
 
@@ -210,7 +214,11 @@ func BatchRegisterDevicesToApple(db *gorm.DB, cfg *config.Config) gin.HandlerFun
 			}
 			results = append(results, res)
 		}
-		okJSON(c, http.StatusOK, gin.H{"success_count": okCount, "fail_count": failCount, "results": results, "resigning": resignForNewDevices(db, cfg, registered)})
+		resigning, jobIDs := resignForNewDevicesWithJobs(db, cfg, registered)
+		for _, jid := range jobIDs {
+			appendAsyncJobHeader(c, "resign", jid)
+		}
+		okJSON(c, http.StatusOK, gin.H{"success_count": okCount, "fail_count": failCount, "results": results, "resigning": resigning})
 	}
 }
 
@@ -295,7 +303,10 @@ func AddIOSDevice(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			return
 		}
 		recordAppleRegisterTelemetry(db, c, dev, appleID, nil)
-		resigning := resignForNewDevices(db, cfg, []store.IOSDevice{dev})
+		resigning, jobIDs := resignForNewDevicesWithJobs(db, cfg, []store.IOSDevice{dev})
+		for _, jid := range jobIDs {
+			appendAsyncJobHeader(c, "resign", jid)
+		}
 		okJSON(c, http.StatusOK, gin.H{"id": dev.ID, "message": "Device registered successfully", "apple_device_id": appleID, "resigning": resigning})
 	}
 }

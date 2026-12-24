@@ -15,6 +15,28 @@
     "dev_proxy_admin": "",
     "signing_dir": "",
     "private_s3": false,
+    "serverless": false,
+    "auto_migrate": true,
+    "read_cache_ttl_seconds": 30,
+    "database": {
+      "driver": "sqlite",
+      "d1_proxy_url": "",
+      "d1_account_id": "",
+      "d1_database_id": ""
+    },
+    "storage": {
+      "type": "",
+      "s3_endpoint": "",
+      "s3_bucket": "",
+      "s3_public_url": "",
+      "upload_domain": ""
+    },
+    "task_dispatch_url": "",
+    "cloud_tasks": {
+      "queue": "",
+      "target_origin": "",
+      "service_account": ""
+    },
     "lan_cache": {
       "origin": "",
       "office_networks": [],

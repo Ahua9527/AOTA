@@ -102,12 +102,29 @@ type UploadSession struct {
 	RequestKey         string `gorm:"size:128"` // optional, see UploadReceipt
 	SourceSHA256       string `gorm:"size:64"`
 	TransferMs         int64
-	Status             string `gorm:"index;size:16"` // uploading, processing, done or failed
+	Status             string     `gorm:"index;size:16"` // uploading, processing, done or failed
+	LeaseUntil         *time.Time `gorm:"index"`
 	ErrorStatus        int
 	ErrorCode          string `gorm:"size:64"`
 	ErrorMessage       string `gorm:"type:text"`
 	CreatedAt          time.Time
 	UpdatedAt          time.Time
+}
+
+// ResignJob persists an asynchronous iOS re-signing job so serverless workers
+// can lease, retry, and complete it across cold starts without losing state.
+type ResignJob struct {
+	ID            string     `gorm:"primaryKey;size:64" json:"id"`
+	ReleaseID     string     `gorm:"index;size:64" json:"release_id"`
+	VariantID     string     `gorm:"index;size:64" json:"variant_id"`
+	Status        string     `gorm:"index;size:16" json:"status"` // pending, running, done, failed
+	DeviceIDsJSON string     `gorm:"type:text" json:"-"`
+	Via           string     `gorm:"size:16" json:"via"`
+	Attempts      int        `gorm:"default:0" json:"attempts"`
+	LastError     string     `gorm:"type:text" json:"last_error"`
+	LeaseUntil    *time.Time `gorm:"index" json:"-"`
+	CreatedAt     time.Time  `gorm:"index" json:"created_at"`
+	UpdatedAt     time.Time  `json:"updated_at"`
 }
 
 type Variant struct {

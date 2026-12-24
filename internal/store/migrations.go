@@ -2,17 +2,74 @@ package store
 
 import (
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"fmt"
 	"log"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
+
+	"github.com/Ahua9527/AOTA/internal/config"
+	"github.com/Ahua9527/AOTA/internal/store/d1"
 )
+
+var remoteDBs sync.Map // *sql.DB -> bool
+
+// IsRemoteDB reports whether db is backed by a remote database driver (such as
+// Cloudflare D1) rather than a local SQLite file.
+func IsRemoteDB(db *gorm.DB) bool {
+	if db == nil {
+		return false
+	}
+	sqlDB, err := db.DB()
+	if err != nil || sqlDB == nil {
+		return false
+	}
+	v, ok := remoteDBs.Load(sqlDB)
+	return ok && v.(bool)
+}
+
+// OpenDBWithConfig opens either local SQLite or Cloudflare D1 according to cfg.
+func OpenDBWithConfig(cfg *config.Config) (*gorm.DB, error) {
+	if cfg != nil && cfg.Server.Database.Driver == "d1" {
+		conn, err := d1.NewConnector(d1.Config{
+			ProxyURL:    cfg.Server.Database.D1ProxyURL,
+			ProxySecret: cfg.Server.Database.D1ProxySecret,
+			AccountID:   cfg.Server.Database.D1AccountID,
+			DatabaseID:  cfg.Server.Database.D1DatabaseID,
+			APIToken:    cfg.Server.Database.D1APIToken,
+		})
+		if err != nil {
+			return nil, err
+		}
+		sqlDB := sql.OpenDB(conn)
+		sqlDB.SetMaxOpenConns(8)
+		lg := logger.New(log.New(os.Stderr, "\r\n", log.LstdFlags), logger.Config{
+			SlowThreshold:             500 * time.Millisecond,
+			LogLevel:                  logger.Warn,
+			IgnoreRecordNotFoundError: true,
+		})
+		db, err := gorm.Open(sqlite.New(sqlite.Config{Conn: sqlDB}), &gorm.Config{
+			PrepareStmt:              false,
+			SkipDefaultTransaction:   true,
+			DisableNestedTransaction: true,
+			Logger:                   lg,
+		})
+		if err != nil {
+			_ = sqlDB.Close()
+			return nil, err
+		}
+		remoteDBs.Store(sqlDB, true)
+		return db, nil
+	}
+	return OpenDB(cfg.Server.DBPath)
+}
 
 // OpenDB opens SQLite with WAL, busy_timeout, prepared statements, and tuned PRAGMAs.
 //
@@ -59,7 +116,7 @@ func AutoMigrate(db *gorm.DB) error {
 		&Product{}, &Variant{}, &App{}, &Release{}, &AuthToken{},
 		&Event{}, &IOSDevice{}, &DeviceAppBinding{}, &SystemSettings{},
 		&UDIDNonce{}, &DeviceSession{}, &ProvisioningProfile{}, &AccessToken{}, &AccessTokenProduct{},
-		&SigningPolicy{}, &SigningSecret{}, &ProductWebhook{}, &AdminWebhook{}, &ShareLink{}, &ServerKey{}, &UploadSession{}, &UploadReceipt{}, &ObjectCleanup{}, &DetectedIssue{},
+		&SigningPolicy{}, &SigningSecret{}, &ProductWebhook{}, &AdminWebhook{}, &ShareLink{}, &ServerKey{}, &UploadSession{}, &UploadReceipt{}, &ObjectCleanup{}, &DetectedIssue{}, &ResignJob{},
 	); err != nil {
 		return err
 	}
@@ -80,6 +137,68 @@ func AutoMigrate(db *gorm.DB) error {
 		}).Error
 	}
 	return nil
+}
+
+// ApplyStorageBootstrap ensures the default SystemSettings row exists and
+// applies declarative storage/domain environment overrides for stateless deployments.
+func ApplyStorageBootstrap(db *gorm.DB, cfg *config.Config) error {
+	if db == nil || cfg == nil {
+		return nil
+	}
+	var s SystemSettings
+	err := db.Where("id = ?", "default").First(&s).Error
+	if err == gorm.ErrRecordNotFound {
+		s = SystemSettings{
+			ID:               "default",
+			PrimaryDomain:    firstNonEmpty(cfg.GetPrimaryDomain(), "http://localhost:8000"),
+			SecondaryDomains: "[]",
+			Organization:     firstNonEmpty(cfg.GetOrganization(), "AOTA Distribution"),
+			StorageType:      firstNonEmpty(cfg.Server.Storage.Type, "local"),
+			UpdatedAt:        time.Now(),
+		}
+		if err := db.Create(&s).Error; err != nil {
+			return err
+		}
+	} else if err != nil {
+		return err
+	}
+
+	updates := map[string]any{}
+	st := cfg.Server.Storage
+	if st.Type != "" && s.StorageType != st.Type {
+		updates["storage_type"] = st.Type
+	}
+	if st.S3Endpoint != "" && s.S3Endpoint != st.S3Endpoint {
+		updates["s3_endpoint"] = st.S3Endpoint
+	}
+	if st.S3Bucket != "" && s.S3Bucket != st.S3Bucket {
+		updates["s3_bucket"] = st.S3Bucket
+	}
+	if st.S3AccessKey != "" && s.S3AccessKey != st.S3AccessKey {
+		updates["s3_access_key"] = st.S3AccessKey
+	}
+	if st.S3SecretKey != "" && s.S3SecretKey != st.S3SecretKey {
+		updates["s3_secret_key"] = st.S3SecretKey
+	}
+	if st.S3PublicURL != "" && s.S3PublicURL != st.S3PublicURL {
+		updates["s3_public_url"] = st.S3PublicURL
+	}
+	if st.UploadDomain != "" && s.UploadDomain != st.UploadDomain {
+		updates["upload_domain"] = st.UploadDomain
+	}
+	if (s.PrimaryDomain == "" || s.PrimaryDomain == "http://localhost:8000") &&
+		cfg.GetPrimaryDomain() != "" && cfg.GetPrimaryDomain() != "http://localhost:8000" {
+		updates["primary_domain"] = cfg.GetPrimaryDomain()
+	}
+	if (s.Organization == "" || s.Organization == "AOTA Distribution") &&
+		cfg.GetOrganization() != "" && cfg.GetOrganization() != "AOTA Distribution" {
+		updates["organization"] = cfg.GetOrganization()
+	}
+	if len(updates) == 0 {
+		return nil
+	}
+	updates["updated_at"] = time.Now()
+	return db.Model(&SystemSettings{}).Where("id = ?", "default").Updates(updates).Error
 }
 
 // importObjectCleanups moves the tasks earlier versions queued in

@@ -1,0 +1,58 @@
+# Copy to wrangler.toml and fill in your Cloudflare D1, R2, and domain settings.
+# Never commit wrangler.toml or secrets to git.
+name = "aota-edge"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+workers_dev = true
+
+# Static Assets: served directly at the edge (unlimited & free, 0 Worker CPU ms).
+# Do NOT set run_worker_first = true, so /static/front/* and /static/admin/*
+# never consume your Workers Free Tier 100k req/day quota.
+[assets]
+directory = "./dist/assets"
+binding = "ASSETS"
+
+# Primary SQLite database on Cloudflare D1 (Free: 5M reads/day, 100k writes/day, 5 GB).
+[[d1_databases]]
+binding = "DB"
+database_name = "aota-db"
+database_id = "<replace-with-d1-database-id>"
+migrations_dir = "migrations"
+
+# Zero-egress object storage on Cloudflare R2 (Free: 10 GB, unlimited egress).
+[[r2_buckets]]
+binding = "BUCKET"
+bucket_name = "aota-releases"
+
+# Cron Triggers (Free: up to 5 per account).
+# Runs every 5 minutes to deliver webhooks directly from the Worker, clean up
+# expired direct uploads, and wake Cloud Run ONLY when heavy compute jobs exist.
+[triggers]
+crons = ["*/5 * * * *"]
+
+[vars]
+PRIMARY_DOMAIN = "https://ota.example.com"
+ORGANIZATION = "AOTA Distribution"
+BUNDLE_ID_PREFIX = "com.aota.profile"
+PRIVATE_S3 = "true"
+# Optional: set to your Cloud Run HTTPS origin for Hybrid mode (Tier 1).
+# Leave empty for Pure Cloudflare Standalone mode (Tier 2).
+COMPUTE_ORIGIN = ""
+# Optional: R2 S3 API endpoint & bucket for AWS SigV4 presigned downloads and
+# direct multipart uploads (recommended so large binaries bypass Worker memory).
+R2_ENDPOINT = "https://<account-id>.r2.cloudflarestorage.com"
+R2_BUCKET = "aota-releases"
+# Optional: comma-separated office egress CIDRs if using an office LAN cache node.
+OFFICE_NETWORKS = ""
+LAN_CACHE_ORIGIN = ""
+# Optional: comma-separated secondary download origins.
+SECONDARY_DOMAINS = ""
+
+# Set secrets via `wrangler secret put <NAME>`:
+#   ADMIN_TOKEN        (required for standalone admin endpoints)
+#   D1_PROXY_SECRET    (required for Hybrid mode: shared with Cloud Run AOTA_D1_PROXY_SECRET)
+#   SERVERLESS_SECRET  (required for Hybrid mode: shared with Cloud Run AOTA_SERVERLESS_SECRET)
+#   EDGE_SECRET        (optional: shared with Cloud Run AOTA_EDGE_SECRET)
+#   R2_ACCESS_KEY_ID   (required for SigV4 presigned R2 URLs & standalone multipart uploads)
+#   R2_SECRET_ACCESS_KEY
+#   SECRET_KEY         (optional: 32-byte base64 key matching AOTA_SECRET_KEY)

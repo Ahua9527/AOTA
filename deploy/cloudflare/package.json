@@ -1,0 +1,18 @@
+{
+  "name": "@aota/cloudflare-worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Cloudflare Workers edge runtime, D1 SQL bridge, R2 zero-egress download server, and cron orchestrator for AOTA",
+  "scripts": {
+    "prepare:assets": "node ./scripts/prepare-assets.mjs",
+    "test": "node --test ./src/test/*.test.ts",
+    "typecheck": "tsc -p ./tsconfig.json --noEmit",
+    "deploy": "node ./scripts/prepare-assets.mjs && wrangler deploy"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250401.0",
+    "typescript": "^5.8.0",
+    "wrangler": "^4.0.0"
+  }
+}

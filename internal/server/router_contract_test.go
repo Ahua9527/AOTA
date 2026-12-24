@@ -169,3 +169,53 @@ func TestRouterUsesActiveHandlersPackage(t *testing.T) {
 		}
 	}
 }
+
+func TestRouterServerlessAuthBoundaries(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	dsn := "file:" + strings.ReplaceAll(t.Name(), "/", "_") + "?mode=memory&cache=shared"
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	if err := store.AutoMigrate(db); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	cfg := config.Default()
+	cfg.Server.PrimaryDomain = "https://ota.example.com"
+	cfg.Server.Serverless = true
+	cfg.Server.ServerlessSecret = []byte("serverless-secret-123456")
+	cfg.Server.EdgeSecret = "edge-secret-123456"
+	cfg.Auth.AdminTokens = []string{"admin-secret"}
+
+	g := gin.New()
+	server.RegisterRoutes(g, db, cfg)
+
+	// /healthz bypasses edge secret.
+	rec := httptest.NewRecorder()
+	g.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/healthz: got %d, want 200", rec.Code)
+	}
+
+	// Non-internal route rejects missing edge secret.
+	rec = httptest.NewRecorder()
+	g.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/products/missing", nil))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("missing edge secret: got %d, want 403", rec.Code)
+	}
+
+	// Internal serverless routes reject missing serverless secret.
+	for _, p := range []string{
+		"/internal/serverless/tick",
+		"/internal/serverless/jobs/upload/upl_1",
+		"/internal/serverless/jobs/resign/rsj_1",
+		"/internal/serverless/jobs/webhooks",
+		"/internal/serverless/jobs/backup",
+	} {
+		rec = httptest.NewRecorder()
+		g.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, p, nil))
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("%s without serverless secret: got %d, want 401", p, rec.Code)
+		}
+	}
+}

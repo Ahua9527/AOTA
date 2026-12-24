@@ -110,6 +110,7 @@ type dbReadCache struct {
 	entries map[string]any
 	born    time.Time
 	gen     uint64
+	ttl     time.Duration
 }
 
 var dbCaches sync.Map // *sql.DB -> *dbReadCache
@@ -122,7 +123,7 @@ func cacheFor(db *gorm.DB) *dbReadCache {
 	if v, ok := dbCaches.Load(sqlDB); ok {
 		return v.(*dbReadCache)
 	}
-	c := &dbReadCache{}
+	c := &dbReadCache{ttl: cacheTTL}
 	actual, loaded := dbCaches.LoadOrStore(sqlDB, c)
 	if !loaded {
 		inv := func(tx *gorm.DB) {
@@ -135,6 +136,22 @@ func cacheFor(db *gorm.DB) *dbReadCache {
 		_ = db.Callback().Delete().After("gorm:delete").Register("aota:cache_inv_delete", inv)
 	}
 	return actual.(*dbReadCache)
+}
+
+// ConfigureDBReadCache sets the read-cache TTL for db. A TTL <= 0 disables
+// caching entirely so stateless serverless instances never serve stale rows.
+func ConfigureDBReadCache(db *gorm.DB, ttl time.Duration) {
+	dc := cacheFor(db)
+	if dc == nil {
+		return
+	}
+	dc.mu.Lock()
+	dc.ttl = ttl
+	if ttl <= 0 {
+		dc.entries = nil
+		dc.gen++
+	}
+	dc.mu.Unlock()
 }
 
 func (c *dbReadCache) invalidate() {
@@ -154,7 +171,7 @@ func cacheGet[V any](db *gorm.DB, key string) (V, uint64, bool) {
 	}
 	dc.mu.RLock()
 	defer dc.mu.RUnlock()
-	if time.Since(dc.born) > cacheTTL {
+	if dc.ttl <= 0 || time.Since(dc.born) > dc.ttl {
 		return zero, dc.gen, false
 	}
 	typed, ok := dc.entries[key].(V)
@@ -170,10 +187,10 @@ func cachePut[V any](db *gorm.DB, key string, gen uint64, val V) {
 	}
 	dc.mu.Lock()
 	defer dc.mu.Unlock()
-	if dc.gen != gen {
+	if dc.ttl <= 0 || dc.gen != gen {
 		return
 	}
-	if dc.entries == nil || len(dc.entries) >= cacheMaxEntries || time.Since(dc.born) > cacheTTL {
+	if dc.entries == nil || len(dc.entries) >= cacheMaxEntries || time.Since(dc.born) > dc.ttl {
 		dc.entries, dc.born = make(map[string]any), time.Now()
 	}
 	dc.entries[key] = val

@@ -654,7 +654,16 @@ func deleteProductCascade(db *gorm.DB, p store.Product) error {
 	}
 	deleteReleaseFiles(db, releases)
 	if p.IconPath != "" {
-		_ = os.Remove(p.IconPath)
+		if key, isS3 := strings.CutPrefix(p.IconPath, "s3://"); isS3 {
+			if s, ok := getCachedSettings(db); ok && s.S3Endpoint != "" && s.S3Bucket != "" && s.S3AccessKey != "" && s.S3SecretKey != "" {
+				s3c := s3client.NewClient(s.S3Endpoint, s.S3Bucket, s.S3AccessKey, s.S3SecretKey)
+				if err := s3c.Delete(context.Background(), key); err != nil {
+					log.Printf("WARN: failed to delete s3 icon %s: %v", p.IconPath, err)
+				}
+			}
+		} else {
+			_ = os.Remove(p.IconPath)
+		}
 	}
 	return nil
 }
@@ -894,19 +903,9 @@ func AdminUploadProductIcon(db *gorm.DB) gin.HandlerFunc {
 		if p.LegacyAppID != nil {
 			legacyAppID = *p.LegacyAppID
 		}
-		_, w, h, err := writeProductIcon(db, p.ID, legacyAppID, "", true, raw)
+		_, w, h, storedSize, err := writeProductIcon(db, p.ID, legacyAppID, "", true, raw)
 		if err != nil {
 			errJSON(c, http.StatusBadRequest, "INVALID_ICON", err.Error())
-			return
-		}
-		if fi, statErr := os.Stat(filepath.ToSlash(filepath.Join("uploads", p.ID, "icon.png"))); statErr == nil {
-			okJSON(c, http.StatusOK, gin.H{
-				"icon_url":    "/icon/products/" + p.ID,
-				"icon_custom": true,
-				"width":       w,
-				"height":      h,
-				"size_bytes":  fi.Size(),
-			})
 			return
 		}
 		okJSON(c, http.StatusOK, gin.H{
@@ -914,6 +913,7 @@ func AdminUploadProductIcon(db *gorm.DB) gin.HandlerFunc {
 			"icon_custom": true,
 			"width":       w,
 			"height":      h,
+			"size_bytes":  storedSize,
 		})
 	}
 }
@@ -1095,14 +1095,10 @@ func AdminRefreshProductIcon(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			if p.LegacyAppID != nil {
 				legacyAppID = *p.LegacyAppID
 			}
-			iconPath, w, h, err := writeProductIcon(db, p.ID, legacyAppID, rel.VariantID, false, iconData)
+			_, w, h, storedSize, err := writeProductIcon(db, p.ID, legacyAppID, rel.VariantID, false, iconData)
 			if err != nil {
 				errJSON(c, http.StatusInternalServerError, "IO", err.Error())
 				return
-			}
-			storedSize := int64(len(iconData))
-			if fi, statErr := os.Stat(iconPath); statErr == nil {
-				storedSize = fi.Size()
 			}
 			okJSON(c, http.StatusOK, gin.H{
 				"icon_url":    "/icon/products/" + p.ID,
