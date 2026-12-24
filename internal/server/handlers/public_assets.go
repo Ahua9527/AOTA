@@ -2,7 +2,9 @@ package handlers
 
 import (
 	"bytes"
+	"context"
 	"image"
+	"io"
 	"mime"
 	"net/http"
 	"os"
@@ -10,12 +12,14 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 
 	"github.com/Ahua9527/AOTA/internal/config"
+	s3client "github.com/Ahua9527/AOTA/internal/s3"
 	"github.com/Ahua9527/AOTA/internal/server/middleware"
 	"github.com/Ahua9527/AOTA/internal/store"
 )
@@ -85,8 +89,28 @@ func serveCachedIcon(c *gin.Context, db *gorm.DB, key string, resolve func() (st
 			c.Status(http.StatusNotFound)
 			return
 		}
-		b, err := os.ReadFile(iconPath)
-		if err != nil {
+		var b []byte
+		var err error
+		if key, isS3 := strings.CutPrefix(iconPath, "s3://"); isS3 {
+			settings, hasSettings := getCachedSettings(db)
+			if !hasSettings || settings.S3Endpoint == "" || settings.S3Bucket == "" || settings.S3AccessKey == "" || settings.S3SecretKey == "" {
+				c.Status(http.StatusNotFound)
+				return
+			}
+			s3c := s3client.NewClient(settings.S3Endpoint, settings.S3Bucket, settings.S3AccessKey, settings.S3SecretKey)
+			ctx, cancel := context.WithTimeout(c.Request.Context(), 15*time.Second)
+			rc, dlErr := s3c.Download(ctx, key)
+			if dlErr == nil {
+				b, err = io.ReadAll(io.LimitReader(rc, (5<<20)+1))
+				_ = rc.Close()
+			} else {
+				err = dlErr
+			}
+			cancel()
+		} else {
+			b, err = os.ReadFile(iconPath)
+		}
+		if err != nil || len(b) == 0 || len(b) > 5<<20 {
 			c.Status(http.StatusNotFound)
 			return
 		}

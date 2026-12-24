@@ -393,40 +393,55 @@ func normalizeRasterIconPNG(data []byte) ([]byte, int, int, bool) {
 	return buf.Bytes(), w, h, true
 }
 
-// writeProductIcon atomically writes PNG bytes to uploads/<productID>/icon.png
-// and updates the product's icon metadata (triggering read-cache invalidation).
-func writeProductIcon(db *gorm.DB, productID, legacyAppID, variantID string, custom bool, iconData []byte) (string, int, int, error) {
+// writeProductIcon writes PNG bytes to S3/R2 when S3 storage is active, or
+// atomically to uploads/<productID>/icon.png on local disk, and updates the
+// product's icon metadata (triggering read-cache invalidation).
+func writeProductIcon(db *gorm.DB, productID, legacyAppID, variantID string, custom bool, iconData []byte) (string, int, int, int64, error) {
 	pngBytes, w, h, ok := normalizeRasterIconPNG(iconData)
 	if !ok {
-		return "", 0, 0, errors.New("invalid image; upload a PNG, JPEG, WebP, or GIF up to 5 MB")
+		return "", 0, 0, 0, errors.New("invalid image; upload a PNG, JPEG, WebP, or GIF up to 5 MB")
 	}
-	iconPath := filepath.ToSlash(filepath.Join("uploads", productID, "icon.png"))
-	dir := filepath.Dir(iconPath)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", 0, 0, err
-	}
-	tmp, err := os.CreateTemp(dir, ".icon-*.png")
-	if err != nil {
-		return "", 0, 0, err
-	}
-	tmpPath := tmp.Name()
-	if _, err := tmp.Write(pngBytes); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return "", 0, 0, err
-	}
-	if err := tmp.Chmod(0o644); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return "", 0, 0, err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return "", 0, 0, err
-	}
-	if err := os.Rename(tmpPath, iconPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return "", 0, 0, err
+	relKey := filepath.ToSlash(filepath.Join("uploads", productID, "icon.png"))
+	iconPath := relKey
+	if settings, hasSettings := getCachedSettings(db); hasSettings &&
+		settings.StorageType == "s3" && settings.S3Endpoint != "" && settings.S3Bucket != "" &&
+		settings.S3AccessKey != "" && settings.S3SecretKey != "" {
+		s3c := s3client.NewClient(settings.S3Endpoint, settings.S3Bucket, settings.S3AccessKey, settings.S3SecretKey)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		err := s3c.Upload(ctx, relKey, bytes.NewReader(pngBytes), "image/png")
+		cancel()
+		if err != nil {
+			return "", 0, 0, 0, err
+		}
+		iconPath = "s3://" + relKey
+	} else {
+		dir := filepath.Dir(relKey)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return "", 0, 0, 0, err
+		}
+		tmp, err := os.CreateTemp(dir, ".icon-*.png")
+		if err != nil {
+			return "", 0, 0, 0, err
+		}
+		tmpPath := tmp.Name()
+		if _, err := tmp.Write(pngBytes); err != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+			return "", 0, 0, 0, err
+		}
+		if err := tmp.Chmod(0o644); err != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+			return "", 0, 0, 0, err
+		}
+		if err := tmp.Close(); err != nil {
+			_ = os.Remove(tmpPath)
+			return "", 0, 0, 0, err
+		}
+		if err := os.Rename(tmpPath, relKey); err != nil {
+			_ = os.Remove(tmpPath)
+			return "", 0, 0, 0, err
+		}
 	}
 	updates := map[string]any{
 		"icon_path":       iconPath,
@@ -438,12 +453,12 @@ func writeProductIcon(db *gorm.DB, productID, legacyAppID, variantID string, cus
 		updates["icon_variant_id"] = ""
 	}
 	if err := db.Model(&store.Product{}).Where("id = ?", productID).Updates(updates).Error; err != nil {
-		return "", 0, 0, err
+		return "", 0, 0, 0, err
 	}
 	if legacyAppID != "" {
 		_ = db.Model(&store.App{}).Where("id = ?", legacyAppID).Update("icon_path", iconPath).Error
 	}
-	return iconPath, w, h, nil
+	return iconPath, w, h, int64(len(pngBytes)), nil
 }
 
 func safeUploadFilename(raw, ext string) string {
@@ -696,7 +711,7 @@ func recordRelease(db *gorm.DB, p uploadParams, release *store.Release, profile 
 	})
 	if txErr == nil {
 		if len(iconData) > 0 {
-			_, _, _, _ = writeProductIcon(db, p.ProductID, p.LegacyAppID, p.VariantID, false, iconData)
+			_, _, _, _, _ = writeProductIcon(db, p.ProductID, p.LegacyAppID, p.VariantID, false, iconData)
 		}
 		uploadExtra := map[string]any{
 			"upload_channel": coalesceFirstNonEmpty(p.UploadChannel, "server"),

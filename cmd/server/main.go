@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -8,7 +9,10 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"syscall"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -67,41 +71,70 @@ func main() {
 	if *dbPath != "" {
 		cfg.Server.DBPath = *dbPath
 	}
-	if err := os.MkdirAll(cfg.Server.DataDir, 0o755); err != nil {
-		log.Fatalf("mkdir data dir: %v", err)
-	}
-	if cfg.Server.DBPath == "" {
-		if cfg.Server.DBPath, err = defaultDBPath(cfg.Server.DataDir); err != nil {
-			log.Fatal(err)
+	if cfg.Server.Database.Driver == "sqlite" {
+		if err := os.MkdirAll(cfg.Server.DataDir, 0o755); err != nil {
+			log.Fatalf("mkdir data dir: %v", err)
+		}
+		if cfg.Server.DBPath == "" {
+			if cfg.Server.DBPath, err = defaultDBPath(cfg.Server.DataDir); err != nil {
+				log.Fatal(err)
+			}
 		}
 	}
-	db, err := store.OpenDB(cfg.Server.DBPath)
+	db, err := store.OpenDBWithConfig(cfg)
 	if err != nil {
 		log.Fatalf("open db failed: %v", err)
 	}
-	if err := store.AutoMigrate(db); err != nil {
-		log.Fatalf("migrate failed: %v", err)
+	if sqlDB, err := db.DB(); err == nil {
+		defer sqlDB.Close()
 	}
+	if cfg.ShouldAutoMigrate() {
+		if err := store.AutoMigrate(db); err != nil {
+			log.Fatalf("migrate failed: %v", err)
+		}
+	}
+	if err := store.ApplyStorageBootstrap(db, cfg); err != nil {
+		log.Fatalf("apply storage bootstrap failed: %v", err)
+	}
+	handlers.ConfigureDBReadCache(db, cfg.ReadCacheTTL())
 
 	g := gin.New()
 	g.Use(gin.LoggerWithConfig(gin.LoggerConfig{SkipQueryString: true}), gin.Recovery())
-	if cfg.Server.LANCache.Origin != "" {
+	if cfg.Server.LANCache.Origin != "" || cfg.Server.Serverless || len(cfg.Server.LANCache.TrustedProxies) > 0 {
 		if err := g.SetTrustedProxies(cfg.Server.LANCache.TrustedProxies); err != nil {
-			log.Fatalf("configure LAN cache trusted proxies: %v", err)
+			log.Fatalf("configure trusted proxies: %v", err)
 		}
 	}
 	g.StaticFS("/static/front", http.FS(web.Front()))
 	g.StaticFS("/static/admin", http.FS(web.Admin()))
 	server.RegisterRoutes(g, db, cfg)
-	go handlers.RunWebhookNotifier(db, cfg)
-	go handlers.RunBackupScheduler(db)
-	go handlers.RunDirectUploads(db, cfg)
+	if !cfg.Server.Serverless {
+		go handlers.RunWebhookNotifier(db, cfg)
+		go handlers.RunBackupScheduler(db)
+		go handlers.RunDirectUploads(db, cfg)
+	}
 
 	if cfg.Server.Port == "" {
 		cfg.Server.Port = "8000"
 	}
-	log.Printf("aota-server %s (%s) listening on :%s", version, commit, cfg.Server.Port)
-	log.Fatal(g.Run(":" + cfg.Server.Port))
+	srv := &http.Server{
+		Addr:    ":" + cfg.Server.Port,
+		Handler: g,
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			log.Printf("graceful shutdown error: %v", err)
+		}
+	}()
+	log.Printf("aota-server %s (%s) listening on :%s (db=%s serverless=%v)", version, commit, cfg.Server.Port, cfg.Server.Database.Driver, cfg.Server.Serverless)
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatal(err)
+	}
 }
 
 // defaultDBPath returns <dataDir>/aota.db. It refuses to start when the data

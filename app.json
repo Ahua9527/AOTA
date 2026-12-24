@@ -1,0 +1,112 @@
+{
+  "name": "aota",
+  "env": {
+    "AOTA_PRIMARY_DOMAIN": {
+      "description": "Public HTTPS origin of your AOTA server (e.g., https://ota.example.com)",
+      "order": 1
+    },
+    "AOTA_ORGANIZATION": {
+      "description": "Organization name shown in iOS UDID enrollment profiles",
+      "value": "AOTA Distribution",
+      "required": false,
+      "order": 2
+    },
+    "AOTA_ADMIN_TOKEN": {
+      "description": "Admin token used to sign into /admin, CLI, and MCP (auto-generated)",
+      "generator": "secret",
+      "order": 3
+    },
+    "AOTA_SERVERLESS_SECRET": {
+      "description": "Shared secret authenticating /internal/serverless/* endpoints (auto-generated)",
+      "generator": "secret",
+      "order": 4
+    },
+    "AOTA_SECRET_KEY": {
+      "description": "Optional 32-byte base64 key (generate with: openssl rand -base64 32) to encrypt signing certificates and copyable personal tokens",
+      "required": false,
+      "order": 5
+    },
+    "AOTA_D1_ACCOUNT_ID": {
+      "description": "Cloudflare Account ID hosting your D1 database",
+      "order": 10
+    },
+    "AOTA_D1_DATABASE_ID": {
+      "description": "Cloudflare D1 Database ID (UUID)",
+      "order": 11
+    },
+    "AOTA_D1_API_TOKEN": {
+      "description": "Cloudflare API token with D1 Edit permission for your database",
+      "order": 12
+    },
+    "AOTA_S3_ENDPOINT": {
+      "description": "Cloudflare R2 S3 endpoint (e.g., https://<account-id>.r2.cloudflarestorage.com)",
+      "order": 20
+    },
+    "AOTA_S3_BUCKET": {
+      "description": "Cloudflare R2 bucket name",
+      "value": "aota-releases",
+      "order": 21
+    },
+    "AOTA_S3_ACCESS_KEY": {
+      "description": "Cloudflare R2 S3 Access Key ID",
+      "order": 22
+    },
+    "AOTA_S3_SECRET_KEY": {
+      "description": "Cloudflare R2 S3 Secret Access Key",
+      "order": 23
+    },
+    "AOTA_SERVERLESS": {
+      "description": "Disable in-process background loops for Cloud Run scale-to-zero",
+      "value": "true",
+      "required": false
+    },
+    "AOTA_AUTO_MIGRATE": {
+      "description": "Skip startup AutoMigrate (apply deploy/cloudflare/migrations/0001_init.sql via wrangler first)",
+      "value": "false",
+      "required": false
+    },
+    "AOTA_READ_CACHE_TTL_SECONDS": {
+      "description": "Disable in-process read cache across stateless instances",
+      "value": "0",
+      "required": false
+    },
+    "AOTA_DB_DRIVER": {
+      "description": "Database backend driver (Cloudflare D1 REST API)",
+      "value": "d1",
+      "required": false
+    },
+    "AOTA_MCP_ENABLED": {
+      "description": "Enable remote Streamable HTTP MCP endpoint at /mcp",
+      "value": "true",
+      "required": false
+    },
+    "AOTA_PRIVATE_S3": {
+      "description": "Redirect downloads to short-lived presigned R2 URLs (avoids GCP egress)",
+      "value": "true",
+      "required": false
+    },
+    "AOTA_S3_REGION": {
+      "description": "S3 signing region (auto for Cloudflare R2)",
+      "value": "auto",
+      "required": false
+    },
+    "AOTA_STORAGE_TYPE": {
+      "description": "Default object storage backend",
+      "value": "s3",
+      "required": false
+    },
+    "AOTA_TRUSTED_PROXIES": {
+      "description": "Trusted proxy CIDRs for Cloud Run ingress headers",
+      "value": "0.0.0.0/0,::/0",
+      "required": false
+    }
+  },
+  "options": {
+    "allow-unauthenticated": true,
+    "memory": "1Gi",
+    "cpu": "1",
+    "port": 8000,
+    "concurrency": 20,
+    "max-instances": 2
+  }
+}

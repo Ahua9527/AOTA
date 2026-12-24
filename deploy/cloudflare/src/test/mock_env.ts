@@ -1,0 +1,221 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { fileURLToPath } from 'node:url'
+import type { D1Database, D1PreparedStatement, D1Result, Env, ExecutionContext, R2Bucket, R2ObjectBody } from '../env.ts'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const INIT_SQL_PATH = path.resolve(__dirname, '..', '..', 'migrations', '0001_init.sql')
+
+function assertAllowedD1SQL(sql: string): void {
+  const up = sql.trim().toUpperCase()
+  for (const kw of ['BEGIN', 'COMMIT', 'ROLLBACK', 'SAVEPOINT', 'RELEASE SAVEPOINT']) {
+    if (up.startsWith(kw)) {
+      throw new Error(`D1 forbids explicit transaction keyword: ${kw}`)
+    }
+  }
+  if (up.includes('_CF_')) {
+    throw new Error('D1 forbids access to _cf_ internal tables')
+  }
+}
+
+export class MockD1Database implements D1Database {
+  db: DatabaseSync
+
+  constructor(applyInit = true) {
+    this.db = new DatabaseSync(':memory:')
+    if (applyInit) {
+      const ddl = fs.readFileSync(INIT_SQL_PATH, 'utf8')
+      this.db.exec(ddl)
+    }
+  }
+
+  prepare(query: string): D1PreparedStatement {
+    assertAllowedD1SQL(query)
+    return new MockD1Statement(this.db, query, [])
+  }
+
+  async batch<T = Record<string, unknown>>(statements: D1PreparedStatement[]): Promise<D1Result<T>[]> {
+    const out: D1Result<T>[] = []
+    this.db.exec('SAVEPOINT aota_batch')
+    try {
+      for (const s of statements) {
+        out.push(await s.all<T>())
+      }
+      this.db.exec('RELEASE SAVEPOINT aota_batch')
+    } catch (err) {
+      this.db.exec('ROLLBACK TO SAVEPOINT aota_batch')
+      this.db.exec('RELEASE SAVEPOINT aota_batch')
+      throw err
+    }
+    return out
+  }
+
+  async exec(query: string): Promise<{ count: number; duration: number }> {
+    assertAllowedD1SQL(query)
+    this.db.exec(query)
+    return { count: 1, duration: 0 }
+  }
+}
+
+class MockD1Statement implements D1PreparedStatement {
+  db: DatabaseSync
+  query: string
+  values: unknown[]
+
+  constructor(db: DatabaseSync, query: string, values: unknown[]) {
+    this.db = db
+    this.query = query
+    this.values = values
+  }
+
+  bind(...values: unknown[]): D1PreparedStatement {
+    const norm = values.map((v) => {
+      if (typeof v === 'boolean') return v ? 1 : 0
+      if (v === undefined) return null
+      return v
+    })
+    return new MockD1Statement(this.db, this.query, norm)
+  }
+
+  async all<T = Record<string, unknown>>(): Promise<D1Result<T>> {
+    const stmt = this.db.prepare(this.query)
+    const rows = stmt.all(...(this.values as [])) as T[]
+    const plain = rows.map((r) => ({ ...(r as Record<string, unknown>) }) as T)
+    return { success: true, results: plain, meta: { changes: 0, last_row_id: 0 } }
+  }
+
+  async first<T = Record<string, unknown>>(colName?: string): Promise<T | null> {
+    const stmt = this.db.prepare(this.query)
+    const row = stmt.get(...(this.values as [])) as Record<string, unknown> | undefined
+    if (!row) return null
+    if (colName) return (row[colName] ?? null) as T | null
+    return { ...row } as T
+  }
+
+  async raw<T = unknown[]>(): Promise<T[]> {
+    const res = await this.all<Record<string, unknown>>()
+    return (res.results ?? []).map((r) => Object.values(r) as T)
+  }
+
+  async run<T = Record<string, unknown>>(): Promise<D1Result<T>> {
+    const stmt = this.db.prepare(this.query)
+    if (/\bRETURNING\b/i.test(this.query)) {
+      const rows = stmt.all(...(this.values as [])) as T[]
+      return { success: true, results: rows.map((r) => ({ ...(r as Record<string, unknown>) }) as T), meta: { changes: rows.length, last_row_id: 0 } }
+    }
+    const info = stmt.run(...(this.values as []))
+    return {
+      success: true,
+      results: [],
+      meta: { changes: Number(info.changes), last_row_id: Number(info.lastInsertRowid) },
+    }
+  }
+}
+
+export class MockR2Bucket implements R2Bucket {
+  objects = new Map<string, { data: Uint8Array; contentType?: string }>()
+
+  async get(key: string, options?: { range?: { offset?: number; length?: number; suffix?: number } }): Promise<R2ObjectBody | null> {
+    const entry = this.objects.get(key)
+    if (!entry) return null
+    let slice = entry.data
+    if (options?.range) {
+      const start = options.range.offset ?? 0
+      const end = options.range.length !== undefined ? start + options.range.length : entry.data.length
+      slice = entry.data.slice(start, end)
+    }
+    return {
+      body: new ReadableStream({
+        start(controller) {
+          controller.enqueue(slice)
+          controller.close()
+        },
+      }),
+      size: entry.data.length,
+      etag: `"mock-${entry.data.length}"`,
+      httpMetadata: { contentType: entry.contentType },
+      async arrayBuffer() {
+        return slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength)
+      },
+    }
+  }
+
+  async put(
+    key: string,
+    value: ReadableStream<Uint8Array> | ArrayBuffer | ArrayBufferView | string | Blob,
+    options?: { httpMetadata?: { contentType?: string } },
+  ): Promise<void> {
+    let data: Uint8Array
+    if (typeof value === 'string') {
+      data = new TextEncoder().encode(value)
+    } else if (value instanceof Uint8Array) {
+      data = new Uint8Array(value)
+    } else if (value instanceof ArrayBuffer) {
+      data = new Uint8Array(value)
+    } else if (ArrayBuffer.isView(value)) {
+      data = new Uint8Array(value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength))
+    } else {
+      data = new Uint8Array(await new Response(value as BodyInit).arrayBuffer())
+    }
+    this.objects.set(key, { data, contentType: options?.httpMetadata?.contentType })
+  }
+
+  async delete(keys: string | string[]): Promise<void> {
+    for (const k of Array.isArray(keys) ? keys : [keys]) {
+      this.objects.delete(k)
+    }
+  }
+
+  async head(key: string): Promise<{ size: number; etag: string } | null> {
+    const entry = this.objects.get(key)
+    if (!entry) return null
+    return { size: entry.data.length, etag: `"mock-${entry.data.length}"` }
+  }
+}
+
+export function createMockEnv(overrides: Partial<Env> = {}): {
+  env: Env
+  db: MockD1Database
+  bucket: MockR2Bucket
+  ctx: ExecutionContext
+  waitAll: () => Promise<void>
+} {
+  const db = new MockD1Database(true)
+  const bucket = new MockR2Bucket()
+  const pending: Promise<unknown>[] = []
+  const ctx: ExecutionContext = {
+    waitUntil(p: Promise<unknown>) {
+      pending.push(p)
+    },
+    passThroughOnException() {},
+  }
+  const env: Env = {
+    DB: db,
+    BUCKET: bucket,
+    ASSETS: {
+      async fetch(input) {
+        const u = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+        return new Response(`<html><body>SPA:${u.pathname}</body></html>`, {
+          status: 200,
+          headers: { 'Content-Type': 'text/html' },
+        })
+      },
+    },
+    PRIMARY_DOMAIN: 'https://ota.example.com',
+    ORGANIZATION: 'AOTA Test',
+    PRIVATE_S3: 'true',
+    ADMIN_TOKEN: 'admin-token-secret',
+    ...overrides,
+  }
+  return {
+    env,
+    db,
+    bucket,
+    ctx,
+    async waitAll() {
+      await Promise.all(pending)
+      pending.length = 0
+    },
+  }
+}

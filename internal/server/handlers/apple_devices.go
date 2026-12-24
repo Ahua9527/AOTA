@@ -166,7 +166,8 @@ func RegisterDeviceToApple(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			errJSON(c, http.StatusInternalServerError, "APPLE_REGISTER_FAILED", err.Error())
 			return
 		}
-		okJSON(c, http.StatusOK, gin.H{"message": msg, "apple_device_id": appleID, "resigning": resignForNewDevices(db, cfg, []store.IOSDevice{dev})})
+		resigning := resignForNewDevices(db, cfg, []store.IOSDevice{dev})
+		okJSON(c, http.StatusOK, gin.H{"message": msg, "apple_device_id": appleID, "resigning": resigning})
 	}
 }
 
@@ -210,7 +211,8 @@ func BatchRegisterDevicesToApple(db *gorm.DB, cfg *config.Config) gin.HandlerFun
 			}
 			results = append(results, res)
 		}
-		okJSON(c, http.StatusOK, gin.H{"success_count": okCount, "fail_count": failCount, "results": results, "resigning": resignForNewDevices(db, cfg, registered)})
+		resigning := resignForNewDevices(db, cfg, registered)
+		okJSON(c, http.StatusOK, gin.H{"success_count": okCount, "fail_count": failCount, "results": results, "resigning": resigning})
 	}
 }
 

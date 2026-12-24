@@ -9,12 +9,14 @@ import (
 	"image/color"
 	"image/jpeg"
 	"image/png"
+	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -485,5 +487,78 @@ func TestOversizedIconDownscaledOnWriteAndServe(t *testing.T) {
 	}
 	if rr.Body.Len() >= len(large)/4 {
 		t.Fatalf("expected served icon to be much smaller than %d bytes, got %d", len(large), rr.Body.Len())
+	}
+}
+
+func TestProductIconS3RoundTripAndDelete(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db := openHandlerTestDB(t)
+
+	var mu sync.Mutex
+	objects := map[string][]byte{}
+	s3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimPrefix(r.URL.Path, "/icons-bucket/")
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.Method {
+		case http.MethodPut:
+			b, _ := io.ReadAll(r.Body)
+			objects[key] = b
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			data, ok := objects[key]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(data)
+		case http.MethodDelete:
+			delete(objects, key)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer s3Srv.Close()
+
+	_ = db.Model(&store.SystemSettings{}).Where("id = ?", "default").Updates(map[string]any{
+		"storage_type":  "s3",
+		"s3_endpoint":   s3Srv.URL,
+		"s3_bucket":     "icons-bucket",
+		"s3_access_key": "ak",
+		"s3_secret_key": "sk",
+	}).Error
+
+	p := store.Product{ID: "prd_s3icon", Slug: "s3-icon", Name: "S3 Icon", Published: true}
+	if err := db.Create(&p).Error; err != nil {
+		t.Fatal(err)
+	}
+	want := makeTestPNG(t, 48, 48, color.RGBA{R: 12, G: 160, B: 90, A: 255})
+	iconPath, w, h, size, err := writeProductIcon(db, p.ID, "", "", true, want)
+	if err != nil {
+		t.Fatalf("writeProductIcon S3: %v", err)
+	}
+	if iconPath != "s3://uploads/prd_s3icon/icon.png" || w != 48 || h != 48 || size != int64(len(want)) {
+		t.Fatalf("unexpected writeProductIcon result: path=%q %dx%d size=%d", iconPath, w, h, size)
+	}
+
+	router := gin.New()
+	router.GET("/icon/products/:productID", ProductIcon(db))
+	rr := httptest.NewRecorder()
+	router.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/icon/products/"+p.ID, nil))
+	if rr.Code != http.StatusOK || !bytes.Equal(rr.Body.Bytes(), want) {
+		t.Fatalf("GET S3 icon failed: status=%d len=%d", rr.Code, rr.Body.Len())
+	}
+
+	p.IconPath = iconPath
+	if err := deleteProductCascade(db, p); err != nil {
+		t.Fatalf("deleteProductCascade: %v", err)
+	}
+	mu.Lock()
+	_, stillThere := objects["uploads/prd_s3icon/icon.png"]
+	mu.Unlock()
+	if stillThere {
+		t.Fatal("expected S3 icon object to be deleted with product")
 	}
 }

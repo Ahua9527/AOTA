@@ -1,0 +1,14 @@
+{
+  "name": "aota",
+  "private": true,
+  "description": "AOTA multi-platform OTA app distribution platform (root Cloudflare Workers deploy entry)",
+  "scripts": {
+    "build": "npm --prefix web/front ci && npm --prefix web/front run build && npm --prefix web/admin ci && npm --prefix web/admin run build && node deploy/cloudflare/scripts/prepare-assets.mjs",
+    "predeploy": "node deploy/cloudflare/scripts/ensure-assets.mjs && wrangler d1 migrations apply DB --remote",
+    "deploy": "wrangler deploy",
+    "test:cf": "node --test deploy/cloudflare/src/test/*.test.ts"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}

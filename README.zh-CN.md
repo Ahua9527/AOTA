@@ -71,7 +71,20 @@ aota release publish \
 
 ---
 
-## 快速部署服务端（Docker）
+## 快速部署服务端
+
+### Serverless 一键部署
+
+<p>
+  <a href="https://deploy.workers.cloudflare.com/?url=https://github.com/Ahua9527/AOTA"><img src="https://deploy.workers.cloudflare.com/button" alt="Deploy to Cloudflare" /></a>
+  &nbsp;
+  <a href="https://deploy.cloud.run?git_repo=https://github.com/Ahua9527/AOTA"><img src="https://deploy.cloud.run/button.svg" alt="Run on Google Cloud" /></a>
+</p>
+
+- **Cloudflare（优先推荐，免费额度 $0/月）**：基于根目录 [`wrangler.jsonc`](wrangler.jsonc) 与 [`package.json`](package.json) 自动创建 D1 与 R2、构建前端资源、执行迁移并部署，无需 GCP 账号且 $0 出站流量。
+- **Google Cloud Run（完整原生功能）**：基于根目录 [`Dockerfile`](Dockerfile) 与 [`app.json`](app.json) 构建部署（含 `zsign`、`apksigner`、桌面端图标提取、Apple API、MCP），直连 Cloudflare D1 与 R2；建议选择 Always Free 区域（`us-central1`、`us-east1` 或 `us-west1`）。
+
+### Docker（自托管）
 
 使用官方多架构镜像（`ghcr.io/ahua9527/aota`，支持 `linux/amd64` 与 `linux/arm64`），3 分钟即可完成自托管部署：
 
@@ -84,6 +97,7 @@ docker compose up -d
 ```
 
 - **完整部署文档**：[`docs/deployment.zh-CN.md`](docs/deployment.zh-CN.md)（单机极简 · 私有 S3 / Cloudflare R2 · 办公室局域网缓存 · 纯环境变量配置 · 升级流程）
+- **Serverless 部署文档（Cloudflare 优先 / Google Cloud Run）**：[`docs/serverless.zh-CN.md`](docs/serverless.zh-CN.md)（纯 Cloudflare Workers + D1 + R2 免费额度 · 独立 Cloud Run + D1/R2）
 - **部署模板**：[`docker-compose.yml`](docker-compose.yml)（内置 `--profile cache` 办公室缓存节点）· [`.env.example`](.env.example) · [`docs/shared-lan-cache.zh-CN.md`](docs/shared-lan-cache.zh-CN.md)
 
 ---

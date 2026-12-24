@@ -113,3 +113,128 @@ func TestLoadRejectsInvalidPureEnvValuesAndDefaultsTrustedProxiesEmpty(t *testin
 		t.Fatal("accepted invalid CIDR in AOTA_OFFICE_NETWORKS")
 	}
 }
+
+func TestLoadSupportsServerlessCloudflareD1AndCloudRunEnv(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("AOTA_ADMIN_TOKEN", "prod-admin-secret-token")
+	t.Setenv("PORT", "9090")
+	t.Setenv("AOTA_SERVERLESS", "true")
+	t.Setenv("AOTA_AUTO_MIGRATE", "false")
+	t.Setenv("AOTA_DB_DRIVER", "d1")
+	t.Setenv("AOTA_D1_ACCOUNT_ID", "acct-1")
+	t.Setenv("AOTA_D1_DATABASE_ID", "db-1")
+	t.Setenv("AOTA_D1_API_TOKEN", "tok-1")
+	t.Setenv("AOTA_STORAGE_TYPE", "s3")
+	t.Setenv("AOTA_S3_ENDPOINT", "https://acct.r2.cloudflarestorage.com")
+	t.Setenv("AOTA_S3_BUCKET", "aota")
+	t.Setenv("AOTA_S3_ACCESS_KEY", "ak")
+	t.Setenv("AOTA_S3_SECRET_KEY", "sk")
+	t.Setenv("AOTA_SERVERLESS_SECRET", "serverless-secret-12345")
+	t.Setenv("AOTA_GCP_CLOUD_TASKS_QUEUE", "projects/p1/locations/us-central1/queues/aota")
+	t.Setenv("AOTA_GCP_CLOUD_TASKS_TARGET_ORIGIN", "https://aota.run.app")
+
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("serverless direct D1 config failed: %v", err)
+	}
+	if cfg.Server.Port != "9090" {
+		t.Fatalf("Port = %q, want 9090 from PORT fallback", cfg.Server.Port)
+	}
+	if !cfg.Server.Serverless || cfg.ShouldAutoMigrate() || cfg.ReadCacheTTL() != 0 {
+		t.Fatalf("unexpected serverless defaults: serverless=%v autoMigrate=%v ttl=%v", cfg.Server.Serverless, cfg.ShouldAutoMigrate(), cfg.ReadCacheTTL())
+	}
+	if cfg.Server.Database.Driver != "d1" || cfg.Server.Database.D1AccountID != "acct-1" || cfg.Server.Database.D1DatabaseID != "db-1" {
+		t.Fatalf("unexpected D1 config: %+v", cfg.Server.Database)
+	}
+	if cfg.Server.Storage.Type != "s3" || cfg.Server.Storage.S3Bucket != "aota" {
+		t.Fatalf("unexpected storage bootstrap: %+v", cfg.Server.Storage)
+	}
+
+	// AOTA_PORT wins over PORT, and explicit read cache TTL overrides serverless default.
+	t.Setenv("AOTA_PORT", "8080")
+	t.Setenv("AOTA_READ_CACHE_TTL_SECONDS", "15")
+	cfg2, err := Load("")
+	if err != nil {
+		t.Fatalf("override config failed: %v", err)
+	}
+	if cfg2.Server.Port != "8080" || cfg2.ReadCacheTTL().Seconds() != 15 {
+		t.Fatalf("got port=%q ttl=%v, want 8080 / 15s", cfg2.Server.Port, cfg2.ReadCacheTTL())
+	}
+}
+
+func TestLoadRejectsInvalidServerlessConfiguration(t *testing.T) {
+	baseEnv := func(t *testing.T) {
+		t.Helper()
+		t.Chdir(t.TempDir())
+		t.Setenv("AOTA_ADMIN_TOKEN", "prod-admin-secret-token")
+		t.Setenv("AOTA_DB_DRIVER", "")
+		t.Setenv("AOTA_D1_ACCOUNT_ID", "")
+		t.Setenv("AOTA_D1_DATABASE_ID", "")
+		t.Setenv("AOTA_D1_API_TOKEN", "")
+		t.Setenv("AOTA_SERVERLESS_SECRET", "")
+		t.Setenv("AOTA_GCP_CLOUD_TASKS_QUEUE", "")
+		t.Setenv("AOTA_GCP_CLOUD_TASKS_TARGET_ORIGIN", "")
+		t.Setenv("AOTA_TASK_DISPATCH_URL", "")
+		t.Setenv("AOTA_STORAGE_TYPE", "")
+	}
+
+	t.Run("bad db driver", func(t *testing.T) {
+		baseEnv(t)
+		t.Setenv("AOTA_DB_DRIVER", "postgres")
+		if _, err := Load(""); err == nil {
+			t.Fatal("accepted unsupported driver")
+		}
+	})
+	t.Run("d1 missing creds", func(t *testing.T) {
+		baseEnv(t)
+		t.Setenv("AOTA_DB_DRIVER", "d1")
+		if _, err := Load(""); err == nil {
+			t.Fatal("accepted d1 without credentials")
+		}
+	})
+	t.Run("short serverless secret", func(t *testing.T) {
+		baseEnv(t)
+		t.Setenv("AOTA_SERVERLESS_SECRET", "short")
+		if _, err := Load(""); err == nil {
+			t.Fatal("accepted short serverless secret")
+		}
+	})
+	t.Run("placeholder serverless secret", func(t *testing.T) {
+		baseEnv(t)
+		t.Setenv("AOTA_SERVERLESS_SECRET", "change-me")
+		if _, err := Load(""); err == nil {
+			t.Fatal("accepted placeholder serverless secret")
+		}
+	})
+	t.Run("invalid cloud tasks queue", func(t *testing.T) {
+		baseEnv(t)
+		t.Setenv("AOTA_SERVERLESS_SECRET", "serverless-secret-12345")
+		t.Setenv("AOTA_GCP_CLOUD_TASKS_QUEUE", "bad-queue-name")
+		t.Setenv("AOTA_GCP_CLOUD_TASKS_TARGET_ORIGIN", "https://aota.run.app")
+		if _, err := Load(""); err == nil {
+			t.Fatal("accepted invalid cloud tasks queue")
+		}
+	})
+	t.Run("cloud tasks missing secret", func(t *testing.T) {
+		baseEnv(t)
+		t.Setenv("AOTA_GCP_CLOUD_TASKS_QUEUE", "projects/p/locations/us-central1/queues/q")
+		t.Setenv("AOTA_GCP_CLOUD_TASKS_TARGET_ORIGIN", "https://aota.run.app")
+		if _, err := Load(""); err == nil {
+			t.Fatal("accepted cloud tasks without serverless secret")
+		}
+	})
+	t.Run("invalid storage type", func(t *testing.T) {
+		baseEnv(t)
+		t.Setenv("AOTA_STORAGE_TYPE", "gcs")
+		if _, err := Load(""); err == nil {
+			t.Fatal("accepted invalid storage type")
+		}
+	})
+	t.Run("invalid task dispatch url", func(t *testing.T) {
+		baseEnv(t)
+		t.Setenv("AOTA_TASK_DISPATCH_URL", "ftp://example.com/dispatch")
+		if _, err := Load(""); err == nil {
+			t.Fatal("accepted invalid task dispatch url")
+		}
+	})
+}

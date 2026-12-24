@@ -153,11 +153,12 @@ func listsUDIDs(provisioned string, udids []string) bool {
 	return true
 }
 
-// resignForNewDevices re-signs, in the background, the releases
-// releasesMissingDevices finds for devices just registered with Apple, so
-// their testers can install without a new upload. Builds in S3 go to the
-// office cache when there is one (see queueLANResign). It returns how many
-// releases it queued; each result is recorded as a resign or resign_failed event.
+// resignForNewDevices re-signs, in the background (or via durable ResignJob
+// rows in serverless mode), the releases releasesMissingDevices finds for
+// devices just registered with Apple, so their testers can install without a
+// new upload. Builds in S3 go to the office cache when there is one (see
+// queueLANResign). It returns how many releases it queued; each result is
+// recorded as a resign or resign_failed event.
 func resignForNewDevices(db *gorm.DB, cfg *config.Config, devices []store.IOSDevice) int {
 	if len(devices) == 0 {
 		return 0
@@ -182,6 +183,19 @@ func resignForNewDevices(db *gorm.DB, cfg *config.Config, devices []store.IOSDev
 	// Builds in S3 go to the office cache when there is one; the rest are re-signed here.
 	toCache := func(r store.Release) bool {
 		return cfg.Server.LANCache.Origin != "" && strings.HasPrefix(r.StoragePath, "s3://")
+	}
+	if cfg.Server.Serverless {
+		for _, rel := range rels {
+			if toCache(rel) {
+				addResignNotifyDevices(rel.ID, devices)
+				queueLANResign(db, cfg, rel)
+				continue
+			}
+			if _, err := enqueueServerlessResignJob(db, cfg, rel, devices); err != nil {
+				log.Printf("[resign] enqueue serverless job for %s: %v", rel.ID, err)
+			}
+		}
+		return len(rels)
 	}
 	for _, rel := range rels {
 		addResignNotifyDevices(rel.ID, devices)
@@ -231,6 +245,7 @@ type ManualResignResult struct {
 	Status    string `json:"status"`
 	Via       string `json:"via"`
 	SHA256    string `json:"sha256"`
+	JobID     string `json:"job_id,omitempty"`
 }
 
 type manualResignError struct {
@@ -283,6 +298,14 @@ func triggerManualIOSResign(db *gorm.DB, cfg *config.Config, rel store.Release, 
 		return res, nil
 	}
 	res.Via = "server"
+	if cfg.Server.Serverless {
+		jobID, err := enqueueServerlessResignJob(db, cfg, rel, nil)
+		if err != nil {
+			return ManualResignResult{}, &manualResignError{Status: http.StatusInternalServerError, Code: "RESIGN_FAILED", Message: err.Error()}
+		}
+		res.JobID = jobID
+		return res, nil
+	}
 	go resignOnServer(db, cfg, rel)
 	return res, nil
 }
@@ -384,7 +407,11 @@ func recordResign(db *gorm.DB, cfg *config.Config, rel store.Release, err error)
 	}
 	_ = db.Create(&ev).Error
 	if err == nil && len(devs) > 0 {
-		go notifyDevicesReadyAfterResign(db, cfg, rel, devs)
+		if cfg != nil && cfg.Server.Serverless {
+			notifyDevicesReadyAfterResign(db, cfg, rel, devs)
+		} else {
+			go notifyDevicesReadyAfterResign(db, cfg, rel, devs)
+		}
 	}
 }
 

@@ -71,7 +71,20 @@ The same field can be set per artifact with `sparkle_ed_signature` in a publish 
 
 ---
 
-## Deploy AOTA Server (Docker)
+## Deploy AOTA Server
+
+### One-Click Serverless Deploy
+
+<p>
+  <a href="https://deploy.workers.cloudflare.com/?url=https://github.com/Ahua9527/AOTA"><img src="https://deploy.workers.cloudflare.com/button" alt="Deploy to Cloudflare" /></a>
+  &nbsp;
+  <a href="https://deploy.cloud.run?git_repo=https://github.com/Ahua9527/AOTA"><img src="https://deploy.cloud.run/button.svg" alt="Run on Google Cloud" /></a>
+</p>
+
+- **Cloudflare (Primary, $0/mo Free Tier)**: Provisions Workers + Static Assets + D1 + R2 and runs schema migrations via root [`wrangler.jsonc`](wrangler.jsonc) and [`package.json`](package.json). Zero GCP account needed, $0 egress.
+- **Google Cloud Run (Full Native Features)**: Builds the root [`Dockerfile`](Dockerfile) with [`app.json`](app.json) (`zsign`, `apksigner`, desktop icon extraction, Apple API, MCP) backed by Cloudflare D1 & R2. Choose an Always Free region (`us-central1`, `us-east1`, or `us-west1`).
+
+### Docker (Self-Hosted)
 
 Deploy the multi-arch server image (`ghcr.io/ahua9527/aota`, `linux/amd64` & `linux/arm64`) with zero external dependencies in under 3 minutes:
 
@@ -84,6 +97,7 @@ docker compose up -d
 ```
 
 - **Full Deployment Guide**: [`docs/deployment.md`](docs/deployment.md) (Single Container · Private S3 / Cloudflare R2 · Office LAN Cache · Pure-Env Reference · Upgrading)
+- **Serverless Guide (Cloudflare-First / Google Cloud Run)**: [`docs/serverless.md`](docs/serverless.md) (Pure Cloudflare Workers + D1 + R2 Free Tier · Standalone Cloud Run + D1/R2)
 - **Templates**: [`docker-compose.yml`](docker-compose.yml) (includes `--profile cache` for office LAN acceleration) · [`.env.example`](.env.example)
 
 ---

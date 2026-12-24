@@ -1,0 +1,85 @@
+# Google Cloud Run manifest tuned for the Always Free tier:
+# - Region: us-central1 (or us-east1 / us-west1)
+# - Scale-to-zero (minScale: 0), capped concurrency & maxScale: 2
+# - Request-based CPU allocation (cpu-throttling: true)
+#
+# Replace <PROJECT_ID>, <REGION>, <IMAGE_TAG>, and secret references before applying:
+#   gcloud run services replace deploy/gcp/service.yaml --region=us-central1
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: aota-compute
+  labels:
+    cloud.googleapis.com/location: us-central1
+  annotations:
+    run.googleapis.com/ingress: all
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "0"
+        autoscaling.knative.dev/maxScale: "2"
+        run.googleapis.com/cpu-throttling: "true"
+        run.googleapis.com/startup-cpu-boost: "true"
+    spec:
+      containerConcurrency: 20
+      timeoutSeconds: 900
+      containers:
+        - image: ghcr.io/ahua9527/aota:latest
+          ports:
+            - name: http1
+              containerPort: 8000
+          resources:
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: 8000
+            initialDelaySeconds: 1
+            periodSeconds: 5
+            failureThreshold: 12
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8000
+            periodSeconds: 30
+          env:
+            - name: AOTA_SERVERLESS
+              value: "true"
+            - name: AOTA_AUTO_MIGRATE
+              value: "false"
+            - name: AOTA_READ_CACHE_TTL_SECONDS
+              value: "0"
+            - name: AOTA_DB_DRIVER
+              value: "d1"
+            - name: AOTA_D1_ACCOUNT_ID
+              value: "<CLOUDFLARE_ACCOUNT_ID>"
+            - name: AOTA_D1_DATABASE_ID
+              value: "<CLOUDFLARE_D1_DATABASE_ID>"
+            - name: AOTA_PRIMARY_DOMAIN
+              value: "https://ota.example.com"
+            - name: AOTA_ORGANIZATION
+              value: "AOTA Distribution"
+            - name: AOTA_MCP_ENABLED
+              value: "true"
+            - name: AOTA_PRIVATE_S3
+              value: "true"
+            - name: AOTA_S3_REGION
+              value: "auto"
+            - name: AOTA_STORAGE_TYPE
+              value: "s3"
+            - name: AOTA_S3_ENDPOINT
+              value: "https://<ACCOUNT_ID>.r2.cloudflarestorage.com"
+            - name: AOTA_S3_BUCKET
+              value: "aota-releases"
+            - name: AOTA_TRUSTED_PROXIES
+              value: "0.0.0.0/0,::/0"
+            # Mount these from Google Secret Manager (recommended) or pass via deploy.sh:
+            # - AOTA_ADMIN_TOKEN
+            # - AOTA_SECRET_KEY
+            # - AOTA_D1_API_TOKEN
+            # - AOTA_SERVERLESS_SECRET
+            # - AOTA_S3_ACCESS_KEY
+            # - AOTA_S3_SECRET_KEY

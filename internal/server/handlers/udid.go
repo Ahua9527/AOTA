@@ -621,7 +621,11 @@ func UDIDCallback(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 				})
 			}
 			if pending != nil {
-				go notifyPendingDevice(db, cfg, reg.VariantID, *pending)
+				if cfg != nil && cfg.Server.Serverless {
+					notifyPendingDevice(db, cfg, reg.VariantID, *pending)
+				} else {
+					go notifyPendingDevice(db, cfg, reg.VariantID, *pending)
+				}
 			}
 		}
 		primary := resolvePublicDomains(c, qdb, cfg).Primary

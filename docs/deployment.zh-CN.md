@@ -4,13 +4,16 @@ AOTA 提供开箱即用的多架构 Docker 镜像（`ghcr.io/ahua9527/aota`，�
 
 ---
 
-## 三种部署模式总览
+## 部署模式总览
 
 | 模式 | 适用场景 | 组件构成 | 存储方式 |
 | :--- | :--- | :--- | :--- |
 | **1. 单容器极简版** | 小团队、3 分钟快速自托管 | 1 个容器（`aota`）+ HTTPS 反向代理 | 本地 Docker 卷 |
 | **2. 云端对象存储版** | 正式生产环境、低带宽 VPS | 轻量公网 VPS（`aota`）+ 私有 S3 / Cloudflare R2 | 私有 S3 / R2 + 定时 SQLite 备份 |
 | **3. 办公网加速版** | 高频内测、大体积移动端/桌面端安装包 | 公网 VPS（`aota`）+ S3 / R2 + 办公室缓存机（`aota-cache`） | S3 / R2 + 办公室本地高速缓存 |
+| **4. Serverless 版（Cloudflare 优先）** | 零闲置成本、全球边缘分发 | Cloudflare Workers + D1 + R2（可选 Google Cloud Run 按需计算） | D1 + R2（$0 流量费） |
+
+完整的 Serverless 部署方案（纯 Cloudflare Serverless 模式、独立 Google Cloud Run + Cloudflare D1/R2 模式）请参阅 [`docs/serverless.zh-CN.md`](serverless.zh-CN.md)。
 
 ---
 

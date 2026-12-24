@@ -260,7 +260,11 @@ func CompleteDirectUpload(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			return
 		}
 		s.Status = directProcessing
-		go func() { directUploadQueue <- s.ID }()
+		if cfg.Server.Serverless {
+			dispatchServerlessJob(c.Request.Context(), cfg, "upload", s.ID)
+		} else {
+			go func() { directUploadQueue <- s.ID }()
+		}
 		okJSON(c, http.StatusAccepted, directUploadView(c, db, cfg, s))
 	}
 }

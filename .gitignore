@@ -44,6 +44,7 @@ config.json
 .env
 .env.local
 .env.*.local
+deploy/cloudflare/wrangler.toml
 
 # Docker artifacts
 *.tar

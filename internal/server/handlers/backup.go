@@ -3,6 +3,7 @@ package handlers
 import (
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log"
@@ -24,6 +25,7 @@ import (
 const (
 	backupKeyPrefix     = "backups/aota-"
 	backupKeySuffix     = ".db.gz"
+	backupJSONSuffix    = ".json.gz"
 	backupPollInterval  = 5 * time.Minute
 	backupRetryInterval = time.Hour
 	defaultBackupHours  = 24
@@ -111,9 +113,23 @@ func uploadBackup(ctx context.Context, db *gorm.DB, s store.SystemSettings) (bac
 		return backupResult{}, err
 	}
 	defer os.RemoveAll(dir)
-	archive := filepath.Join(dir, "aota.db.gz")
-	if err := snapshotDatabase(db, filepath.Join(dir, "aota.db"), archive); err != nil {
-		return backupResult{}, err
+	now := time.Now().UTC()
+	isRemote := store.IsRemoteDB(db)
+	archiveName := "aota.db.gz"
+	suffix := backupKeySuffix
+	if isRemote {
+		archiveName = "aota.json.gz"
+		suffix = backupJSONSuffix
+	}
+	archive := filepath.Join(dir, archiveName)
+	if isRemote {
+		if err := snapshotLogicalJSON(db, archive); err != nil {
+			return backupResult{}, err
+		}
+	} else {
+		if err := snapshotDatabase(db, filepath.Join(dir, "aota.db"), archive); err != nil {
+			return backupResult{}, err
+		}
 	}
 	f, err := os.Open(archive)
 	if err != nil {
@@ -124,8 +140,7 @@ func uploadBackup(ctx context.Context, db *gorm.DB, s store.SystemSettings) (bac
 	if err != nil {
 		return backupResult{}, err
 	}
-	now := time.Now().UTC()
-	res := backupResult{Key: backupKeyPrefix + now.Format("20060102T150405Z") + backupKeySuffix, SizeBytes: info.Size(), CreatedAt: now}
+	res := backupResult{Key: backupKeyPrefix + now.Format("20060102T150405Z") + suffix, SizeBytes: info.Size(), CreatedAt: now}
 	client := s3client.NewClient(s.S3Endpoint, s.S3Bucket, s.S3AccessKey, s.S3SecretKey)
 	if err := client.Upload(ctx, res.Key, f, "application/gzip"); err != nil {
 		return backupResult{}, err
@@ -171,12 +186,123 @@ func snapshotDatabase(db *gorm.DB, dbPath, archive string) error {
 	return dst.Close()
 }
 
+// snapshotLogicalJSON exports all application tables from a remote database
+// (such as Cloudflare D1, where VACUUM INTO a local path is unsupported) into
+// a versioned gzipped JSON archive.
+func snapshotLogicalJSON(db *gorm.DB, archive string) error {
+	var (
+		products       []store.Product
+		variants       []store.Variant
+		apps           []store.App
+		releases       []store.Release
+		shareLinks     []store.ShareLink
+		serverKeys     []store.ServerKey
+		uploadReceipts []store.UploadReceipt
+		objectCleanups []store.ObjectCleanup
+		uploadSessions []store.UploadSession
+		resignJobs     []store.ResignJob
+		accessTokens   []store.AccessToken
+		tokenProducts  []store.AccessTokenProduct
+		events         []store.Event
+		devices        []store.IOSDevice
+		bindings       []store.DeviceAppBinding
+		settings       []store.SystemSettings
+		nonces         []store.UDIDNonce
+		devSessions    []store.DeviceSession
+		profiles       []store.ProvisioningProfile
+		signingPols    []store.SigningPolicy
+		signingSecrets []store.SigningSecret
+		prodWebhooks   []store.ProductWebhook
+		adminWebhooks  []store.AdminWebhook
+		detectedIssues []store.DetectedIssue
+	)
+	loads := []struct {
+		name string
+		dst  any
+	}{
+		{"products", &products},
+		{"variants", &variants},
+		{"apps", &apps},
+		{"releases", &releases},
+		{"share_links", &shareLinks},
+		{"server_keys", &serverKeys},
+		{"upload_receipts", &uploadReceipts},
+		{"object_cleanup_tasks", &objectCleanups},
+		{"upload_sessions", &uploadSessions},
+		{"resign_jobs", &resignJobs},
+		{"access_tokens", &accessTokens},
+		{"access_token_products", &tokenProducts},
+		{"events", &events},
+		{"ios_devices", &devices},
+		{"device_app_bindings", &bindings},
+		{"system_settings", &settings},
+		{"ud_id_nonces", &nonces},
+		{"device_sessions", &devSessions},
+		{"provisioning_profiles", &profiles},
+		{"signing_policies", &signingPols},
+		{"signing_secrets", &signingSecrets},
+		{"product_webhooks", &prodWebhooks},
+		{"admin_webhooks", &adminWebhooks},
+		{"detected_issues", &detectedIssues},
+	}
+	for _, load := range loads {
+		if err := db.Find(load.dst).Error; err != nil {
+			return errors.New("logical backup failed on " + load.name + ": " + err.Error())
+		}
+	}
+	payload := map[string]any{
+		"version":     1,
+		"exported_at": time.Now().UTC().Format(time.RFC3339),
+		"tables": map[string]any{
+			"products":              products,
+			"variants":              variants,
+			"apps":                  apps,
+			"releases":              releases,
+			"share_links":           shareLinks,
+			"server_keys":           serverKeys,
+			"upload_receipts":       uploadReceipts,
+			"object_cleanup_tasks":  objectCleanups,
+			"upload_sessions":       uploadSessions,
+			"resign_jobs":           resignJobs,
+			"access_tokens":         accessTokens,
+			"access_token_products": tokenProducts,
+			"events":                events,
+			"ios_devices":           devices,
+			"device_app_bindings":   bindings,
+			"system_settings":       settings,
+			"ud_id_nonces":          nonces,
+			"device_sessions":       devSessions,
+			"provisioning_profiles": profiles,
+			"signing_policies":      signingPols,
+			"signing_secrets":       signingSecrets,
+			"product_webhooks":      prodWebhooks,
+			"admin_webhooks":        adminWebhooks,
+			"detected_issues":       detectedIssues,
+		},
+	}
+	dst, err := os.Create(archive)
+	if err != nil {
+		return err
+	}
+	zw := gzip.NewWriter(dst)
+	if err := json.NewEncoder(zw).Encode(payload); err != nil {
+		zw.Close()
+		dst.Close()
+		return err
+	}
+	if err := zw.Close(); err != nil {
+		dst.Close()
+		return err
+	}
+	return dst.Close()
+}
+
 // backupKeysToDelete returns the backup keys beyond the newest keep. Keys
 // embed a UTC timestamp, so they sort by age; other objects are ignored.
 func backupKeysToDelete(keys []string, keep int) []string {
 	var backups []string
 	for _, k := range keys {
-		if strings.HasPrefix(k, backupKeyPrefix) && strings.HasSuffix(k, backupKeySuffix) {
+		if strings.HasPrefix(k, backupKeyPrefix) && (strings.HasSuffix(k, backupKeySuffix) || strings.HasSuffix(k, backupJSONSuffix)) {
 			backups = append(backups, k)
 		}
 	}
