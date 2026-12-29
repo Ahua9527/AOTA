@@ -97,8 +97,8 @@ To discover new UDID submissions, poll `aota_list_events` with `type: "device.pe
 
 | Action | Tool | Notes |
 | :--- | :--- | :--- |
-| Find products | `aota_list_products` | Supports `q`, `published`, `limit`, `offset` |
-| Inspect product | `aota_inspect_product` | Returns variants, releases, download URLs, `sparkle_ed_signature`, and `lan_only` status |
+| Find products | `aota_list_products` | Supports `q`, `published`, `limit`, `offset`; includes `access_mode` and `sparkle_feed` summary |
+| Inspect product | `aota_inspect_product` | Returns `product.access_mode`, `sparkle_feed` status, variants, releases, download URLs, `sparkle_ed_signature`, and `lan_only` status |
 | Create product | `aota_create_product` | Creates unpublished product (`prd_...`) |
 | Update product | `aota_update_product` | Name, slug, description, `retain_releases` |
 | Ensure variant | `aota_ensure_variant` | Idempotently finds or creates platform/arch/installer variant (`var_...`) |
@@ -142,7 +142,7 @@ When the user asks to publish a brand-new product (e.g., *"Use AOTA to publish a
    ```sh
    aota release publish --product <slug> --product-name "<Product Name>" --version <ver> --create-missing --public --json <files...>
    ```
-4. Verify with `aota_inspect_product` (or `aota product get <slug> --json`) and return the install page URL (`<AOTA_SERVER>/products/<slug>`) plus uploaded release details.
+4. Verify with `aota_inspect_product` (or `aota product inspect <slug> --json` / `aota product get <slug> --json`) and return the install page URL (`<AOTA_SERVER>/products/<slug>`) plus uploaded release details.
 
 ### Workflow B: MCP + Build-Host Single Upload (Existing Product)
 1. Locate the product over MCP (`aota_list_products`, or `aota_create_product`).
@@ -165,11 +165,18 @@ When the user asks to publish a brand-new product (e.g., *"Use AOTA to publish a
    ```
 
 ### Workflow D: macOS Sparkle 2 Auto-Updates
-AOTA serves a standard Sparkle 2 Appcast for every **published, `public`** product that has at least one published `macos` variant:
+AOTA serves a standard Sparkle 2 Appcast **only when `published=true` AND `access_mode="public"`** and the product has at least one published `macos` variant:
 ```text
 <AOTA_SERVER>/sparkle/<product-slug>/appcast.xml
 ```
-Optional query parameters: `variant=<var_id>`, `arch=<arm64|x86_64|universal>`, `channel=<name>`, `limit=<1-100>` (default `20`). Password-protected and share-link-only products return `404` on the appcast endpoint. Releases that are still `lan_only: true` appear automatically once cloud storage sync finishes.
+Optional query parameters: `variant=<var_id>`, `arch=<arm64|x86_64|universal>`, `channel=<name>`, `limit=<1-100>` (default `20`). Releases that are still `lan_only: true` appear automatically once cloud storage sync finishes.
+
+**Access control & protected distribution (`access_mode: "password"` or `"link"`):**
+- Public `/sparkle/<product-slug>/appcast.xml` **intentionally returns HTTP `404` (`NOT_FOUND`)** whenever a product is unpublished (`published=false`), protected (`access_mode="password"` or `"link"`), or has no published `macos` variant, so protected artifacts and download URLs are never exposed publicly.
+- Do **not** assume a `404` from `appcast.xml` means the product does not exist, and do **not** poll `/sparkle/<slug>/appcast.xml` in CI for version planning or post-upload verification on protected products.
+- Instead, read `product.access_mode`, `sparkle_feed` (`status`: `"available" | "access_restricted" | "unpublished" | "no_macos_variant"`, `public_available`, `feed_url`, `reason`), existing macOS versions/builds, and stored `sparkle_ed_signature` values through authenticated metadata:
+  - **CLI**: `aota product inspect <slug> --json` (alias for `aota product get <slug> --json`) or `aota release list <slug> --platform macos --json`
+  - **MCP**: `aota_inspect_product` (and `aota_list_products` for summary visibility)
 
 **Signing boundary:** AOTA preserves macOS artifacts byte-for-byte — it does **not** perform macOS Apple Developer ID signing, notarization, or Sparkle private-key signing. It only inspects local stapled notarization tickets read-only and validates publisher-provided base64 64-byte Ed25519 signatures.
 
@@ -202,11 +209,12 @@ Optional query parameters: `variant=<var_id>`, `arch=<arm64|x86_64|universal>`, 
    - **Version & XML mapping:** `--build` must be a strictly increasing positive integer matching an integer `CFBundleVersion` (`sparkle:version`), while `--version` matches `CFBundleShortVersionString` (`sparkle:shortVersionString`). `.pkg` installers automatically emit the `<enclosure sparkle:installationType="package">` attribute, and `arch=arm64` variants emit the `<sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>` item element (Sparkle 2.9+).
    - Releases uploaded without a signature remain publishable (omitting `sparkle:edSignature`); backfill or fix a signature afterwards via `aota release update <rel_id> --sparkle-ed-signature "$ED_SIG" --json` or MCP `aota_update_release`.
 4. **Verify**:
-   - Immediately check the stored `sparkle_ed_signature` via `aota_inspect_product` (works even while `lan_only: true`).
-   - Once `lan_only` clears, verify the live feed:
+   - Always check the stored release version, build, `sparkle_ed_signature`, `product.access_mode`, and `sparkle_feed` via `aota_inspect_product`, `aota product inspect <product-slug> --json`, or `aota release list <product-slug> --platform macos --json` (works for both public and protected products, and even while `lan_only: true`).
+   - Only when `sparkle_feed.public_available` is `true` (i.e. `published=true` and `access_mode="public"`) and `lan_only` has cleared, verify the live public feed:
      ```sh
      curl -fsS "<AOTA_SERVER>/sparkle/<product-slug>/appcast.xml"
      ```
+   - When `sparkle_feed.status` is `"access_restricted"`, expect `/sparkle/<product-slug>/appcast.xml` to return `404` and rely on the authenticated CLI/MCP inspection above for CI verification and next-build version planning.
 
 ## 5. Irreducible Operational Rules
 

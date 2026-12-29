@@ -37,11 +37,88 @@ func (a *App) confirmDelete(args []string, name, usage string, del func(*client.
 	return a.emit(map[string]any{"deleted": pos[0]}, "Deleted %s %s\n", name, pos[0])
 }
 
+func normalizeAccessMode(mode string) string {
+	mode = strings.TrimSpace(mode)
+	if mode == "" {
+		return "public"
+	}
+	return mode
+}
+
+func resolveSparkleFeed(p client.ProductSummary, variants []client.Variant, serverFeed *client.SparkleFeedStatus, serverBase string) client.SparkleFeedStatus {
+	base := strings.TrimRight(strings.TrimSpace(serverBase), "/")
+	if serverFeed != nil {
+		out := *serverFeed
+		if out.PublicAvailable && strings.HasPrefix(out.FeedURL, "/") && base != "" {
+			out.FeedURL = base + out.FeedURL
+		}
+		return out
+	}
+	mode := normalizeAccessMode(p.AccessMode)
+	key := p.Slug
+	if key == "" {
+		key = p.ID
+	}
+	feedPath := "/sparkle/" + key + "/appcast.xml"
+	var hasAnyMacOS, hasPublishedMacOS bool
+	for _, v := range variants {
+		if strings.EqualFold(v.Platform, "macos") {
+			hasAnyMacOS = true
+			if v.Published {
+				hasPublishedMacOS = true
+				break
+			}
+		}
+	}
+	if !hasAnyMacOS {
+		return client.SparkleFeedStatus{
+			PublicAvailable: false,
+			Status:          "no_macos_variant",
+			Reason:          "Product has no macOS variant; Sparkle appcast is only generated for macOS variants.",
+		}
+	}
+	if !p.Published {
+		reason := fmt.Sprintf("Product is unpublished; public Sparkle appcast (%s) returns 404 until the product is published. Use authenticated CLI (`aota product inspect --json` / `aota release list --json`) or MCP (`aota_inspect_product`) to inspect release versions, builds, and Sparkle EdDSA signatures.", feedPath)
+		if mode != "public" {
+			reason = fmt.Sprintf("Product is unpublished and access_mode is %q; public Sparkle appcast (%s) returns 404 until the product is published with access_mode \"public\". Use authenticated CLI (`aota product inspect --json` / `aota release list --json`) or MCP (`aota_inspect_product`) to inspect release versions, builds, and Sparkle EdDSA signatures.", mode, feedPath)
+		}
+		return client.SparkleFeedStatus{
+			PublicAvailable: false,
+			Status:          "unpublished",
+			Reason:          reason,
+		}
+	}
+	if mode != "public" {
+		return client.SparkleFeedStatus{
+			PublicAvailable: false,
+			Status:          "access_restricted",
+			Reason:          fmt.Sprintf("Public Sparkle appcast (%s) returns 404 while access_mode is %q so protected artifacts and metadata are never exposed publicly. Use authenticated CLI (`aota product inspect --json` / `aota release list --json`) or MCP (`aota_inspect_product`) to inspect macOS versions, builds, and Sparkle EdDSA signatures.", feedPath, mode),
+		}
+	}
+	if !hasPublishedMacOS {
+		return client.SparkleFeedStatus{
+			PublicAvailable: false,
+			Status:          "no_macos_variant",
+			Reason:          fmt.Sprintf("No published macOS variant; public Sparkle appcast (%s) returns 404 until a macOS variant is published.", feedPath),
+		}
+	}
+	feedURL := feedPath
+	if base != "" {
+		feedURL = base + feedPath
+	}
+	return client.SparkleFeedStatus{
+		PublicAvailable: true,
+		Status:          "available",
+		FeedURL:         feedURL,
+	}
+}
+
 func (a *App) runProduct(ctx context.Context, args []string) error {
-	return a.dispatch(args, "product", "aota product <list|get|create|update|icon|publish|unpublish|delete> [flags]", map[string]func([]string) error{
+	return a.dispatch(args, "product", "aota product <list|get|inspect|create|update|icon|publish|unpublish|delete> [flags]", map[string]func([]string) error{
 		"list":      func(r []string) error { return a.runProductList(ctx, r) },
 		"ls":        func(r []string) error { return a.runProductList(ctx, r) },
 		"get":       func(r []string) error { return a.runProductGet(ctx, r) },
+		"inspect":   func(r []string) error { return a.runProductGet(ctx, r) },
 		"show":      func(r []string) error { return a.runProductGet(ctx, r) },
 		"create":    func(r []string) error { return a.runProductCreate(ctx, r) },
 		"update":    func(r []string) error { return a.runProductUpdate(ctx, r) },
@@ -67,7 +144,7 @@ func (a *App) runProductList(ctx context.Context, args []string) error {
 	if _, err := parseFlagsInterspersed(fs, args); err != nil {
 		return err
 	}
-	c, _, err := a.newClient(true)
+	c, res, err := a.newClient(true)
 	if err != nil {
 		return err
 	}
@@ -75,20 +152,26 @@ func (a *App) runProductList(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	base := strings.TrimRight(strings.TrimSpace(res.Server), "/")
 	rows := make([][]any, 0, len(data.Items))
-	for _, p := range data.Items {
+	for i := range data.Items {
+		data.Items[i].AccessMode = normalizeAccessMode(data.Items[i].AccessMode)
+		if sf := data.Items[i].SparkleFeed; sf != nil && sf.PublicAvailable && strings.HasPrefix(sf.FeedURL, "/") && base != "" {
+			sf.FeedURL = base + sf.FeedURL
+		}
+		p := data.Items[i]
 		latest := valueOrDash(p.LatestVersion)
 		if p.LatestVersion != "" && p.LatestBuild > 0 {
 			latest = fmt.Sprintf("%s (%d)", p.LatestVersion, p.LatestBuild)
 		}
-		rows = append(rows, []any{p.ID, p.Slug, p.Name, p.Published, valueOrDash(strings.Join(p.Platforms, ",")), latest, p.Downloads})
+		rows = append(rows, []any{p.ID, p.Slug, p.Name, p.Published, p.AccessMode, valueOrDash(strings.Join(p.Platforms, ",")), latest, p.Downloads})
 	}
-	return a.emitTable(data, "No products found.", "ID\tSLUG\tNAME\tPUBLISHED\tPLATFORMS\tLATEST\tDOWNLOADS", rows, "%s\t%s\t%s\t%v\t%s\t%s\t%d")
+	return a.emitTable(data, "No products found.", "ID\tSLUG\tNAME\tPUBLISHED\tACCESS\tPLATFORMS\tLATEST\tDOWNLOADS", rows, "%s\t%s\t%s\t%v\t%s\t%s\t%s\t%d")
 }
 
 func (a *App) runProductGet(ctx context.Context, args []string) error {
 	if a.Global.Help {
-		fmt.Fprintln(a.Stdout, "Usage: aota product get <id|slug>")
+		fmt.Fprintln(a.Stdout, "Usage: aota product get <id|slug> (aliases: inspect, show)")
 		return nil
 	}
 	pos, err := parseFlagsInterspersed(flag.NewFlagSet("product get", flag.ContinueOnError), args)
@@ -106,13 +189,28 @@ func (a *App) runProductGet(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	detail.Product.AccessMode = normalizeAccessMode(detail.Product.AccessMode)
+	sparkleFeed := resolveSparkleFeed(detail.Product, detail.Variants, detail.SparkleFeed, res.Server)
 	pageURL := res.Server + "/products/" + detail.Product.Slug
 	if a.Global.JSON {
-		a.writeJSON(map[string]any{"product": detail.Product, "variants": detail.Variants, "page_url": pageURL})
+		a.writeJSON(map[string]any{
+			"product":      detail.Product,
+			"variants":     detail.Variants,
+			"page_url":     pageURL,
+			"sparkle_feed": sparkleFeed,
+		})
 		return nil
 	}
 	p := detail.Product
-	fmt.Fprintf(a.Stdout, "%s (%s)\nID:        %s\nPublished: %v\nPage URL:  %s\n", p.Name, p.Slug, p.ID, p.Published, pageURL)
+	fmt.Fprintf(a.Stdout, "%s (%s)\nID:        %s\nPublished: %v\nAccess:    %s\nPage URL:  %s\n", p.Name, p.Slug, p.ID, p.Published, p.AccessMode, pageURL)
+	if sparkleFeed.PublicAvailable {
+		fmt.Fprintf(a.Stdout, "Sparkle:   available (%s)\n", sparkleFeed.FeedURL)
+	} else {
+		fmt.Fprintf(a.Stdout, "Sparkle:   %s (public appcast unavailable)\n", sparkleFeed.Status)
+		if sparkleFeed.Reason != "" {
+			fmt.Fprintf(a.Stdout, "Note:      %s\n", sparkleFeed.Reason)
+		}
+	}
 	if p.Description != "" {
 		fmt.Fprintf(a.Stdout, "Desc:      %s\n", p.Description)
 	}

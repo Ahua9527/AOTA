@@ -753,3 +753,167 @@ func TestAuthLoginTokenFileAndDoctorDiagnostics(t *testing.T) {
 		}
 	}
 }
+
+func TestCLIProductInspectSparkleFeedVisibility(t *testing.T) {
+	ts, workDir, db := startTestAOTAServerDB(t)
+	t.Setenv("AOTA_SERVER", ts.URL)
+	t.Setenv("AOTA_TOKEN", "test-admin-token")
+	t.Setenv("AOTA_CONFIG", filepath.Join(workDir, "cli-config.json"))
+
+	sig := "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+	products := []store.Product{
+		{ID: "prd_avail", Slug: "mac-avail", Name: "Mac Avail", Published: true, AccessMode: "public"},
+		{ID: "prd_pw", Slug: "mac-pw", Name: "Mac Protected", Published: true, AccessMode: "password", PasswordHash: "pbkdf2-sha256$600000$s$h"},
+		{ID: "prd_link", Slug: "mac-link", Name: "Mac Link", Published: true, AccessMode: "link"},
+		{ID: "prd_unpub", Slug: "mac-unpub", Name: "Mac Draft", Published: false, AccessMode: "public"},
+		{ID: "prd_nomac", Slug: "ios-only", Name: "iOS Only", Published: true, AccessMode: "public"},
+	}
+	for i := range products {
+		wantPublished := products[i].Published
+		if err := db.Create(&products[i]).Error; err != nil {
+			t.Fatal(err)
+		}
+		if !wantPublished {
+			if err := db.Model(&products[i]).Update("published", false).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	variants := []store.Variant{
+		{ID: "var_avail", ProductID: "prd_avail", Platform: "macos", Arch: "arm64", InstallerType: "dmg", Published: true},
+		{ID: "var_pw", ProductID: "prd_pw", Platform: "macos", Arch: "arm64", InstallerType: "dmg", Published: true},
+		{ID: "var_link", ProductID: "prd_link", Platform: "macos", Arch: "arm64", InstallerType: "dmg", Published: true},
+		{ID: "var_unpub", ProductID: "prd_unpub", Platform: "macos", Arch: "arm64", InstallerType: "dmg", Published: true},
+		{ID: "var_nomac", ProductID: "prd_nomac", Platform: "ios", Arch: "arm64", InstallerType: "ipa", Published: true},
+	}
+	for i := range variants {
+		if err := db.Create(&variants[i]).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Create(&store.Release{
+		ID:                 "rel_pw_mac",
+		VariantID:          "var_pw",
+		Version:            "2.1.0",
+		Build:              210,
+		SparkleEdSignature: sig,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		slug       string
+		accessMode string
+		available  bool
+		status     string
+		wantURL    string
+	}{
+		{"mac-avail", "public", true, "available", ts.URL + "/sparkle/mac-avail/appcast.xml"},
+		{"mac-pw", "password", false, "access_restricted", ""},
+		{"mac-link", "link", false, "access_restricted", ""},
+		{"mac-unpub", "public", false, "unpublished", ""},
+		{"ios-only", "public", false, "no_macos_variant", ""},
+	}
+
+	for _, tc := range cases {
+		// 1. JSON via `aota product inspect <slug> --json`
+		code, env, _, stderr := runCLI(t, "", "product", "inspect", tc.slug, "--json")
+		if code != client.ExitOK || env["ok"] != true {
+			t.Fatalf("product inspect %s --json failed: code=%d stderr=%s", tc.slug, code, stderr)
+		}
+		data := env["data"].(map[string]any)
+		prod := data["product"].(map[string]any)
+		if prod["access_mode"] != tc.accessMode {
+			t.Errorf("%s JSON access_mode=%v, want %q", tc.slug, prod["access_mode"], tc.accessMode)
+		}
+		sf := data["sparkle_feed"].(map[string]any)
+		if sf["public_available"] != tc.available || sf["status"] != tc.status {
+			t.Errorf("%s JSON sparkle_feed=%v, want available=%v status=%q", tc.slug, sf, tc.available, tc.status)
+		}
+		if tc.wantURL != "" {
+			if sf["feed_url"] != tc.wantURL {
+				t.Errorf("%s JSON feed_url=%v, want %q", tc.slug, sf["feed_url"], tc.wantURL)
+			}
+		} else if _, hasURL := sf["feed_url"]; hasURL {
+			t.Errorf("%s JSON expected no feed_url, got %v", tc.slug, sf["feed_url"])
+		}
+
+		// 2. Human-readable text via `aota product inspect <slug>`
+		code, _, stdout, stderr := runCLI(t, "", "product", "inspect", tc.slug)
+		if code != client.ExitOK {
+			t.Fatalf("product inspect %s text failed: code=%d stderr=%s", tc.slug, code, stderr)
+		}
+		if !strings.Contains(stdout, "Access:    "+tc.accessMode) {
+			t.Errorf("%s text missing Access line:\n%s", tc.slug, stdout)
+		}
+		if tc.available {
+			if !strings.Contains(stdout, "Sparkle:   available ("+tc.wantURL+")") {
+				t.Errorf("%s text missing available Sparkle URL:\n%s", tc.slug, stdout)
+			}
+		} else {
+			if !strings.Contains(stdout, "Sparkle:   "+tc.status) {
+				t.Errorf("%s text missing Sparkle status %q:\n%s", tc.slug, tc.status, stdout)
+			}
+			if tc.status == "access_restricted" && !strings.Contains(stdout, "aota product inspect --json") {
+				t.Errorf("%s text missing authenticated CLI guidance:\n%s", tc.slug, stdout)
+			}
+		}
+	}
+
+	// 3. `aota release list mac-pw --platform macos --json` surfaces access_mode, sparkle_feed, and sparkle_ed_signature
+	code, env, _, stderr := runCLI(t, "", "release", "list", "mac-pw", "--platform", "macos", "--json")
+	if code != client.ExitOK || env["ok"] != true {
+		t.Fatalf("release list mac-pw failed: code=%d stderr=%s", code, stderr)
+	}
+	relData := env["data"].(map[string]any)
+	if relData["product"].(map[string]any)["access_mode"] != "password" {
+		t.Fatalf("release list product access_mode=%v, want password", relData["product"])
+	}
+	if relData["sparkle_feed"].(map[string]any)["status"] != "access_restricted" {
+		t.Fatalf("release list sparkle_feed=%v, want access_restricted", relData["sparkle_feed"])
+	}
+	items := relData["items"].([]any)
+	if len(items) != 1 || items[0].(map[string]any)["sparkle_ed_signature"] != sig {
+		t.Fatalf("release list missing sparkle_ed_signature: %v", items)
+	}
+
+	// 4. Confirm public appcast returns 404 for password and link products
+	for _, slug := range []string{"mac-pw", "mac-link", "mac-unpub"} {
+		resp, err := http.Get(ts.URL + "/sparkle/" + slug + "/appcast.xml?arch=arm64&limit=100")
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("GET /sparkle/%s/appcast.xml got %d, want 404", slug, resp.StatusCode)
+		}
+	}
+
+	// 5. Fallback when an older server omits sparkle_feed in GET /admin/api/products/:id
+	legacySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok": true,
+			"data": map[string]any{
+				"product": map[string]any{
+					"id":          "prd_legacy",
+					"slug":        "legacy-mac",
+					"name":        "Legacy Mac",
+					"published":   true,
+					"access_mode": "password",
+				},
+				"variants": []map[string]any{
+					{"id": "var_legacy_mac", "platform": "macos", "arch": "arm64", "published": true},
+				},
+			},
+		})
+	}))
+	t.Cleanup(legacySrv.Close)
+	code, env, _, stderr = runCLI(t, "", "product", "inspect", "legacy-mac", "--server", legacySrv.URL, "--token", "tok", "--json")
+	if code != client.ExitOK || env["ok"] != true {
+		t.Fatalf("legacy fallback inspect failed: code=%d stderr=%s", code, stderr)
+	}
+	legacyFeed := env["data"].(map[string]any)["sparkle_feed"].(map[string]any)
+	if legacyFeed["status"] != "access_restricted" || legacyFeed["public_available"] != false {
+		t.Fatalf("unexpected legacy fallback sparkle_feed: %v", legacyFeed)
+	}
+}

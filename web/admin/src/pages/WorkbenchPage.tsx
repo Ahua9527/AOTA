@@ -21,7 +21,7 @@ import {
 } from '../lib/format'
 import { navigate } from '../lib/router'
 import type {
-  AccessMode, AdminRelease, AdminVariant, Platform, ProductDetail, ProductWebhook, ShareLink, VariantSigning, WebhookKind,
+  AccessMode, AdminRelease, AdminVariant, Platform, ProductDetail, ProductWebhook, ShareLink, SparkleFeedStatus, VariantSigning, WebhookKind,
 } from '../types'
 
 const SigningModal = lazy(() => import('./Signing').then((m) => ({ default: m.SigningModal })))
@@ -678,7 +678,13 @@ export function WorkbenchPage({ productID, isAdmin, onChanged }: { productID: st
           </div>
         )
       ) : tab === 'distribution' ? (
-        <DistributionTab product={product} installUrl={installUrl} onChanged={async () => { await load(); onChanged() }} />
+        <DistributionTab
+          product={product}
+          variants={detail.variants}
+          sparkleFeed={detail.sparkle_feed}
+          installUrl={installUrl}
+          onChanged={async () => { await load(); onChanged() }}
+        />
       ) : (
         <ProductSettingsTab
           product={product}
@@ -742,9 +748,11 @@ export function WorkbenchPage({ productID, isAdmin, onChanged }: { productID: st
 }
 
 function DistributionTab({
-  product, installUrl, onChanged,
+  product, variants, sparkleFeed, installUrl, onChanged,
 }: {
   product: ProductDetail['product']
+  variants: AdminVariant[]
+  sparkleFeed?: SparkleFeedStatus
   installUrl: string
   onChanged: () => Promise<void>
 }) {
@@ -779,6 +787,35 @@ function DistributionTab({
     dingtalk: t('workbench.webhookHintDingtalk'),
     json: t('workbench.webhookHintJson'),
   }
+  const hasMacOSVariant = variants.some((v) => v.platform === 'macos')
+  const hasPublishedMacOS = variants.some((v) => v.platform === 'macos' && v.published)
+  const savedAccessMode: AccessMode = product.access_mode || 'public'
+  const effectiveSparkleFeed: SparkleFeedStatus = sparkleFeed || (
+    !hasMacOSVariant
+      ? { public_available: false, status: 'no_macos_variant' }
+      : !product.published
+        ? { public_available: false, status: 'unpublished' }
+        : savedAccessMode !== 'public'
+          ? { public_available: false, status: 'access_restricted' }
+          : !hasPublishedMacOS
+            ? { public_available: false, status: 'no_macos_variant' }
+            : { public_available: true, status: 'available', feed_url: `/sparkle/${product.slug}/appcast.xml` }
+  )
+  const sparkleFeedUrl = effectiveSparkleFeed.feed_url
+    ? (effectiveSparkleFeed.feed_url.startsWith('/') ? `${window.location.origin}${effectiveSparkleFeed.feed_url}` : effectiveSparkleFeed.feed_url)
+    : `${window.location.origin}/sparkle/${product.slug}/appcast.xml`
+  const sparklePillTone: 'ready' | 'warn' | 'muted' = effectiveSparkleFeed.status === 'available'
+    ? 'ready'
+    : effectiveSparkleFeed.status === 'access_restricted'
+      ? 'warn'
+      : 'muted'
+  const sparklePillLabel = effectiveSparkleFeed.status === 'available'
+    ? t('workbench.sparkleFeedAvailable')
+    : effectiveSparkleFeed.status === 'access_restricted'
+      ? t('workbench.sparkleFeedRestricted')
+      : effectiveSparkleFeed.status === 'unpublished'
+        ? t('workbench.sparkleFeedUnpublished')
+        : t('workbench.sparkleFeedNoMacOSVariant')
 
   useEffect(() => { setMode(product.access_mode || 'public') }, [product.access_mode])
 
@@ -925,6 +962,38 @@ function DistributionTab({
             </div>
           </div>
         </div>
+
+        {hasMacOSVariant ? (
+          <>
+            <div className="divider-line" />
+            <div className="form-stack form-stack--tight">
+              <div className="subhead-row">
+                <h3 className="subhead-title">{t('workbench.sparkleFeedTitle')}</h3>
+                <StatusPill tone={sparklePillTone} label={sparklePillLabel} />
+              </div>
+              {effectiveSparkleFeed.public_available ? (
+                <ClickToCopyUrl value={sparkleFeedUrl} onFailed={() => notify(t('common.copyFailed'), 'danger')} />
+              ) : (
+                <div
+                  className={joinClasses(
+                    'callout callout--compact',
+                    effectiveSparkleFeed.status === 'access_restricted' ? 'callout--warn' : 'callout--info',
+                  )}
+                  role="note"
+                >
+                  <Icon name={effectiveSparkleFeed.status === 'access_restricted' ? 'alert' : 'info'} size={14} />
+                  <span>
+                    {effectiveSparkleFeed.status === 'access_restricted'
+                      ? t('workbench.sparkleFeedRestrictedDesc', { slug: product.slug })
+                      : effectiveSparkleFeed.status === 'unpublished'
+                        ? t('workbench.sparkleFeedUnpublishedDesc', { slug: product.slug })
+                        : t('workbench.sparkleFeedNoMacOSVariantDesc', { slug: product.slug })}
+                  </span>
+                </div>
+              )}
+            </div>
+          </>
+        ) : null}
       </section>
 
       <section className="panel-card">
@@ -943,6 +1012,16 @@ function DistributionTab({
             options={(['public', 'password', 'link'] as AccessMode[]).map((m) => ({ value: m, label: accessLabels[m] }))}
           />
           <div className="callout callout--info callout--compact">{accessHints[mode]}</div>
+          {mode !== 'public' ? (
+            <div className="callout callout--warn callout--compact" role="note">
+              <Icon name="alert" size={14} />
+              <span>
+                {hasMacOSVariant
+                  ? t('workbench.accessSparkleWarnMacOS', { slug: product.slug })
+                  : t('workbench.accessSparkleWarnGeneral')}
+              </span>
+            </div>
+          ) : null}
           {mode === 'password' ? (
             <Field label={t('workbench.accessPasswordLabel')}>
               <input

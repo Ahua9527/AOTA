@@ -51,7 +51,9 @@ curl -fsS http://127.0.0.1:8000/healthz
 
 ### macOS 的 Sparkle Appcast
 
-公开产品可以将 Sparkle 2 配置为使用 `https://your-domain.example/sparkle/<product-slug>/appcast.xml`。请在构建机生成 EdDSA 签名，再通过 `--sparkle-ed-signature` 或发布清单中的 `sparkle_ed_signature` 传入。服务端会保留安装包和发布者提供的签名，不执行 macOS 签名、公证或 Sparkle 私钥签名。没有 Sparkle 签名的版本仍可发布，Appcast 中不会包含 `sparkle:edSignature`。
+仅当产品处于**已发布（`published=true`）、公开访问（`access_mode=public`）**且至少有一个已上架的 `macos` 变体时，AOTA 才对外提供 `https://your-domain.example/sparkle/<product-slug>/appcast.xml`。请在构建机生成 EdDSA 签名，再通过 `--sparkle-ed-signature` 或发布清单中的 `sparkle_ed_signature` 传入。服务端会保留安装包和发布者提供的签名，不执行 macOS 签名、公证或 Sparkle 私钥签名。没有 Sparkle 签名的版本仍可发布，Appcast 中不会包含 `sparkle:edSignature`。
+
+当安装页启用密码（`password`）或仅限分享链接（`link`）保护时，`/sparkle/<product-slug>/appcast.xml` 会刻意返回 HTTP `404`，避免公开泄露受保护的安装包地址与版本元数据（未鉴权的客户端自动更新及轮询 `appcast.xml` 的外部 CI 将不可用）。在受保护分发模式下，请改用已授权的 CLI（`aota product inspect <slug> --json`、`aota release list <slug> --platform macos --json`）或 MCP（`aota_inspect_product`）查看 `access_mode`、`sparkle_feed` 及 macOS 版本、构建号和 `sparkle_ed_signature` 完成版本规划与发布校验。
 
 ### 配置 HTTPS 反向代理（iOS 安装必需）
 

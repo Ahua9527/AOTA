@@ -69,7 +69,7 @@ func (a *App) runSchema(_ []string) error {
 			{"path": "auth use <profile>", "description": "Switch active profile"},
 			{"path": "auth logout", "description": "Remove saved profile", "flags": []string{"--profile"}},
 			{"path": "product list", "description": "List products", "flags": []string{"--q", "--published", "--limit", "--offset"}},
-			{"path": "product get <id|slug>", "description": "Get product details, variants, and releases"},
+			{"path": "product get <id|slug>", "description": "Inspect product details (aliases: inspect, show), including access_mode, public Sparkle feed status, variants, and releases"},
 			{"path": "product create", "description": "Create product", "flags": []string{"--name", "--slug", "--description", "--published", "--if-not-exists"}},
 			{"path": "product update <id|slug>", "description": "Update product metadata", "flags": []string{"--name", "--slug", "--description", "--published"}},
 			{"path": "product icon <id|slug>", "description": "Upload a custom product icon (--file) or re-extract from an existing release (--refresh)", "flags": []string{"--file", "--refresh", "--release", "--variant"}},

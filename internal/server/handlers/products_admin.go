@@ -207,6 +207,7 @@ func listAdminProducts(db *gorm.DB, principal *middleware.Principal, f productLi
 		VariantID          string     `gorm:"column:variant_id"`
 		ProductID          string     `gorm:"column:product_id"`
 		Platform           string     `gorm:"column:platform"`
+		Published          bool       `gorm:"column:published"`
 		TotalDownloads     int64      `gorm:"column:total_downloads"`
 		HasDeviceFamily    int        `gorm:"column:has_device_family"`
 		LatestID           string     `gorm:"column:latest_id"`
@@ -229,6 +230,8 @@ func listAdminProducts(db *gorm.DB, principal *middleware.Principal, f productLi
 	variantCountByProd := make(map[string]int, len(products))
 	platformsByProd := make(map[string][]string, len(products))
 	seenPlatformByProd := make(map[string]map[string]bool, len(products))
+	hasAnyMacOSByProd := make(map[string]bool, len(products))
+	hasPubMacOSByProd := make(map[string]bool, len(products))
 	downloadsByProd := make(map[string]int64, len(products))
 	latestByProd := make(map[string]latestMeta, len(products))
 	iosFamilyByProd := make(map[string]familyMeta, len(products)) // from the newest build that recorded it
@@ -236,7 +239,7 @@ func listAdminProducts(db *gorm.DB, principal *middleware.Principal, f productLi
 
 	const variantSummarySQL = `
 		WITH target_variants AS (
-			SELECT id, product_id, platform, sort_order, created_at,
+			SELECT id, product_id, platform, published, sort_order, created_at,
 			       (
 			           SELECT r2.id
 			           FROM releases r2
@@ -258,6 +261,7 @@ func listAdminProducts(db *gorm.DB, principal *middleware.Principal, f productLi
 		SELECT tv.id AS variant_id,
 		       tv.product_id,
 		       tv.platform,
+		       tv.published,
 		       COALESCE(vs.total_downloads, 0) AS total_downloads,
 		       COALESCE(vs.has_device_family, 0) AS has_device_family,
 		       COALESCE(r.id, '') AS latest_id,
@@ -286,6 +290,12 @@ func listAdminProducts(db *gorm.DB, principal *middleware.Principal, f productLi
 			if !seen[row.Platform] {
 				seen[row.Platform] = true
 				platformsByProd[pid] = append(platformsByProd[pid], row.Platform)
+			}
+			if strings.EqualFold(row.Platform, "macos") {
+				hasAnyMacOSByProd[pid] = true
+				if row.Published {
+					hasPubMacOSByProd[pid] = true
+				}
 			}
 			downloadsByProd[pid] += row.TotalDownloads
 			if row.LatestID == "" {
@@ -363,6 +373,7 @@ func listAdminProducts(db *gorm.DB, principal *middleware.Principal, f productLi
 		item := adminProductPayload(p)
 		item["variant_count"], item["platforms"], item["downloads"] = variantCountByProd[p.ID], platforms, downloadsByProd[p.ID]
 		item["ios_device_family"] = iosFamilyByProd[p.ID].family
+		item["sparkle_feed"] = buildSparkleFeedStatus(p, hasAnyMacOSByProd[p.ID], hasPubMacOSByProd[p.ID], "")
 		if lat, ok := latestByProd[p.ID]; ok {
 			item["latest_version"], item["latest_build"], item["latest_release_at"] = lat.version, lat.build, lat.createdAt
 		}
@@ -435,7 +446,12 @@ func AdminGetProduct(db *gorm.DB) gin.HandlerFunc {
 			vp["releases"] = rels
 			items = append(items, vp)
 		}
-		okJSON(c, http.StatusOK, gin.H{"product": adminProductPayload(p), "variants": items, "usage": gin.H{"size_bytes": usedBytes, "release_count": releaseCount}})
+		okJSON(c, http.StatusOK, gin.H{
+			"product":      adminProductPayload(p),
+			"variants":     items,
+			"usage":        gin.H{"size_bytes": usedBytes, "release_count": releaseCount},
+			"sparkle_feed": productSparkleFeedStatus(p, variants, ""),
+		})
 	}
 }
 

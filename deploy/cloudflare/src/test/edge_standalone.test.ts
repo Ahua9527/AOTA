@@ -902,3 +902,105 @@ test('failing R2 delete during DELETE product and pruneRetention queues failed k
   const remTasks = db.db.prepare('SELECT COUNT(*) AS cnt FROM object_cleanup_tasks').get() as { cnt: number }
   assert.equal(remTasks.cnt, 0)
 })
+
+test('standalone admin product responses expose access_mode and sparkle_feed across all 4 states while public appcast enforces 404 on protected products', async () => {
+  const { env, db, ctx } = createMockEnv()
+  const auth = { 'X-Auth-Token': 'admin-token-secret', 'Content-Type': 'application/json' }
+  const now = '2026-12-30T00:00:00.000Z'
+
+  const seedProducts: Array<[string, string, string, number, string, string]> = [
+    ['prd_sp_avail', 'sp-avail', 'Sparkle Avail', 1, '', ''],
+    ['prd_sp_pw', 'sp-pw', 'Sparkle Password', 1, 'password', 'pbkdf2-sha256$600000$s$h'],
+    ['prd_sp_link', 'sp-link', 'Sparkle Link', 1, 'link', ''],
+    ['prd_sp_unpub', 'sp-unpub', 'Sparkle Draft', 0, 'public', ''],
+    ['prd_sp_ios', 'sp-ios', 'iOS Only', 1, 'public', ''],
+    ['prd_sp_unpub_var', 'sp-unpub-var', 'Mac Unlisted Variant', 1, 'public', ''],
+  ]
+  for (const [id, slug, name, pub, mode, hash] of seedProducts) {
+    db.db
+      .prepare(
+        'INSERT INTO products (id, slug, name, published, created_at, updated_at, access_mode, password_hash, access_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)',
+      )
+      .run(id, slug, name, pub, now, now, mode, hash)
+  }
+  const seedVariants: Array<[string, string, string, number]> = [
+    ['var_sp_avail', 'prd_sp_avail', 'macos', 1],
+    ['var_sp_pw', 'prd_sp_pw', 'macos', 1],
+    ['var_sp_link', 'prd_sp_link', 'macos', 1],
+    ['var_sp_unpub', 'prd_sp_unpub', 'macos', 1],
+    ['var_sp_ios', 'prd_sp_ios', 'ios', 1],
+    ['var_sp_unpub_var', 'prd_sp_unpub_var', 'macos', 0],
+  ]
+  for (const [id, pid, plat, pub] of seedVariants) {
+    db.db
+      .prepare(
+        "INSERT INTO variants (id, product_id, platform, arch, installer_type, published, sort_order, created_at, updated_at) VALUES (?, ?, ?, 'arm64', 'dmg', ?, 0, ?, ?)",
+      )
+      .run(id, pid, plat, pub, now, now)
+  }
+  for (const [rid, vid] of [
+    ['rel_sp_avail', 'var_sp_avail'],
+    ['rel_sp_pw', 'var_sp_pw'],
+    ['rel_sp_link', 'var_sp_link'],
+  ]) {
+    db.db
+      .prepare(
+        "INSERT INTO releases (id, app_id, variant_id, version, build, storage_path, file_name, file_ext, mime_type, sparkle_ed_signature, lan_only, created_at) VALUES (?, '', ?, '1.0.0', 10, 's3://uploads/a.dmg', 'a.dmg', '.dmg', 'application/x-apple-diskimage', 'sig', 0, ?)",
+      )
+      .run(rid, vid, now)
+  }
+
+  type FeedShape = { public_available: boolean; status: string; feed_url?: string; reason?: string }
+  const expected: Record<string, { access_mode: string; status: string; available: boolean; feed_url?: string }> = {
+    prd_sp_avail: { access_mode: 'public', status: 'available', available: true, feed_url: '/sparkle/sp-avail/appcast.xml' },
+    prd_sp_pw: { access_mode: 'password', status: 'access_restricted', available: false },
+    prd_sp_link: { access_mode: 'link', status: 'access_restricted', available: false },
+    prd_sp_unpub: { access_mode: 'public', status: 'unpublished', available: false },
+    prd_sp_ios: { access_mode: 'public', status: 'no_macos_variant', available: false },
+    prd_sp_unpub_var: { access_mode: 'public', status: 'no_macos_variant', available: false },
+  }
+
+  for (const [id, want] of Object.entries(expected)) {
+    const resp = await worker.fetch(new Request(`https://ota.example.com/admin/api/products/${id}`, { headers: auth }), env, ctx)
+    assert.equal(resp.status, 200, id)
+    const body = (await resp.json()) as { data: { product: { access_mode: string }; sparkle_feed: FeedShape } }
+    assert.equal(body.data.product.access_mode, want.access_mode, `${id} access_mode`)
+    assert.equal(body.data.sparkle_feed.public_available, want.available, `${id} public_available`)
+    assert.equal(body.data.sparkle_feed.status, want.status, `${id} status`)
+    if (want.feed_url) {
+      assert.equal(body.data.sparkle_feed.feed_url, want.feed_url)
+      assert.equal(body.data.sparkle_feed.reason, undefined)
+    } else {
+      assert.equal(body.data.sparkle_feed.feed_url, undefined)
+      assert.ok(body.data.sparkle_feed.reason && body.data.sparkle_feed.reason.length > 0, `${id} missing reason`)
+    }
+  }
+
+  // List endpoint parity
+  const listResp = await worker.fetch(new Request('https://ota.example.com/admin/api/products?limit=200', { headers: auth }), env, ctx)
+  assert.equal(listResp.status, 200)
+  const listItems = ((await listResp.json()) as {
+    data: { items: Array<{ id: string; access_mode: string; sparkle_feed: FeedShape }> }
+  }).data.items
+  for (const item of listItems) {
+    const want = expected[item.id]
+    assert.ok(want, `unexpected item ${item.id}`)
+    assert.equal(item.access_mode, want.access_mode)
+    assert.equal(item.sparkle_feed.status, want.status)
+    assert.equal(item.sparkle_feed.public_available, want.available)
+  }
+
+  // Public appcast: 200 for available, 404 for password / link / unpublished (never leaks release IDs)
+  const availFeed = await worker.fetch(new Request('https://ota.example.com/sparkle/sp-avail/appcast.xml'), env, ctx)
+  assert.equal(availFeed.status, 200)
+  assert.match(await availFeed.text(), /rel_sp_avail/)
+
+  for (const slug of ['sp-pw', 'sp-link', 'sp-unpub', 'sp-ios', 'sp-unpub-var']) {
+    for (const q of ['', '?arch=arm64', '?arch=arm64&limit=100']) {
+      const r = await worker.fetch(new Request(`https://ota.example.com/sparkle/${slug}/appcast.xml${q}`), env, ctx)
+      assert.equal(r.status, 404, `${slug}${q}`)
+      const txt = await r.text()
+      assert.doesNotMatch(txt, /rel_sp_/)
+    }
+  }
+})

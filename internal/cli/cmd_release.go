@@ -309,7 +309,7 @@ func (a *App) runReleaseList(ctx context.Context, args []string) error {
 			return &UsageError{Code: "INVALID_PLATFORM", Message: "unsupported platform " + *platFilter}
 		}
 	}
-	c, _, err := a.newClient(true)
+	c, res, err := a.newClient(true)
 	if err != nil {
 		return err
 	}
@@ -317,6 +317,8 @@ func (a *App) runReleaseList(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	detail.Product.AccessMode = normalizeAccessMode(detail.Product.AccessMode)
+	sparkleFeed := resolveSparkleFeed(detail.Product, detail.Variants, detail.SparkleFeed, res.Server)
 	var items []map[string]any
 	var rows [][]any
 	for _, v := range detail.Variants {
@@ -330,6 +332,9 @@ func (a *App) runReleaseList(ctx context.Context, args []string) error {
 				"download_count": r.DownloadCount, "file_name": r.FileName, "created_at": r.CreatedAt.Format("2006-01-02T15:04:05Z07:00"),
 				"lan_only": r.LANOnly,
 			}
+			if r.SparkleEdSignature != "" {
+				it["sparkle_ed_signature"] = r.SparkleEdSignature
+			}
 			if r.ProvisioningProfile != nil {
 				it["provisioning_profile"] = r.ProvisioningProfile
 			}
@@ -341,7 +346,7 @@ func (a *App) runReleaseList(ctx context.Context, args []string) error {
 			rows = append(rows, []any{r.ID, v.Platform, valueOrDash(v.Arch), valueOrDash(r.Version), r.Build, r.DownloadCount, status, valueOrDash(r.FileName)})
 		}
 	}
-	return a.emitTable(map[string]any{"product": detail.Product, "items": items, "total": len(items)},
+	return a.emitTable(map[string]any{"product": detail.Product, "sparkle_feed": sparkleFeed, "items": items, "total": len(items)},
 		"No releases found.", "RELEASE ID\tPLATFORM\tARCH\tVERSION\tBUILD\tDOWNLOADS\tSTATUS\tFILE", rows, "%s\t%s\t%s\t%s\t%d\t%d\t%s\t%s")
 }
 

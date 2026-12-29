@@ -17,7 +17,84 @@ import (
 	"github.com/Ahua9527/AOTA/internal/store"
 )
 
-const sparkleNamespace = "http://www.andymatuschak.org/xml-namespaces/sparkle"
+const (
+	sparkleNamespace = "http://www.andymatuschak.org/xml-namespaces/sparkle"
+
+	sparkleFeedStatusAvailable        = "available"
+	sparkleFeedStatusAccessRestricted = "access_restricted"
+	sparkleFeedStatusUnpublished      = "unpublished"
+	sparkleFeedStatusNoMacOSVariant   = "no_macos_variant"
+)
+
+// SparkleFeedStatus summarizes whether the public Sparkle 2 appcast endpoint
+// (/sparkle/<slug>/appcast.xml) is available for a product.
+type SparkleFeedStatus struct {
+	PublicAvailable bool   `json:"public_available"`
+	Status          string `json:"status"`
+	FeedURL         string `json:"feed_url,omitempty"`
+	Reason          string `json:"reason,omitempty"`
+}
+
+func buildSparkleFeedStatus(p store.Product, hasAnyMacOS, hasPublishedMacOS bool, baseURL string) SparkleFeedStatus {
+	mode := productAccessMode(p)
+	key := productPathKey(p)
+	feedPath := "/sparkle/" + key + "/appcast.xml"
+	if !hasAnyMacOS {
+		return SparkleFeedStatus{
+			PublicAvailable: false,
+			Status:          sparkleFeedStatusNoMacOSVariant,
+			Reason:          "Product has no macOS variant; Sparkle appcast is only generated for macOS variants.",
+		}
+	}
+	if !p.Published {
+		reason := fmt.Sprintf("Product is unpublished; public Sparkle appcast (%s) returns 404 until the product is published. Use authenticated CLI (`aota product inspect --json` / `aota release list --json`) or MCP (`aota_inspect_product`) to inspect release versions, builds, and Sparkle EdDSA signatures.", feedPath)
+		if mode != accessPublic {
+			reason = fmt.Sprintf("Product is unpublished and access_mode is %q; public Sparkle appcast (%s) returns 404 until the product is published with access_mode \"public\". Use authenticated CLI (`aota product inspect --json` / `aota release list --json`) or MCP (`aota_inspect_product`) to inspect release versions, builds, and Sparkle EdDSA signatures.", mode, feedPath)
+		}
+		return SparkleFeedStatus{
+			PublicAvailable: false,
+			Status:          sparkleFeedStatusUnpublished,
+			Reason:          reason,
+		}
+	}
+	if mode != accessPublic {
+		return SparkleFeedStatus{
+			PublicAvailable: false,
+			Status:          sparkleFeedStatusAccessRestricted,
+			Reason:          fmt.Sprintf("Public Sparkle appcast (%s) returns 404 while access_mode is %q so protected artifacts and metadata are never exposed publicly. Use authenticated CLI (`aota product inspect --json` / `aota release list --json`) or MCP (`aota_inspect_product`) to inspect macOS versions, builds, and Sparkle EdDSA signatures.", feedPath, mode),
+		}
+	}
+	if !hasPublishedMacOS {
+		return SparkleFeedStatus{
+			PublicAvailable: false,
+			Status:          sparkleFeedStatusNoMacOSVariant,
+			Reason:          fmt.Sprintf("No published macOS variant; public Sparkle appcast (%s) returns 404 until a macOS variant is published.", feedPath),
+		}
+	}
+	feedURL := feedPath
+	if base := strings.TrimRight(strings.TrimSpace(baseURL), "/"); base != "" {
+		feedURL = base + feedPath
+	}
+	return SparkleFeedStatus{
+		PublicAvailable: true,
+		Status:          sparkleFeedStatusAvailable,
+		FeedURL:         feedURL,
+	}
+}
+
+func productSparkleFeedStatus(p store.Product, variants []store.Variant, baseURL string) SparkleFeedStatus {
+	var hasAnyMacOS, hasPublishedMacOS bool
+	for _, v := range variants {
+		if strings.EqualFold(v.Platform, "macos") {
+			hasAnyMacOS = true
+			if v.Published {
+				hasPublishedMacOS = true
+				break
+			}
+		}
+	}
+	return buildSparkleFeedStatus(p, hasAnyMacOS, hasPublishedMacOS, baseURL)
+}
 
 type appcastRSS struct {
 	XMLName    xml.Name       `xml:"rss"`

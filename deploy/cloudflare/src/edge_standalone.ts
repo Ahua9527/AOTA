@@ -132,6 +132,70 @@ function safeUploadName(raw: string, ext: string): string {
   return `${clean || 'app'}${ext}`
 }
 
+interface SparkleFeedStatus {
+  public_available: boolean
+  status: 'available' | 'access_restricted' | 'unpublished' | 'no_macos_variant'
+  feed_url?: string
+  reason?: string
+}
+
+function buildSparkleFeedStatus(p: ProductRow, hasAnyMacOS: boolean, hasPublishedMacOS: boolean): SparkleFeedStatus {
+  const mode = productAccessMode(p)
+  const feedPath = `/sparkle/${productPathKey(p)}/appcast.xml`
+  if (!hasAnyMacOS) {
+    return {
+      public_available: false,
+      status: 'no_macos_variant',
+      reason: 'Product has no macOS variant; Sparkle appcast is only generated for macOS variants.',
+    }
+  }
+  if (!p.published) {
+    const reason =
+      mode !== 'public'
+        ? `Product is unpublished and access_mode is "${mode}"; public Sparkle appcast (${feedPath}) returns 404 until the product is published with access_mode "public". Use authenticated CLI (\`aota product inspect --json\` / \`aota release list --json\`) or MCP (\`aota_inspect_product\`) to inspect release versions, builds, and Sparkle EdDSA signatures.`
+        : `Product is unpublished; public Sparkle appcast (${feedPath}) returns 404 until the product is published. Use authenticated CLI (\`aota product inspect --json\` / \`aota release list --json\`) or MCP (\`aota_inspect_product\`) to inspect release versions, builds, and Sparkle EdDSA signatures.`
+    return {
+      public_available: false,
+      status: 'unpublished',
+      reason,
+    }
+  }
+  if (mode !== 'public') {
+    return {
+      public_available: false,
+      status: 'access_restricted',
+      reason: `Public Sparkle appcast (${feedPath}) returns 404 while access_mode is "${mode}" so protected artifacts and metadata are never exposed publicly. Use authenticated CLI (\`aota product inspect --json\` / \`aota release list --json\`) or MCP (\`aota_inspect_product\`) to inspect macOS versions, builds, and Sparkle EdDSA signatures.`,
+    }
+  }
+  if (!hasPublishedMacOS) {
+    return {
+      public_available: false,
+      status: 'no_macos_variant',
+      reason: `No published macOS variant; public Sparkle appcast (${feedPath}) returns 404 until a macOS variant is published.`,
+    }
+  }
+  return {
+    public_available: true,
+    status: 'available',
+    feed_url: feedPath,
+  }
+}
+
+function productSparkleFeedStatus(p: ProductRow, variants: VariantRow[]): SparkleFeedStatus {
+  let hasAnyMacOS = false
+  let hasPublishedMacOS = false
+  for (const v of variants) {
+    if (String(v.platform || '').toLowerCase() === 'macos') {
+      hasAnyMacOS = true
+      if (v.published) {
+        hasPublishedMacOS = true
+        break
+      }
+    }
+  }
+  return buildSparkleFeedStatus(p, hasAnyMacOS, hasPublishedMacOS)
+}
+
 function formatProduct(p: ProductRow): Record<string, unknown> {
   return {
     id: p.id,
@@ -911,6 +975,8 @@ export async function handleStandaloneRoute(req: Request, env: Env, url: URL): P
 
       const variantCountByProd = new Map<string, number>()
       const platformsByProd = new Map<string, string[]>()
+      const hasAnyMacOSByProd = new Set<string>()
+      const hasPubMacOSByProd = new Set<string>()
       const downloadsByProd = new Map<string, number>()
       const latestByProd = new Map<string, { version: string; build: number; created_at: string }>()
       const iosFamilyByProd = new Map<string, string>()
@@ -927,11 +993,12 @@ export async function handleStandaloneRoute(req: Request, env: Env, url: URL): P
               `WITH v AS (
                  SELECT product_id, platform, sort_order, created_at,
                         ROW_NUMBER() OVER (PARTITION BY product_id, platform ORDER BY sort_order ASC, created_at ASC) AS rn,
-                        COUNT(*) OVER (PARTITION BY product_id, platform) AS plat_cnt
+                        COUNT(*) OVER (PARTITION BY product_id, platform) AS plat_cnt,
+                        MAX(CASE WHEN published = 1 THEN 1 ELSE 0 END) OVER (PARTITION BY product_id, platform) AS any_published
                  FROM variants
                  WHERE product_id IN (${ph})
                )
-               SELECT product_id, platform, plat_cnt
+               SELECT product_id, platform, plat_cnt, any_published
                FROM v
                WHERE rn = 1
                ORDER BY product_id, sort_order ASC, created_at ASC`,
@@ -992,11 +1059,20 @@ export async function handleStandaloneRoute(req: Request, env: Env, url: URL): P
         const aggResults = await env.DB.batch(aggStmts)
         for (let c = 0; c < chunkCount; c++) {
           const base = c * 4
-          for (const vr of (aggResults[base]?.results ?? []) as Array<{ product_id: string; platform: string; plat_cnt: number }>) {
+          for (const vr of (aggResults[base]?.results ?? []) as Array<{
+            product_id: string
+            platform: string
+            plat_cnt: number
+            any_published?: number
+          }>) {
             variantCountByProd.set(vr.product_id, (variantCountByProd.get(vr.product_id) ?? 0) + Number(vr.plat_cnt || 0))
             const plats = platformsByProd.get(vr.product_id) ?? []
             plats.push(vr.platform)
             platformsByProd.set(vr.product_id, plats)
+            if (String(vr.platform || '').toLowerCase() === 'macos') {
+              hasAnyMacOSByProd.add(vr.product_id)
+              if (Number(vr.any_published || 0) > 0) hasPubMacOSByProd.add(vr.product_id)
+            }
           }
           for (const dr of (aggResults[base + 1]?.results ?? []) as Array<{ product_id: string; downloads: number }>) {
             downloadsByProd.set(dr.product_id, Number(dr.downloads || 0))
@@ -1026,6 +1102,7 @@ export async function handleStandaloneRoute(req: Request, env: Env, url: URL): P
           platforms: platformsByProd.get(p.id) ?? [],
           downloads: downloadsByProd.get(p.id) ?? 0,
           ios_device_family: iosFamilyByProd.get(p.id) || '',
+          sparkle_feed: buildSparkleFeedStatus(p, hasAnyMacOSByProd.has(p.id), hasPubMacOSByProd.has(p.id)),
         }
         const lat = latestByProd.get(p.id)
         if (lat) {
@@ -1103,6 +1180,7 @@ export async function handleStandaloneRoute(req: Request, env: Env, url: URL): P
           product: formatProduct(p),
           variants: variants.map((v) => ({ ...formatVariant(v), releases: (byVar.get(v.id) ?? []).map(formatRelease) })),
           usage: { size_bytes: sizeBytes, release_count: relCount },
+          sparkle_feed: productSparkleFeedStatus(p, variants),
         })
       }
       if (method === 'PUT') {
