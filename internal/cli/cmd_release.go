@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -72,6 +73,13 @@ func bindReleaseMetaFlags(fs *flag.FlagSet, m *releaseMetaFlags) {
 	fs.BoolVar(&m.noLANCache, "no-lan-cache", false, "")
 	fs.BoolVar(&m.updateIcon, "update-icon", false, "")
 	fs.Var(&m.idempotencyKey, "idempotency-key", "")
+}
+
+var resignPollIntervals = []time.Duration{
+	300 * time.Millisecond,
+	600 * time.Millisecond,
+	1500 * time.Millisecond,
+	3 * time.Second,
 }
 
 func (a *App) runRelease(ctx context.Context, args []string) error {
@@ -168,8 +176,7 @@ func (a *App) runReleaseResign(ctx context.Context, args []string) error {
 		return a.emit(res, "Queued re-signing for release %s (v%s build %d) via %s\n", res.ReleaseID, res.Version, res.Build, res.Via)
 	}
 	deadline := time.Now().Add(timeout)
-	ticker := time.NewTicker(3 * time.Second)
-	defer ticker.Stop()
+	attempt := 0
 	for {
 		detail, pollErr := c.GetProduct(ctx, res.ProductID)
 		if pollErr == nil {
@@ -206,13 +213,21 @@ func (a *App) runReleaseResign(ctx context.Context, args []string) error {
 				}
 			}
 		}
-		if time.Now().After(deadline) {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
 			return &client.APIError{StatusCode: 504, Code: "RESIGN_TIMEOUT", Message: fmt.Sprintf("timed out waiting for release %s to finish re-signing (queued via %s; check `aota event list`)", res.ReleaseID, res.Via)}
 		}
+		wait := resignPollIntervals[min(attempt, len(resignPollIntervals)-1)]
+		attempt++
+		if wait > remaining {
+			wait = remaining
+		}
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return ctx.Err()
-		case <-ticker.C:
+		case <-timer.C:
 		}
 	}
 }
@@ -332,17 +347,21 @@ func (a *App) runReleaseList(ctx context.Context, args []string) error {
 
 func (a *App) runReleaseParse(ctx context.Context, args []string) error {
 	if a.Global.Help {
-		fmt.Fprintln(a.Stdout, "Usage: aota release parse <file> [--local]")
+		fmt.Fprintln(a.Stdout, "Usage: aota release parse <file> [--remote] [--local]")
 		return nil
 	}
 	fs := flag.NewFlagSet("release parse", flag.ContinueOnError)
 	localOnly := fs.Bool("local", false, "")
+	remote := fs.Bool("remote", false, "")
 	pos, err := parseFlagsInterspersed(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(pos) != 1 {
-		return &UsageError{Code: "INVALID_ARGS", Message: "usage: aota release parse <file> [--local]"}
+		return &UsageError{Code: "INVALID_ARGS", Message: "usage: aota release parse <file> [--remote] [--local]"}
+	}
+	if *localOnly && *remote {
+		return &UsageError{Code: "INVALID_FLAGS", Message: "cannot use --local and --remote together"}
 	}
 	st, err := os.Stat(pos[0])
 	if err != nil {
@@ -350,7 +369,8 @@ func (a *App) runReleaseParse(ctx context.Context, args []string) error {
 	}
 	detected := DetectArtifact(pos[0])
 	out := map[string]any{"file": pos[0], "size_bytes": st.Size(), "detected": detected}
-	if ext := DetectFileExt(pos[0]); !*localOnly && (ext == ".ipa" || ext == ".apk") {
+	ext := DetectFileExt(pos[0])
+	if *remote {
 		a.beginIssueWatch(issuereport.OperationUpload)
 		a.noteIssueContext("file_ext", ext)
 		a.noteIssueContext("stage", "parse")
@@ -365,6 +385,12 @@ func (a *App) runReleaseParse(ctx context.Context, args []string) error {
 		if _, ok := parsed["icon_base64"]; ok {
 			parsed["has_icon"] = true
 			delete(parsed, "icon_base64")
+		}
+		out["parsed"] = parsed
+	} else if ext == ".ipa" || ext == ".apk" {
+		parsed, err := parseAppLocal(pos[0], st.Size())
+		if err != nil {
+			return &UsageError{Code: "PARSE_ERROR", Message: err.Error()}
 		}
 		out["parsed"] = parsed
 	}
@@ -800,18 +826,107 @@ func (a *App) runReleasePublish(ctx context.Context, args []string) error {
 		Replayed       bool   `json:"replayed,omitempty"`
 	}
 	results := make([]publishItemResult, len(planItems))
+	type missingVariantGroup struct {
+		spec       ArtifactSpec
+		firstIdx   int
+		memberIdxs []int
+		variant    *client.Variant
+		err        error
+	}
+	var missingGroups []*missingVariantGroup
+	var plannedVariants []client.Variant
 	for i, it := range planItems {
 		results[i] = publishItemResult{File: it.Spec.FileName, Platform: it.Spec.Platform, Arch: it.Spec.Arch, InstallerType: it.Spec.InstallerType, VariantID: it.VariantID}
-		if results[i].VariantID == "" {
-			if m := MatchVariant(existingVariants, it.Spec); m != nil {
-				results[i].VariantID = m.ID
-			} else if v, vErr := createVariantForSpec(ctx, c, product, it.Spec); vErr != nil {
-				results[i].Error = "create variant: " + vErr.Error()
-			} else {
-				results[i].VariantID, results[i].VariantCreated = v.ID, true
-				existingVariants = append(existingVariants, *v)
+		if results[i].VariantID != "" {
+			continue
+		}
+		if m := MatchVariant(existingVariants, it.Spec); m != nil {
+			results[i].VariantID = m.ID
+			continue
+		}
+		if m := MatchVariant(plannedVariants, it.Spec); m != nil {
+			// Reuse the pending creation whose synthetic ID holds its group index.
+			for _, g := range missingGroups {
+				if fmt.Sprintf("pending_%d", g.firstIdx) == m.ID {
+					g.memberIdxs = append(g.memberIdxs, i)
+					break
+				}
+			}
+			continue
+		}
+		g := &missingVariantGroup{spec: it.Spec, firstIdx: i, memberIdxs: []int{i}}
+		missingGroups = append(missingGroups, g)
+		plannedVariants = append(plannedVariants, client.Variant{
+			ID:            fmt.Sprintf("pending_%d", i),
+			Platform:      it.Spec.Platform,
+			Arch:          it.Spec.Arch,
+			InstallerType: it.Spec.InstallerType,
+		})
+	}
+
+	// Create distinct missing variants concurrently while simultaneously
+	// computing file SHA-256 hashes in parallel across CPU cores when upload
+	// receipts are enabled.
+	type fileHashResult struct {
+		sum string
+		err error
+	}
+	var (
+		fileHashes   map[string]fileHashResult
+		fileHashesMu sync.Mutex
+		prepWG       sync.WaitGroup
+	)
+	if len(missingGroups) > 0 {
+		vSem := make(chan struct{}, 4)
+		for _, g := range missingGroups {
+			prepWG.Add(1)
+			go func(g *missingVariantGroup) {
+				defer prepWG.Done()
+				vSem <- struct{}{}
+				defer func() { <-vSem }()
+				g.variant, g.err = createVariantForSpec(ctx, c, product, g.spec)
+			}(g)
+		}
+	}
+	if keys.receipts {
+		uniquePaths := make([]string, 0, len(planItems))
+		seenPaths := make(map[string]struct{}, len(planItems))
+		for _, it := range planItems {
+			if _, ok := seenPaths[it.Spec.FilePath]; !ok {
+				seenPaths[it.Spec.FilePath] = struct{}{}
+				uniquePaths = append(uniquePaths, it.Spec.FilePath)
 			}
 		}
+		fileHashes = make(map[string]fileHashResult, len(uniquePaths))
+		hashWorkers := max(1, min(4, runtime.NumCPU()))
+		hSem := make(chan struct{}, hashWorkers)
+		for _, fp := range uniquePaths {
+			prepWG.Add(1)
+			go func(path string) {
+				defer prepWG.Done()
+				hSem <- struct{}{}
+				defer func() { <-hSem }()
+				sum, hErr := fileSHA256(path)
+				fileHashesMu.Lock()
+				fileHashes[path] = fileHashResult{sum: sum, err: hErr}
+				fileHashesMu.Unlock()
+			}(fp)
+		}
+	}
+	prepWG.Wait()
+
+	for _, g := range missingGroups {
+		if g.err != nil {
+			for _, idx := range g.memberIdxs {
+				results[idx].Error = "create variant: " + g.err.Error()
+			}
+			continue
+		}
+		results[g.firstIdx].VariantID, results[g.firstIdx].VariantCreated = g.variant.ID, true
+		for _, idx := range g.memberIdxs[1:] {
+			results[idx].VariantID = g.variant.ID
+		}
+		existingVariants = append(existingVariants, *g.variant)
 	}
 
 	// Request keys stay saved until the whole command is confirmed, so that
@@ -850,11 +965,12 @@ func (a *App) runReleasePublish(ctx context.Context, args []string) error {
 		}
 		var explicitKey, identity, opKey string
 		if keys.receipts {
-			sum, err := fileSHA256(req.FilePath)
-			if err != nil {
-				results[i].Error = err.Error()
+			hr := fileHashes[req.FilePath]
+			if hr.err != nil {
+				results[i].Error = hr.err.Error()
 				continue
 			}
+			sum := hr.sum
 			req.SourceSHA256 = sum
 			identity = keys.uploadIdentity(&req, sum)
 			if meta.idempotencyKey.set {

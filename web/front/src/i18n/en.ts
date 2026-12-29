@@ -22,6 +22,7 @@ const en = {
     productNotPublished: 'This application is currently unpublished.',
     productNotFoundOrExpired: 'Application not found or share link expired.',
     udidQueryFailed: 'Unable to verify device status. Please try again.',
+    showMore: 'Show more ({{count}} remaining)',
   },
   req: {
     orLater: '{{os}} {{ver}} or later',

@@ -1,36 +1,36 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent, type MutableRefObject, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { AppIcon } from './AppIcon'
 import { BrandMark, CheckDrawIcon, Icon, PlatformIcon } from './Icon'
 import { LanguageToggle } from './LanguageToggle'
 import { ThemeToggle } from './ThemeToggle'
-import { Sheet } from './Sheet'
 import { markProfileStarted, profileStartedRecently, useQrCode, useUdidStatus } from '../hooks'
 import { copyText, lanLink, postEvent, probeLAN, triggerDownload } from '../lib/api'
+import { buildRouteUrl } from '../lib/navigation.ts'
 import { archLabel, type ClientInfo } from '../lib/platform'
 import { getTelemetrySessionID, trackTelemetry, withSessionParam } from '../lib/telemetry'
+import { createUdidPoller } from '../lib/udidPoller.ts'
 import {
   changelogLines, cleanMinOS, extLabel, firstLine, formatDate, formatReleaseTime,
   isProfileExpired, joinClasses, platformLabel, releaseLabel, releaseMeta, releaseMetaParts, releaseSize,
 } from '../lib/format'
 import type { ProductPayload, ReleaseItem, SheetKind, VariantItem } from '../types'
 
+const Sheet = lazy(() => import('./Sheet').then((m) => ({ default: m.Sheet })))
+
 type Phase = 'unbound' | 'profile' | 'waiting' | 'ready' | 'done'
 type FeedbackCode = 'unverified_app' | 'unable_to_install' | 'stuck_downloading' | 'profile_not_found' | 'app_crash' | 'other'
 const FEEDBACK_CODES: FeedbackCode[] = [
   'unverified_app', 'unable_to_install', 'stuck_downloading', 'profile_not_found', 'app_crash', 'other',
 ]
+const HISTORY_PAGE_SIZE = 30
 
-function buildUrl(overrides: Record<string, string | null> = {}, full = false): string {
-  const url = new URL(window.location.href)
-  url.searchParams.delete('udid_bound'); url.searchParams.delete('variant'); url.searchParams.delete('udid_claim')
-  for (const [k, v] of Object.entries(overrides)) { if (!v) url.searchParams.delete(k); else url.searchParams.set(k, v) }
-  return full ? url.toString() : `${url.pathname}${url.search}`
-}
-const navigate = (o: Record<string, string | null>) => { window.location.href = buildUrl(o) }
 const initialPhase = (variant: VariantItem, release: ReleaseItem): Phase =>
   variant.platform !== 'ios' || release.provisioning_profile?.provisions_all_devices ? 'ready'
     : profileStartedRecently() ? 'profile' : 'unbound'
+
+const trimDeviceLabel = (raw: string) => raw.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '')
+const isValidDeviceLabel = (label: string) => label !== '' && [...label].length <= 128 && !/\p{Cc}/u.test(label)
 
 /** 3-step optical progress stepper for iOS Ad-Hoc UDID registration. */
 function IOSStepper({ phase }: { phase: Phase }) {
@@ -103,8 +103,218 @@ function StateBody({
   )
 }
 
+/** Isolated device-name input + enroll CTA so typing never re-renders MobilePage or changelog list. */
+function DeviceEnrollForm({
+  labelRef,
+  checkingReg,
+  probingLAN,
+  syncingExternal,
+  ctaClass,
+  ctaLabel,
+  onEnroll,
+}: {
+  labelRef: MutableRefObject<string>
+  checkingReg: boolean
+  probingLAN: boolean
+  syncingExternal: boolean
+  ctaClass: string
+  ctaLabel: string
+  onEnroll: (label: string) => void
+}) {
+  const { t } = useTranslation()
+  const [deviceName, setDeviceName] = useState(() => labelRef.current)
+  const label = trimDeviceLabel(deviceName)
+  const validLabel = isValidDeviceLabel(label)
+
+  const handleChange = (next: string) => {
+    setDeviceName(next)
+    const trimmed = trimDeviceLabel(next)
+    labelRef.current = isValidDeviceLabel(trimmed) ? trimmed : ''
+  }
+
+  return (
+    <>
+      {!checkingReg || deviceName ? (
+        <>
+          <input
+            className={joinClasses('gate-input', Boolean(deviceName && !validLabel) && 'gate-input--error')}
+            value={deviceName}
+            onChange={(e) => handleChange(e.target.value)}
+            required
+            placeholder={t('mobile.deviceNamePlaceholder')}
+            aria-label={t('mobile.deviceNameAria')}
+            aria-invalid={!!deviceName && !validLabel}
+            autoComplete="off"
+          />
+          {deviceName && !validLabel ? (
+            <div className="callout callout--danger callout--center" role="alert">{t('mobile.deviceNameInvalid')}</div>
+          ) : null}
+        </>
+      ) : null}
+      <button
+        type="button"
+        className={ctaClass}
+        onClick={() => onEnroll(label)}
+        disabled={probingLAN || checkingReg || syncingExternal || !validLabel}
+      >
+        <span>{ctaLabel}</span>
+      </button>
+    </>
+  )
+}
+
+/** Isolated feedback sheet form so typing optional notes does not re-render MobilePage. */
+function FeedbackSheetBody({
+  initialCode,
+  onSubmit,
+  onClose,
+}: {
+  initialCode: FeedbackCode
+  onSubmit: (code: FeedbackCode, note: string) => void
+  onClose: () => void
+}) {
+  const { t } = useTranslation()
+  const [feedbackCode, setFeedbackCode] = useState<FeedbackCode>(initialCode)
+  const [feedbackNote, setFeedbackNote] = useState('')
+  const [feedbackSent, setFeedbackSent] = useState<FeedbackCode | ''>('')
+
+  if (feedbackSent) {
+    return (
+      <div className="feedback-done">
+        <div className="status-pill status-pill--ready" role="status">
+          <CheckDrawIcon size={14} />
+          <span>{t('mobile.feedbackSubmittedTitle')}</span>
+        </div>
+        <p className="feedback-tip">{t(`mobile.feedbackTip.${feedbackSent}`)}</p>
+        <button type="button" className="cta cta--primary cta--wide" onClick={onClose}>
+          <span>{t('mobile.feedbackDone')}</span>
+        </button>
+      </div>
+    )
+  }
+
+  return (
+    <div className="feedback-form">
+      <p className="sheet-share-hint">{t('mobile.feedbackDesc')}</p>
+      <div className="feedback-options" role="radiogroup" aria-label={t('mobile.feedbackTitle')}>
+        {FEEDBACK_CODES.map((code) => (
+          <button
+            key={code}
+            type="button"
+            role="radio"
+            aria-checked={feedbackCode === code}
+            className={joinClasses('feedback-option', feedbackCode === code && 'feedback-option--on')}
+            onClick={() => setFeedbackCode(code)}
+          >
+            <span className="feedback-radio" aria-hidden="true" />
+            <span>{t(`mobile.feedbackReason.${code}`)}</span>
+          </button>
+        ))}
+      </div>
+      <input
+        className="gate-input"
+        value={feedbackNote}
+        onChange={(e) => setFeedbackNote(e.target.value)}
+        maxLength={240}
+        placeholder={t('mobile.feedbackNotePlaceholder')}
+        aria-label={t('mobile.feedbackNotePlaceholder')}
+      />
+      <button
+        type="button"
+        className="cta cta--primary cta--wide"
+        onClick={() => {
+          onSubmit(feedbackCode, feedbackNote)
+          setFeedbackSent(feedbackCode)
+        }}
+      >
+        <span>{t('mobile.feedbackSubmit')}</span>
+      </button>
+    </div>
+  )
+}
+
+const HistorySheetRow = memo(function HistorySheetRow({
+  item,
+  current,
+  unnamedLabel,
+  currentTagLabel,
+  expiredLabel,
+  onSelect,
+}: {
+  item: ReleaseItem
+  current: boolean
+  unnamedLabel: string
+  currentTagLabel: string
+  expiredLabel: string
+  onSelect: (id: string, isCurrent: boolean) => void
+}) {
+  const exp = isProfileExpired(item.provisioning_profile)
+  return (
+    <button
+      type="button"
+      className={joinClasses('sheet-row', current && 'sheet-row--current')}
+      onClick={() => onSelect(item.id, current)}
+    >
+      <span className="sheet-row-main">
+        <span className="sheet-row-title">
+          <span>{item.version ? `v${item.version}` : unnamedLabel}</span>
+          {item.build ? <span className="sheet-row-build">Build {item.build}</span> : null}
+          {current ? <span className="tag-chip tag-chip--signal tag-chip--compact">{currentTagLabel}</span> : null}
+        </span>
+        <span className={joinClasses('sheet-row-sub', exp && 'text-danger')}>
+          {exp ? expiredLabel : firstLine(item.changelog) || releaseMeta(item)}
+        </span>
+      </span>
+      <time className="sheet-time" dateTime={item.created_at}>{formatReleaseTime(item.created_at)}</time>
+    </button>
+  )
+})
+
+export function MobileHistoryList({
+  releases,
+  currentId,
+  onSelect,
+}: {
+  releases: readonly ReleaseItem[]
+  currentId: string
+  onSelect: (id: string, isCurrent: boolean) => void
+}) {
+  const { t } = useTranslation()
+  const [limit, setLimit] = useState(HISTORY_PAGE_SIZE)
+  const visible = releases.slice(0, limit)
+  const remaining = releases.length - visible.length
+  const unnamedLabel = t('desktop.unnamedVersion')
+  const currentTagLabel = t('mobile.currentTag')
+  const expiredLabel = t('mobile.profileExpired')
+
+  return (
+    <div className="sheet-list">
+      {visible.map((item) => (
+        <HistorySheetRow
+          key={item.id}
+          item={item}
+          current={item.id === currentId}
+          unnamedLabel={unnamedLabel}
+          currentTagLabel={currentTagLabel}
+          expiredLabel={expiredLabel}
+          onSelect={onSelect}
+        />
+      ))}
+      {remaining > 0 ? (
+        <button
+          type="button"
+          className="list-more-btn"
+          onClick={() => setLimit((n) => n + HISTORY_PAGE_SIZE)}
+        >
+          {t('common.showMore', { count: remaining })}
+        </button>
+      ) : null}
+    </div>
+  )
+}
+
 export function MobilePage({
-  data, variant, release, latest, pinned, client,
+  data, variant, release, latest, pinned, client, onNavigate,
 }: {
   data: ProductPayload
   variant: VariantItem
@@ -112,6 +322,7 @@ export function MobilePage({
   latest: ReleaseItem | null
   pinned: boolean
   client: ClientInfo
+  onNavigate?: (overrides: Record<string, string | null>) => void
 }) {
   const { t } = useTranslation()
   const [sheet, setSheet] = useState<SheetKind>('')
@@ -126,19 +337,21 @@ export function MobilePage({
   const [skippedReg, setSkippedReg] = useState(false)
   const [retryCooling, setRetryCooling] = useState(false)
   const [retryCount, setRetryCount] = useState(0)
-  const [deviceName, setDeviceName] = useState('')
-  const [feedbackCode, setFeedbackCode] = useState<FeedbackCode>('unverified_app')
-  const [feedbackNote, setFeedbackNote] = useState('')
-  const [feedbackSent, setFeedbackSent] = useState<FeedbackCode | ''>('')
-  const label = deviceName.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '')
-  const validLabel = label !== '' && [...label].length <= 128 && !/\p{Cc}/u.test(label)
+  const [feedbackInitialCode, setFeedbackInitialCode] = useState<FeedbackCode>('unverified_app')
+
+  const deviceLabelRef = useRef('')
   const lanProbe = useRef<AbortController | null>(null)
   const preprobedLAN = useRef<{ href: string; ticket: string; fetchedAt: number } | null>(null)
+  const preprobeInFlight = useRef<{ href: string; promise: Promise<string> } | null>(null)
   const retryTimer = useRef<number | null>(null)
+  const progressTimer = useRef<number | null>(null)
+  const activeBuildRef = useRef('')
   const visitedBuild = useRef('')
   const blockedBuild = useRef('')
   const waitingBuild = useRef('')
   const build = `${variant.id}:${release.id}`
+  activeBuildRef.current = build
+
   const [shownBuild, setShownBuild] = useState(build)
   if (shownBuild !== build) {
     setShownBuild(build)
@@ -154,6 +367,17 @@ export function MobilePage({
   }
   const progress = progressFor === build
 
+  const navigateTo = useCallback((overrides: Record<string, string | null>) => {
+    if (onNavigate) onNavigate(overrides)
+    else window.location.href = buildRouteUrl(overrides)
+  }, [onNavigate])
+
+  const handleLinkClick = (e: MouseEvent<HTMLAnchorElement>, overrides: Record<string, string | null>) => {
+    if (!onNavigate || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return
+    e.preventDefault()
+    onNavigate(overrides)
+  }
+
   const isIOS = variant.platform === 'ios'
   const isAndroid = variant.platform === 'android'
   const tablet = isIOS && client.ipad
@@ -163,21 +387,32 @@ export function MobilePage({
   const needsReg = isIOS && !release.provisioning_profile?.provisions_all_devices
   const udid = useUdidStatus(needsReg && !webview ? variant.id : '', release.id)
   const checkingReg = needsReg && phase === 'unbound' && udid.checking
+
   useEffect(() => () => {
+    activeBuildRef.current = ''
     lanProbe.current?.abort()
-    if (retryTimer.current !== null) window.clearTimeout(retryTimer.current)
+    lanProbe.current = null
+    if (retryTimer.current !== null) {
+      window.clearTimeout(retryTimer.current)
+      retryTimer.current = null
+    }
+    if (progressTimer.current !== null) {
+      window.clearTimeout(progressTimer.current)
+      progressTimer.current = null
+    }
   }, [build])
 
   // Pre-probe LAN cache in the background for office clients so clicking Install
   // triggers itms-services:// synchronously without losing iOS Safari userActivation.
   useEffect(() => {
     preprobedLAN.current = null
+    preprobeInFlight.current = null
     const href = release.actions.download
     if (!release.lan_cache || !href || webview || expired || ipadMismatch) return
     const controller = new AbortController()
     const probeStart = performance.now()
-    void probeLAN(href, controller.signal).then((ticket) => {
-      if (controller.signal.aborted) return
+    const promise = probeLAN(href, controller.signal).then((ticket) => {
+      if (controller.signal.aborted) return ''
       const probeMs = Math.round(performance.now() - probeStart)
       preprobedLAN.current = { href, ticket, fetchedAt: Date.now() }
       const isOfficeOnly = Boolean(release.uploading && !ticket)
@@ -199,8 +434,19 @@ export function MobilePage({
           preprobe: true,
         },
       })
+      return ticket
+    }).finally(() => {
+      if (preprobeInFlight.current?.promise === promise) {
+        preprobeInFlight.current = null
+      }
     })
-    return () => controller.abort()
+    preprobeInFlight.current = { href, promise }
+    return () => {
+      controller.abort()
+      if (preprobeInFlight.current?.promise === promise) {
+        preprobeInFlight.current = null
+      }
+    }
   }, [build, data.product.id, variant.id, variant.platform, release.id, release.lan_cache, release.uploading, release.actions.download, webview, expired, ipadMismatch])
 
   useEffect(() => {
@@ -275,8 +521,10 @@ export function MobilePage({
 
   useEffect(() => {
     if (!needsReg || expired || webview || (phase !== 'profile' && phase !== 'waiting')) return
-    const timer = window.setInterval(() => void udid.refresh(), 3000)
-    return () => window.clearInterval(timer)
+    const poller = createUdidPoller({
+      poll: (signal) => udid.refresh({ silent: true, signal }),
+    })
+    return () => poller.stop()
   }, [needsReg, expired, webview, phase, udid.refresh])
 
   useEffect(() => {
@@ -285,9 +533,9 @@ export function MobilePage({
     return () => window.clearTimeout(timer)
   }, [copied])
 
-  const shareUrl = buildUrl({}, true)
-  const qr = useQrCode(shareUrl, 176)
-  const lines = changelogLines(release.changelog)
+  const shareUrl = buildRouteUrl({}, true)
+  const qr = useQrCode(shareUrl, 176, sheet === 'share')
+  const lines = useMemo(() => changelogLines(release.changelog), [release.changelog])
   const metaParts = [
     release.version ? `v${release.version}` : '',
     release.build ? `Build ${release.build}` : '',
@@ -311,22 +559,20 @@ export function MobilePage({
     )
   const handleCopy = async (v: string) => { if (await copyText(v)) setCopied(true) }
   const openFeedback = () => {
-    setFeedbackCode(phase === 'profile' ? 'profile_not_found' : 'unverified_app')
-    setFeedbackNote('')
-    setFeedbackSent('')
+    setFeedbackInitialCode(phase === 'profile' ? 'profile_not_found' : 'unverified_app')
     setSheet('feedback')
   }
-  const submitFeedback = () => {
+  const submitFeedback = (code: FeedbackCode, note: string) => {
     trackTelemetry({
       type: 'install.issue_feedback',
       productID: data.product.id,
       variantID: variant.id,
       releaseID: release.id,
       status: 'feedback',
-      errorCode: feedbackCode,
+      errorCode: code,
       extra: {
-        code: feedbackCode,
-        note: feedbackNote.trim().slice(0, 240),
+        code,
+        note: note.trim().slice(0, 240),
         phase,
         used_lan: usedLAN,
         skipped_reg: skippedReg,
@@ -335,27 +581,43 @@ export function MobilePage({
         path: window.location.pathname,
       },
     })
-    setFeedbackSent(feedbackCode)
   }
   const refreshWithProgress = (delay = 600) => {
     const forBuild = build
     setProgressFor(forBuild)
+    if (progressTimer.current !== null) {
+      window.clearTimeout(progressTimer.current)
+      progressTimer.current = null
+    }
     track('waiting.recheck', window.location.pathname, { phase }, { status: 'retry' })
-    void udid.refresh().finally(() => window.setTimeout(() => setProgressFor((p) => (p === forBuild ? '' : p)), delay))
+    void udid.refresh({ silent: false }).finally(() => {
+      if (activeBuildRef.current !== forBuild) return
+      progressTimer.current = window.setTimeout(() => {
+        progressTimer.current = null
+        setProgressFor((p) => (p === forBuild ? '' : p))
+      }, delay)
+    })
   }
 
-  function startProfile(isRedownload = false) {
-    if (!validLabel) {
+  const handleSelectHistory = useCallback((id: string, isCurrent: boolean) => {
+    setSheet('')
+    if (!isCurrent) navigateTo({ r: id, platform: variant.platform })
+  }, [navigateTo, variant.platform])
+
+  function startProfile(isRedownload = false, explicitLabel?: string) {
+    const candidate = explicitLabel !== undefined ? explicitLabel : deviceLabelRef.current
+    if (!isValidDeviceLabel(candidate)) {
       setPhase('unbound') // Re-downloading after a reload requires a new label.
       return
     }
+    deviceLabelRef.current = candidate
     markProfileStarted(); setPhase('profile')
     const p = new URLSearchParams({ variant: variant.id })
     if (release.id) p.set('release', release.id)
     p.set('sid', getTelemetrySessionID())
     const path = '/udid/profile.mobileconfig'
     track(isRedownload ? 'profile.redownload' : 'bind', path, { redownload: isRedownload }, { status: isRedownload ? 'retry' : 'ok' })
-    p.set('name', label)
+    p.set('name', candidate)
     window.location.href = `${path}?${p.toString()}`
   }
 
@@ -387,117 +649,64 @@ export function MobilePage({
     window.location.href = href
   }
 
-  const sheets = sheet === 'history' ? (
-    <Sheet title={t('mobile.historyTitle')} onClose={() => setSheet('')}>
-      <div className="sheet-list">
-        {variant.releases.map((item) => {
-          const exp = isProfileExpired(item.provisioning_profile), cur = item.id === release.id
-          return (
-            <button
-              key={item.id}
-              type="button"
-              className={joinClasses('sheet-row', cur && 'sheet-row--current')}
-              onClick={() => { setSheet(''); if (!cur) navigate({ r: item.id, platform: variant.platform }) }}
-            >
-              <span className="sheet-row-main">
-                <span className="sheet-row-title">
-                  <span>{item.version ? `v${item.version}` : t('desktop.unnamedVersion')}</span>
-                  {item.build ? <span className="sheet-row-build">Build {item.build}</span> : null}
-                  {cur ? <span className="tag-chip tag-chip--signal tag-chip--compact">{t('mobile.currentTag')}</span> : null}
-                </span>
-                <span className={joinClasses('sheet-row-sub', exp && 'text-danger')}>
-                  {exp ? t('mobile.profileExpired') : firstLine(item.changelog) || releaseMeta(item)}
-                </span>
-              </span>
-              <time className="sheet-time" dateTime={item.created_at}>{formatReleaseTime(item.created_at)}</time>
-            </button>
-          )
-        })}
-      </div>
-    </Sheet>
-  ) : sheet === 'platforms' ? (
-    <Sheet title={t('mobile.switchPlatformTitle')} onClose={() => setSheet('')}>
-      <div className="sheet-list">
-        {data.variants.map((other) => {
-          const rel = other.releases.find((i) => i.id === release.id) || other.latest_release || other.releases[0] || null
-          const cur = other.id === variant.id
-          const metaItems = [releaseLabel(rel), archLabel(other.arch), extLabel(other, rel), releaseSize(rel)].filter(Boolean)
-          return (
-            <button
-              key={other.id}
-              type="button"
-              className={joinClasses('sheet-row', cur && 'sheet-row--current')}
-              onClick={() => { setSheet(''); if (!cur) navigate({ platform: other.platform, r: rel?.id || null }) }}
-            >
-              <span className="sheet-plat-wrap">
-                <span className="sheet-plat-icon"><PlatformIcon platform={other.platform} size={16} /></span>
-                <span className="sheet-row-main">
-                  <span className="sheet-row-title">{platformLabel(other.platform)}</span>
-                  <span className="sheet-row-meta">
-                    {metaItems.map((part, idx) => <span key={`${idx}-${part}`}>{part}</span>)}
-                  </span>
-                </span>
-              </span>
-              {cur ? <span className="tag-chip tag-chip--signal tag-chip--compact">{t('mobile.currentTag')}</span> : <Icon name="chevron" size={16} className="sheet-arrow" />}
-            </button>
-          )
-        })}
-      </div>
-    </Sheet>
-  ) : sheet === 'share' ? (
-    <Sheet title={t('mobile.shareTitle')} onClose={() => setSheet('')}>
-      <div className="qr-wrap">{qr ? <img src={qr} width={152} height={152} alt={t('mobile.shareQrAlt')} /> : null}</div>
-      <p className="sheet-share-hint">{t('mobile.shareHint')}</p>
-      <button type="button" className={joinClasses('cta', copied ? 'cta--done' : 'cta--primary', 'cta--wide')} onClick={() => void handleCopy(shareUrl)}>
-        {copied ? <CheckDrawIcon size={16} /> : <Icon name="copy" size={16} />}
-        <span>{copied ? t('mobile.copiedLink') : t('mobile.copyInstallLink')}</span>
-      </button>
-    </Sheet>
-  ) : sheet === 'feedback' ? (
-    <Sheet title={t('mobile.feedbackTitle')} onClose={() => setSheet('')}>
-      {feedbackSent ? (
-        <div className="feedback-done">
-          <div className="status-pill status-pill--ready" role="status">
-            <CheckDrawIcon size={14} />
-            <span>{t('mobile.feedbackSubmittedTitle')}</span>
-          </div>
-          <p className="feedback-tip">{t(`mobile.feedbackTip.${feedbackSent}`)}</p>
-          <button type="button" className="cta cta--primary cta--wide" onClick={() => setSheet('')}>
-            <span>{t('mobile.feedbackDone')}</span>
-          </button>
-        </div>
-      ) : (
-        <div className="feedback-form">
-          <p className="sheet-share-hint">{t('mobile.feedbackDesc')}</p>
-          <div className="feedback-options" role="radiogroup" aria-label={t('mobile.feedbackTitle')}>
-            {FEEDBACK_CODES.map((code) => (
-              <button
-                key={code}
-                type="button"
-                role="radio"
-                aria-checked={feedbackCode === code}
-                className={joinClasses('feedback-option', feedbackCode === code && 'feedback-option--on')}
-                onClick={() => setFeedbackCode(code)}
-              >
-                <span className="feedback-radio" aria-hidden="true" />
-                <span>{t(`mobile.feedbackReason.${code}`)}</span>
-              </button>
-            ))}
-          </div>
-          <input
-            className="gate-input"
-            value={feedbackNote}
-            onChange={(e) => setFeedbackNote(e.target.value)}
-            maxLength={240}
-            placeholder={t('mobile.feedbackNotePlaceholder')}
-            aria-label={t('mobile.feedbackNotePlaceholder')}
+  const sheets = sheet ? (
+    <Suspense fallback={null}>
+      {sheet === 'history' ? (
+        <Sheet title={t('mobile.historyTitle')} onClose={() => setSheet('')}>
+          <MobileHistoryList
+            releases={variant.releases}
+            currentId={release.id}
+            onSelect={handleSelectHistory}
           />
-          <button type="button" className="cta cta--primary cta--wide" onClick={submitFeedback}>
-            <span>{t('mobile.feedbackSubmit')}</span>
+        </Sheet>
+      ) : sheet === 'platforms' ? (
+        <Sheet title={t('mobile.switchPlatformTitle')} onClose={() => setSheet('')}>
+          <div className="sheet-list">
+            {data.variants.map((other) => {
+              const cur = other.id === variant.id
+              const rel = cur ? release : other.latest_release || other.releases[0] || null
+              const metaItems = [releaseLabel(rel), archLabel(other.arch), extLabel(other, rel), releaseSize(rel)].filter(Boolean)
+              return (
+                <button
+                  key={other.id}
+                  type="button"
+                  className={joinClasses('sheet-row', cur && 'sheet-row--current')}
+                  onClick={() => { setSheet(''); if (!cur) navigateTo({ platform: other.platform, r: rel?.id || null }) }}
+                >
+                  <span className="sheet-plat-wrap">
+                    <span className="sheet-plat-icon"><PlatformIcon platform={other.platform} size={16} /></span>
+                    <span className="sheet-row-main">
+                      <span className="sheet-row-title">{platformLabel(other.platform)}</span>
+                      <span className="sheet-row-meta">
+                        {metaItems.map((part, idx) => <span key={`${idx}-${part}`}>{part}</span>)}
+                      </span>
+                    </span>
+                  </span>
+                  {cur ? <span className="tag-chip tag-chip--signal tag-chip--compact">{t('mobile.currentTag')}</span> : <Icon name="chevron" size={16} className="sheet-arrow" />}
+                </button>
+              )
+            })}
+          </div>
+        </Sheet>
+      ) : sheet === 'share' ? (
+        <Sheet title={t('mobile.shareTitle')} onClose={() => setSheet('')}>
+          <div className="qr-wrap">{qr ? <img src={qr} width={152} height={152} alt={t('mobile.shareQrAlt')} /> : null}</div>
+          <p className="sheet-share-hint">{t('mobile.shareHint')}</p>
+          <button type="button" className={joinClasses('cta', copied ? 'cta--done' : 'cta--primary', 'cta--wide')} onClick={() => void handleCopy(shareUrl)}>
+            {copied ? <CheckDrawIcon size={16} /> : <Icon name="copy" size={16} />}
+            <span>{copied ? t('mobile.copiedLink') : t('mobile.copyInstallLink')}</span>
           </button>
-        </div>
+        </Sheet>
+      ) : (
+        <Sheet title={t('mobile.feedbackTitle')} onClose={() => setSheet('')}>
+          <FeedbackSheetBody
+            initialCode={feedbackInitialCode}
+            onSubmit={submitFeedback}
+            onClose={() => setSheet('')}
+          />
+        </Sheet>
       )}
-    </Sheet>
+    </Suspense>
   ) : null
 
   let isStatePage = false
@@ -532,7 +741,8 @@ export function MobilePage({
   } else if (!webview && expired) {
     isStatePage = true
     const fb = variant.releases.find((i) => !isProfileExpired(i.provisioning_profile)) || variant.releases[0] || null
-    const href = fb && fb.id !== latest?.id ? buildUrl({ r: fb.id }) : buildUrl({ r: null })
+    const fallbackOverrides = fb && fb.id !== latest?.id ? { r: fb.id } : { r: null }
+    const href = buildRouteUrl(fallbackOverrides)
     body = (
       <StateBody
         data={data}
@@ -548,20 +758,21 @@ export function MobilePage({
           <span className="dot" aria-hidden="true" />
           <span>{t('mobile.profileExpiredAt', { date: formatDate(release.provisioning_profile?.expiration_date) })}</span>
         </div>
-        <a className="cta cta--primary cta--wide" href={href}>
+        <a className="cta cta--primary cta--wide" href={href} onClick={(e) => handleLinkClick(e, fallbackOverrides)}>
           <span>{fb?.version ? t('mobile.goAvailableVersion', { version: fb.version }) : t('mobile.viewLatestVersion')}</span>
         </a>
       </StateBody>
     )
   } else if (!webview && isIOS && phase === 'waiting') {
     isStatePage = true
+    const mainOverrides = { r: pinned ? release.id : null, platform: 'ios' }
     body = (
       <StateBody
         data={data}
         meta={udid.bound ? t('mobile.waitingBoundMeta') : t('mobile.waitingUnavailableMeta')}
         footer={
           <div className="sub-action-row">
-            <a className="foot-link" href={buildUrl({ r: pinned ? release.id : null, platform: 'ios' })}>{t('mobile.backToMain')}</a>
+            <a className="foot-link" href={buildRouteUrl(mainOverrides)} onClick={(e) => handleLinkClick(e, mainOverrides)}>{t('mobile.backToMain')}</a>
             <button type="button" className="foot-link" onClick={openFeedback}>{t('mobile.reportTrouble')}</button>
           </div>
         }
@@ -641,35 +852,59 @@ export function MobilePage({
         start(preparedLAN, mode)
         return
       }
-      if (!release.lan_cache || !release.actions.download || (isAndroid && started && !release.uploading)) {
+      const downloadHref = release.actions.download
+      if (!release.lan_cache || !downloadHref || (isAndroid && started && !release.uploading)) {
         start('', mode)
         return
       }
+      const forceOfficeRetry = Boolean(officeOnly && release.uploading)
       // Use fresh background pre-probe result synchronously so iOS Safari keeps userActivation.
       const cached = preprobedLAN.current
-      if (cached && cached.href === release.actions.download && Date.now() - cached.fetchedAt < 240_000) {
+      if (!forceOfficeRetry && cached && cached.href === downloadHref && Date.now() - cached.fetchedAt < 240_000) {
         const isOfficeOnly = Boolean(release.uploading && !cached.ticket)
         setOfficeOnly(isOfficeOnly)
         if (isOfficeOnly) return
         start(cached.ticket, mode)
         return
       }
+
       const controller = new AbortController()
       lanProbe.current = controller
       setProbingLAN(true)
-      const probeStart = performance.now()
-      const ticket = await probeLAN(release.actions.download, controller.signal)
-      const probeMs = Math.round(performance.now() - probeStart)
-      if (controller.signal.aborted) return
-      lanProbe.current = null
-      setProbingLAN(false)
-      preprobedLAN.current = { href: release.actions.download, ticket, fetchedAt: Date.now() }
+
+      // Share the in-flight background pre-probe Promise if already running for this release.
+      const inflight = !forceOfficeRetry && preprobeInFlight.current?.href === downloadHref ? preprobeInFlight.current : null
+      let ticket = ''
+      if (inflight) {
+        ticket = await new Promise<string>((resolve) => {
+          const onAbort = () => resolve('')
+          controller.signal.addEventListener('abort', onAbort, { once: true })
+          inflight.promise.then(
+            (res) => { controller.signal.removeEventListener('abort', onAbort); resolve(res) },
+            () => { controller.signal.removeEventListener('abort', onAbort); resolve('') },
+          )
+        })
+        if (controller.signal.aborted) return
+        lanProbe.current = null
+        setProbingLAN(false)
+      } else {
+        const probeStart = performance.now()
+        ticket = await probeLAN(downloadHref, controller.signal, forceOfficeRetry ? { force: true } : undefined)
+        const probeMs = Math.round(performance.now() - probeStart)
+        if (controller.signal.aborted) return
+        lanProbe.current = null
+        setProbingLAN(false)
+        preprobedLAN.current = { href: downloadHref, ticket, fetchedAt: Date.now() }
+        const isOfficeOnly = Boolean(release.uploading && !ticket)
+        setOfficeOnly(isOfficeOnly)
+        track('lan.probe', downloadHref, { hit: Boolean(ticket), uploading: Boolean(release.uploading) }, {
+          status: ticket ? 'ok' : isOfficeOnly ? 'office_only' : 'miss',
+          durationMs: probeMs,
+        })
+      }
+
       const isOfficeOnly = Boolean(release.uploading && !ticket)
       setOfficeOnly(isOfficeOnly)
-      track('lan.probe', release.actions.download, { hit: Boolean(ticket), uploading: Boolean(release.uploading) }, {
-        status: ticket ? 'ok' : isOfficeOnly ? 'office_only' : 'miss',
-        durationMs: probeMs,
-      })
       if (isOfficeOnly) return
       if (!isAndroid && navigator.userActivation?.isActive !== true) {
         setPhase('ready')
@@ -720,7 +955,7 @@ export function MobilePage({
             ) : (
               <>
                 {pinned && latestLinkRelease ? (
-                  <a className="latest-pill" href={buildUrl({ r: null })}>{t('mobile.latestPill', { version: latestLinkRelease.version })}</a>
+                  <a className="latest-pill" href={buildRouteUrl({ r: null })} onClick={(e) => handleLinkClick(e, { r: null })}>{t('mobile.latestPill', { version: latestLinkRelease.version })}</a>
                 ) : null}
                 <ThemeToggle variant="icon" />
                 <LanguageToggle variant="icon" />
@@ -745,7 +980,7 @@ export function MobilePage({
                 ))}
               </span>
               {webview && pinned && latestLinkRelease ? (
-                <a className="latest-pill" href={buildUrl({ r: null })}>{t('mobile.latestPill', { version: latestLinkRelease.version })}</a>
+                <a className="latest-pill" href={buildRouteUrl({ r: null })} onClick={(e) => handleLinkClick(e, { r: null })}>{t('mobile.latestPill', { version: latestLinkRelease.version })}</a>
               ) : null}
             </div>
           </div>
@@ -773,33 +1008,27 @@ export function MobilePage({
                   </div>
                 ) : null}
 
-                {isIOS && phase === 'unbound' && (!checkingReg || deviceName) ? (
-                  <>
-                    <input
-                      className={joinClasses('gate-input', Boolean(deviceName && !validLabel) && 'gate-input--error')}
-                      value={deviceName}
-                      onChange={(e) => setDeviceName(e.target.value)}
-                      required
-                      placeholder={t('mobile.deviceNamePlaceholder')}
-                      aria-label={t('mobile.deviceNameAria')}
-                      aria-invalid={!!deviceName && !validLabel}
-                      autoComplete="off"
-                    />
-                    {deviceName && !validLabel ? (
-                      <div className="callout callout--danger callout--center" role="alert">{t('mobile.deviceNameInvalid')}</div>
-                    ) : null}
-                  </>
-                ) : null}
-
-                <button
-                  type="button"
-                  className={ctaClass}
-                  onClick={onCta}
-                  disabled={probingLAN || checkingReg || syncingExternal || (isIOS && phase === 'unbound' && !validLabel) || (!isAndroid && (phase === 'done' || (phase === 'ready' && !canInstall)))}
-                >
-                  {isDone ? <CheckDrawIcon size={16} /> : !probingLAN && !checkingReg && (isAndroid || phase === 'ready') ? <Icon name="download" size={16} /> : null}
-                  <span>{ctaLabel}</span>
-                </button>
+                {isIOS && phase === 'unbound' ? (
+                  <DeviceEnrollForm
+                    labelRef={deviceLabelRef}
+                    checkingReg={checkingReg}
+                    probingLAN={probingLAN}
+                    syncingExternal={syncingExternal}
+                    ctaClass={ctaClass}
+                    ctaLabel={ctaLabel}
+                    onEnroll={(nextLabel) => startProfile(false, nextLabel)}
+                  />
+                ) : (
+                  <button
+                    type="button"
+                    className={ctaClass}
+                    onClick={onCta}
+                    disabled={probingLAN || checkingReg || syncingExternal || (!isAndroid && (phase === 'done' || (phase === 'ready' && !canInstall)))}
+                  >
+                    {isDone ? <CheckDrawIcon size={16} /> : !probingLAN && !checkingReg && (isAndroid || phase === 'ready') ? <Icon name="download" size={16} /> : null}
+                    <span>{ctaLabel}</span>
+                  </button>
+                )}
 
                 {isIOS && phase === 'unbound' && !checkingReg && canInstall ? (
                   <button type="button" className="sub-action" onClick={startDirectInstall}>

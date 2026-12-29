@@ -203,7 +203,9 @@ func recordAppleRegisterTelemetry(db *gorm.DB, c *gin.Context, dev store.IOSDevi
 	}
 	if variantID == "" {
 		var binding store.DeviceAppBinding
-		if db.Select("variant_id, app_id").Where("device_id = ? OR LOWER(ud_id) = LOWER(?)", dev.ID, dev.UDID).Order("created_at desc").Take(&binding).Error == nil {
+		if dev.ID != "" && db.Select("variant_id, app_id").Where("device_id = ?", dev.ID).Order("created_at desc").Take(&binding).Error == nil {
+			variantID, appID = binding.VariantID, binding.AppID
+		} else if dev.UDID != "" && db.Select("variant_id, app_id").Where("LOWER(ud_id) = LOWER(?)", dev.UDID).Order("created_at desc").Take(&binding).Error == nil {
 			variantID, appID = binding.VariantID, binding.AppID
 		}
 	}

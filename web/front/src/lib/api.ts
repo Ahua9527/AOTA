@@ -1,8 +1,18 @@
 import i18n from '../i18n'
+import { clearLanProbeCache, lanLink, probeLAN, type ProbeLANOptions } from './lanProbe.ts'
 import { trackTelemetry } from './telemetry'
 import type { AccessMode, ProductInfo, ProductPayload, UdidStatus } from '../types'
 
+export { clearLanProbeCache, lanLink, probeLAN, type ProbeLANOptions }
+
 interface ApiEnvelope<T> { ok: boolean; data?: T; error?: { code?: string; message?: string; mode?: AccessMode; product?: ProductInfo } }
+interface BootPrefetch { key: string; promise: Promise<Response> }
+
+declare global {
+  interface Window {
+    __aotaBoot?: BootPrefetch
+  }
+}
 
 /** The install page needs a password or a share link before it can load. */
 export class AccessRequiredError extends Error {
@@ -24,8 +34,7 @@ export function isTransientLoadError(err: unknown): boolean {
   return true
 }
 
-async function request<T>(url: string, init?: RequestInit, fallbackKey = 'common.invalidResponse', mapErr?: (m?: string) => string): Promise<T> {
-  const res = await fetch(url, init)
+async function parseEnvelope<T>(res: Response, fallbackKey = 'common.invalidResponse', mapErr?: (m?: string) => string): Promise<T> {
   let payload: ApiEnvelope<T>
   try { payload = (await res.json()) as ApiEnvelope<T> }
   catch { payload = { ok: false, error: { code: 'INVALID_RESPONSE', message: i18n.t(fallbackKey) } } }
@@ -42,6 +51,26 @@ async function request<T>(url: string, init?: RequestInit, fallbackKey = 'common
   return payload.data
 }
 
+async function request<T>(url: string, init?: RequestInit, fallbackKey = 'common.invalidResponse', mapErr?: (m?: string) => string): Promise<T> {
+  const res = await fetch(url, init)
+  return parseEnvelope<T>(res, fallbackKey, mapErr)
+}
+
+function consumeBootPrefetch(key: string): Promise<Response> | null {
+  if (typeof window === 'undefined') return null
+  const boot = window.__aotaBoot
+  if (!boot || boot.key !== key) return null
+  delete window.__aotaBoot
+  return boot.promise
+}
+
+function mapProductErr(m?: string): string {
+  if (!m) return i18n.t('common.notFoundOrDraft')
+  if (/not published/i.test(m)) return i18n.t('common.productNotPublished')
+  if (/not found/i.test(m)) return i18n.t('common.productNotFoundOrExpired')
+  return m
+}
+
 export const unlockProduct = (key: string, body: { password: string } | { share: string }) =>
   request<{ unlocked: boolean }>(`/api/products/${encodeURIComponent(key)}/unlock`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), cache: 'no-store',
@@ -53,19 +82,22 @@ export const unlockProduct = (key: string, body: { password: string } | { share:
     return m
   })
 
-export const fetchProduct = (key: string, signal?: AbortSignal) =>
-  request<ProductPayload>(`/api/products/${encodeURIComponent(key)}`, { signal }, 'common.notFoundOrDraft', (m) => {
-    if (!m) return i18n.t('common.notFoundOrDraft')
-    if (/not published/i.test(m)) return i18n.t('common.productNotPublished')
-    if (/not found/i.test(m)) return i18n.t('common.productNotFoundOrExpired')
-    return m
-  })
+export async function fetchProduct(key: string, signal?: AbortSignal): Promise<ProductPayload> {
+  const prefetched = consumeBootPrefetch(key)
+  if (prefetched) {
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+    const res = await prefetched
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+    return parseEnvelope<ProductPayload>(res, 'common.notFoundOrDraft', mapProductErr)
+  }
+  return request<ProductPayload>(`/api/products/${encodeURIComponent(key)}`, { signal }, 'common.notFoundOrDraft', mapProductErr)
+}
 
-export function fetchUdidStatus(variantID: string, releaseID: string, nonce: string): Promise<UdidStatus> {
+export function fetchUdidStatus(variantID: string, releaseID: string, nonce: string, signal?: AbortSignal): Promise<UdidStatus> {
   const p = new URLSearchParams({ variant: variantID })
   if (releaseID) p.set('release', releaseID)
   if (nonce) p.set('nonce', nonce)
-  return request<UdidStatus>(`/udid/status?${p.toString()}`, { cache: 'no-store' }, 'common.udidQueryFailed')
+  return request<UdidStatus>(`/udid/status?${p.toString()}`, { cache: 'no-store', signal }, 'common.udidQueryFailed')
 }
 
 export function postEvent(
@@ -90,36 +122,6 @@ export function postEvent(
 export function triggerDownload(href: string) {
   const a = document.createElement('a')
   a.href = href; a.rel = 'noopener'; document.body.appendChild(a); a.click(); a.remove()
-}
-
-export function lanLink(href: string, ticket: string): string {
-  if (!ticket) return href
-  const url = new URL(href, window.location.origin)
-  url.searchParams.set('lan', ticket)
-  return url.href
-}
-
-export async function probeLAN(href: string, signal?: AbortSignal): Promise<string> {
-  const controller = new AbortController()
-  const abort = () => controller.abort()
-  signal?.addEventListener('abort', abort, { once: true })
-  const timer = window.setTimeout(abort, 2000)
-  try {
-    const route = new URL(href, window.location.origin)
-    if (route.origin !== window.location.origin || signal?.aborted) return ''
-    const init = { cache: 'no-store', redirect: 'error', signal: controller.signal } as const
-    const candidate = await fetch(lanLink(route.href, 'probe'), init)
-    if (candidate.status !== 200) return ''
-    const { data } = await candidate.json() as ApiEnvelope<{ url: string; sha256: string; ticket: string }>
-    if (!data?.url || !data.sha256 || !data.ticket) return ''
-    const response = await fetch(data.url, { ...init, method: 'HEAD', credentials: 'omit', referrerPolicy: 'no-referrer' })
-    return response.ok && response.headers.get('X-AOTA-SHA256') === data.sha256 ? data.ticket : ''
-  } catch {
-    return ''
-  } finally {
-    window.clearTimeout(timer)
-    signal?.removeEventListener('abort', abort)
-  }
 }
 
 export function readNonceCookie(): string {

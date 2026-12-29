@@ -9,6 +9,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/Ahua9527/AOTA/internal/client"
 )
@@ -280,41 +281,80 @@ func (a *App) runDoctor(ctx context.Context, _ []string) error {
 	if res.Server != "" {
 		c := client.New(res.Server, res.Token)
 		c.UserAgent = "aota-cli/" + a.Version
-		if _, err := c.Health(ctx); err != nil {
-			add("server.healthz", false, err.Error())
+
+		var (
+			healthErr error
+			scope     string
+			whoErr    error
+			lanOrigin string
+			lanErr    error
+			uc        *client.UploadConfigData
+			ucErr     error
+			appleSt   *client.AppleStatusData
+			appleErr  error
+			wg        sync.WaitGroup
+		)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, healthErr = c.Health(ctx)
+		}()
+		if res.TokenSet {
+			wg.Add(4)
+			go func() {
+				defer wg.Done()
+				scope, _, whoErr = probeTokenScope(ctx, c)
+			}()
+			go func() {
+				defer wg.Done()
+				lanOrigin, _, _, lanErr = c.LANCache(ctx)
+			}()
+			go func() {
+				defer wg.Done()
+				uc, ucErr = c.UploadConfig(ctx)
+			}()
+			go func() {
+				defer wg.Done()
+				appleSt, appleErr = c.AppleStatus(ctx)
+			}()
+		}
+		wg.Wait()
+
+		if healthErr != nil {
+			add("server.healthz", false, healthErr.Error())
 		} else {
 			add("server.healthz", true, "ok")
 		}
 		if res.TokenSet {
-			if scope, _, err := probeTokenScope(ctx, c); err != nil {
-				add("auth.whoami", false, err.Error())
+			if whoErr != nil {
+				add("auth.whoami", false, whoErr.Error())
 			} else {
 				add("auth.whoami", true, "scope="+scope)
 				// An unreachable cache is not a failure: uploads then skip it.
-				switch origin, _, _, err := c.LANCache(ctx); {
-				case origin == "" && err == nil:
+				switch {
+				case lanOrigin == "" && lanErr == nil:
 					add("upload.lan_cache", true, "not configured; uploads go to S3 or the server")
-				case err != nil && origin != "":
-					add("upload.lan_cache", true, origin+" is unreachable from here; uploads skip it ("+err.Error()+")")
-				case err == nil:
-					add("upload.lan_cache", true, origin+" is reachable; uploads publish through it first")
+				case lanErr != nil && lanOrigin != "":
+					add("upload.lan_cache", true, lanOrigin+" is unreachable from here; uploads skip it ("+lanErr.Error()+")")
+				case lanErr == nil:
+					add("upload.lan_cache", true, lanOrigin+" is reachable; uploads publish through it first")
 				}
 				if scope == "admin" {
-					if uc, err := c.UploadConfig(ctx); err == nil {
+					if ucErr == nil && uc != nil {
 						msg := "storage=" + uc.StorageType
 						if uc.UploadDomain != "" {
 							msg += ", upload_domain=" + uc.UploadDomain
 						}
 						add("server.storage", true, msg)
 					}
-					if st, err := c.AppleStatus(ctx); err == nil {
-						ok := !st.Configured || st.Connected
-						checks = append(checks, map[string]any{"name": "apple.api", "ok": ok, "message": st.Message})
+					if appleErr == nil && appleSt != nil {
+						ok := !appleSt.Configured || appleSt.Connected
+						checks = append(checks, map[string]any{"name": "apple.api", "ok": ok, "message": appleSt.Message})
 						lbl := "PASS"
 						if !ok {
 							lbl = "FAIL"
 						}
-						rows = append(rows, []any{lbl, "apple.api", st.Message})
+						rows = append(rows, []any{lbl, "apple.api", appleSt.Message})
 					}
 				}
 			}

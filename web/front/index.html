@@ -16,6 +16,16 @@
           var meta = document.querySelector('meta[name="theme-color"]');
           if (meta) meta.content = r === 'dark' ? '#0d0e12' : '#f6f7f9';
         } catch (e) {}
+        try {
+          var p = location.pathname.split('/').filter(Boolean);
+          if (p[0] === 'products' && p[1]) {
+            var sp = new URLSearchParams(location.search);
+            if (!sp.get('s')) {
+              var k = decodeURIComponent(p[1]);
+              window.__aotaBoot = { key: k, promise: fetch('/api/products/' + encodeURIComponent(k)) };
+            }
+          }
+        } catch (e) {}
       })();
     </script>
   </head>

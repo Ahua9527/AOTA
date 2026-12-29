@@ -22,6 +22,7 @@ const zhCN = {
     productNotPublished: '该应用当前未对外发布。',
     productNotFoundOrExpired: '应用不存在或访问链接已失效。',
     udidQueryFailed: '设备状态查询失败，请重试。',
+    showMore: '展开更多（还有 {{count}} 个）',
   },
   req: {
     orLater: '{{os}} {{ver}} 及更高版本',

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -20,8 +21,83 @@ import (
 	"github.com/Ahua9527/AOTA/internal/store"
 )
 
-const s3DownloadTTL = 15 * time.Minute
-const lanTicketTTL = 5 * time.Minute
+const (
+	s3DownloadTTL           = 15 * time.Minute
+	lanTicketTTL            = 5 * time.Minute
+	lanCachePresignURLTTL   = time.Hour
+	lanCachePresignCacheTTL = 25 * time.Minute
+	lanCachePresignCacheMax = 4096
+)
+
+type lanPresignCacheKey struct {
+	clientKey   string
+	storagePath string
+}
+
+type lanPresignCacheEntry struct {
+	url       string
+	expiresAt time.Time
+}
+
+type lanPresignURLCache struct {
+	mu      sync.RWMutex
+	entries map[lanPresignCacheKey]lanPresignCacheEntry
+	maxSize int
+}
+
+var lanPresignCache = newLANPresignURLCache(lanCachePresignCacheMax)
+
+func newLANPresignURLCache(maxSize int) *lanPresignURLCache {
+	return &lanPresignURLCache{
+		entries: make(map[lanPresignCacheKey]lanPresignCacheEntry, 256),
+		maxSize: maxSize,
+	}
+}
+
+func (c *lanPresignURLCache) putBatch(clientKey string, items []lanPresignStoreItem, expiresAt, now time.Time) {
+	if clientKey == "" || len(items) == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, it := range items {
+		ck := lanPresignCacheKey{clientKey: clientKey, storagePath: it.storagePath}
+		if _, exists := c.entries[ck]; !exists && len(c.entries) >= c.maxSize {
+			c.evictLocked(now)
+		}
+		c.entries[ck] = lanPresignCacheEntry{url: it.url, expiresAt: expiresAt}
+	}
+}
+
+func (c *lanPresignURLCache) evictLocked(now time.Time) {
+	for k, e := range c.entries {
+		if !now.Before(e.expiresAt) {
+			delete(c.entries, k)
+		}
+	}
+	if len(c.entries) < c.maxSize {
+		return
+	}
+	target := c.maxSize - max(1, c.maxSize/4)
+	for k := range c.entries {
+		if len(c.entries) <= target {
+			break
+		}
+		delete(c.entries, k)
+	}
+}
+
+type lanPresignStoreItem struct {
+	storagePath string
+	url         string
+}
+
+type lanCacheReleaseRow struct {
+	StoragePath string
+	SHA256      string
+	SizeBytes   int64
+	LANOnly     bool
+}
 
 // privateS3Client is a variable so tests can use a local S3 without HTTPS.
 var privateS3Client = func(settings store.SystemSettings) (*s3client.Client, error) {
@@ -103,8 +179,9 @@ func LANCacheReleases(db *gorm.DB) gin.HandlerFunc {
 			}
 			limit = n
 		}
-		var releases []store.Release
-		if err := db.Select("releases.storage_path, releases.sha256, releases.size_bytes, releases.lan_only").
+		var releases []lanCacheReleaseRow
+		if err := db.Model(&store.Release{}).
+			Select("releases.storage_path, releases.sha256, releases.size_bytes, releases.lan_only").
 			Joins("JOIN variants ON variants.id = releases.variant_id").
 			Joins("JOIN products ON products.id = variants.product_id").
 			Where("products.published AND variants.published AND releases.storage_path LIKE 's3://%' AND length(releases.sha256) = 64 AND releases.size_bytes > 0").
@@ -121,6 +198,18 @@ func LANCacheReleases(db *gorm.DB) gin.HandlerFunc {
 				c.Status(http.StatusServiceUnavailable)
 				return
 			}
+			clientKey := client.CacheKey()
+			now := time.Now()
+			type presignMiss struct {
+				fileIdx     int
+				storagePath string
+				sha256      string
+			}
+			var misses []presignMiss
+
+			if clientKey != "" {
+				lanPresignCache.mu.RLock()
+			}
 			for _, rel := range releases {
 				if !lancache.ValidDigest(rel.SHA256) {
 					continue
@@ -129,13 +218,37 @@ func LANCacheReleases(db *gorm.DB) gin.HandlerFunc {
 					files = append(files, lancache.File{SHA256: rel.SHA256, Size: rel.SizeBytes})
 					continue
 				}
-				address, err := client.PresignDownload(c.Request.Context(), strings.TrimPrefix(rel.StoragePath, "s3://"), "", time.Hour)
-				if err != nil {
-					log.Printf("[lan-cache] presign %s: %v", rel.SHA256, err)
-					c.Status(http.StatusServiceUnavailable)
-					return
+				idx := len(files)
+				entry := lancache.File{SHA256: rel.SHA256, Size: rel.SizeBytes}
+				if clientKey != "" {
+					if cached, ok := lanPresignCache.entries[lanPresignCacheKey{clientKey: clientKey, storagePath: rel.StoragePath}]; ok && now.Before(cached.expiresAt) {
+						entry.URL = cached.url
+					}
 				}
-				files = append(files, lancache.File{SHA256: rel.SHA256, Size: rel.SizeBytes, URL: address})
+				if entry.URL == "" {
+					misses = append(misses, presignMiss{fileIdx: idx, storagePath: rel.StoragePath, sha256: rel.SHA256})
+				}
+				files = append(files, entry)
+			}
+			if clientKey != "" {
+				lanPresignCache.mu.RUnlock()
+			}
+
+			if len(misses) > 0 {
+				toStore := make([]lanPresignStoreItem, 0, len(misses))
+				for _, m := range misses {
+					address, err := client.PresignDownload(c.Request.Context(), strings.TrimPrefix(m.storagePath, "s3://"), "", lanCachePresignURLTTL)
+					if err != nil {
+						log.Printf("[lan-cache] presign %s: %v", m.sha256, err)
+						c.Status(http.StatusServiceUnavailable)
+						return
+					}
+					files[m.fileIdx].URL = address
+					if clientKey != "" {
+						toStore = append(toStore, lanPresignStoreItem{storagePath: m.storagePath, url: address})
+					}
+				}
+				lanPresignCache.putBatch(clientKey, toStore, now.Add(lanCachePresignCacheTTL), now)
 			}
 		}
 		okJSON(c, http.StatusOK, gin.H{"files": files})

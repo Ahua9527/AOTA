@@ -28,10 +28,6 @@ const (
 // Content-Range).
 var ErrRangeNotSupported = errors.New("s3: server does not support HTTP Range requests")
 
-type httpStatusCoder interface {
-	HTTPStatusCode() int
-}
-
 // DownloadRange fetches the inclusive byte range [start, end] from key.
 // If the server ignores Range and responds without a valid Content-Range header,
 // DownloadRange closes the response immediately and returns ErrRangeNotSupported.
@@ -53,12 +49,8 @@ func (c *Client) downloadRange(ctx context.Context, key string, start, end int64
 		Range:  aws.String(fmt.Sprintf("bytes=%d-%d", start, end)),
 	})
 	if err != nil {
-		var sc httpStatusCoder
-		if errors.As(err, &sc) {
-			code := sc.HTTPStatusCode()
-			if code == http.StatusMethodNotAllowed || code == http.StatusNotImplemented {
-				return nil, 0, fmt.Errorf("s3 range %s [%d-%d]: %w (%v)", key, start, end, ErrRangeNotSupported, err)
-			}
+		if code := s3HTTPStatusCode(err); code == http.StatusMethodNotAllowed || code == http.StatusNotImplemented {
+			return nil, 0, fmt.Errorf("s3 range %s [%d-%d]: %w (%v)", key, start, end, ErrRangeNotSupported, err)
 		}
 		return nil, 0, fmt.Errorf("s3 range %s [%d-%d]: %w", key, start, end, err)
 	}
@@ -239,8 +231,7 @@ func NewRangeReaderAtWithOptions(ctx context.Context, c *Client, key string, opt
 		if err := r.prefetchTail(); err != nil {
 			// If a caller-supplied size hint was larger than the actual object,
 			// S3 responds with 416; probe HeadObject once and retry tail prefetch.
-			var sc httpStatusCoder
-			if usedHint && errors.As(err, &sc) && sc.HTTPStatusCode() == http.StatusRequestedRangeNotSatisfiable {
+			if usedHint && s3HTTPStatusCode(err) == http.StatusRequestedRangeNotSatisfiable {
 				if realSize, headErr := c.Size(ctx, key); headErr == nil && realSize > 0 && realSize != r.size {
 					r.size = realSize
 					if retryErr := r.prefetchTail(); retryErr == nil {
