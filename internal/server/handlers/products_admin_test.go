@@ -343,7 +343,7 @@ func TestAdminUpdateRelease(t *testing.T) {
 		c.Request = httptest.NewRequest(http.MethodPut, "/admin/api/releases/"+id, strings.NewReader(body))
 		c.Request.Header.Set("Content-Type", "application/json")
 		c.Params = gin.Params{{Key: "releaseID", Value: id}}
-		AdminUpdateRelease(db)(c)
+		AdminUpdateRelease(db, config.Default())(c)
 		var env map[string]any
 		_ = json.Unmarshal(rr.Body.Bytes(), &env)
 		return rr.Code, env
@@ -369,6 +369,16 @@ func TestAdminUpdateRelease(t *testing.T) {
 	if rel["changelog"] != "notes" || rel["channel"] != "beta" || rel["min_os"] != "15.0" ||
 		rel["id"] != "rel_admin_ios" || rel["variant_id"] != "var_admin_ios" || rel["version"] != "1.0.0" {
 		t.Errorf("unexpected release payload: %v", rel)
+	}
+	data := env["data"].(map[string]any)
+	wantPage := "http://example.com/products/admin-suite"
+	wantRelease := wantPage + "?r=rel_admin_ios"
+	if data["page_url"] != wantPage || data["release_url"] != wantRelease || rel["release_url"] != wantRelease {
+		t.Errorf("unexpected install URLs: data=%v", data)
+	}
+	rawBody, _ := json.Marshal(data)
+	if strings.Contains(string(rawBody), "/d/") || strings.Contains(string(rawBody), "download_url") || strings.Contains(string(rawBody), "ios_install") {
+		t.Errorf("release update response must not include direct download links: %s", string(rawBody))
 	}
 
 	// Omitted fields are kept; an explicit "" clears only that field.

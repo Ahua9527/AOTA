@@ -131,10 +131,11 @@ func (a *App) runReleaseResign(ctx context.Context, args []string) error {
 	a.noteIssueContext("release_id", releaseID)
 	a.noteIssueContext("variant_id", vID)
 	a.noteIssueContext("product", pRef)
-	c, _, err := a.newClient(true)
+	c, conf, err := a.newClient(true)
 	if err != nil {
 		return err
 	}
+	var resolvedProduct *client.ProductSummary
 	if releaseID == "" {
 		if vID != "" {
 			stats, err := c.GetVariantStats(ctx, vID)
@@ -147,6 +148,8 @@ func (a *App) runReleaseResign(ctx context.Context, args []string) error {
 			if len(stats.Releases) == 0 {
 				return &client.APIError{StatusCode: 404, Code: "NOT_FOUND", Message: fmt.Sprintf("variant %s has no releases", vID)}
 			}
+			p := stats.Product
+			resolvedProduct = &p
 			releaseID = stats.Releases[0].ID
 		} else {
 			detail, err := c.GetProduct(ctx, pRef)
@@ -165,6 +168,8 @@ func (a *App) runReleaseResign(ctx context.Context, args []string) error {
 			if len(iosWithRel) > 1 {
 				return &UsageError{Code: "AMBIGUOUS_VARIANT", Message: fmt.Sprintf("product %q has multiple iOS variants; specify --variant <id> or <release-id>", pRef)}
 			}
+			p := detail.Product
+			resolvedProduct = &p
 			releaseID = iosWithRel[0].Releases[0].ID
 		}
 	}
@@ -172,7 +177,22 @@ func (a *App) runReleaseResign(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	if resolvedProduct != nil {
+		if res.PageURL == "" {
+			res.PageURL = productPageURL(conf.Server, *resolvedProduct)
+		}
+		if res.ReleaseURL == "" {
+			res.ReleaseURL = releasePageURL(conf.Server, *resolvedProduct, res.ReleaseID)
+		}
+	}
+	if res.PageURL == "" && res.ReleaseURL != "" {
+		res.PageURL = pageURLFromReleaseURL(res.ReleaseURL)
+	}
 	if !*wait {
+		if res.PageURL != "" || res.ReleaseURL != "" {
+			return a.emit(res, "Queued re-signing for release %s (v%s build %d) via %s\nPage URL:    %s\nRelease URL: %s\n",
+				res.ReleaseID, res.Version, res.Build, res.Via, valueOrDash(res.PageURL), valueOrDash(res.ReleaseURL))
+		}
 		return a.emit(res, "Queued re-signing for release %s (v%s build %d) via %s\n", res.ReleaseID, res.Version, res.Build, res.Via)
 	}
 	deadline := time.Now().Add(timeout)
@@ -194,6 +214,8 @@ func (a *App) runReleaseResign(ctx context.Context, args []string) error {
 						if len(shortSHA) > 12 {
 							shortSHA = shortSHA[:12]
 						}
+						pageURL := firstNonEmpty(res.PageURL, productPageURL(conf.Server, detail.Product))
+						releaseURL := firstNonEmpty(res.ReleaseURL, releasePageURL(conf.Server, detail.Product, res.ReleaseID))
 						out := map[string]any{
 							"release_id":   res.ReleaseID,
 							"variant_id":   res.VariantID,
@@ -206,9 +228,11 @@ func (a *App) runReleaseResign(ctx context.Context, args []string) error {
 							"sha256":       rel.SHA256,
 							"device_count": deviceCount,
 							"lan_only":     rel.LANOnly,
+							"page_url":     pageURL,
+							"release_url":  releaseURL,
 						}
-						return a.emit(out, "Re-signed release %s (v%s build %d) via %s (devices=%d, sha256=%s)\n",
-							res.ReleaseID, res.Version, res.Build, res.Via, deviceCount, shortSHA)
+						return a.emit(out, "Re-signed release %s (v%s build %d) via %s (devices=%d, sha256=%s)\nPage URL:    %s\nRelease URL: %s\n",
+							res.ReleaseID, res.Version, res.Build, res.Via, deviceCount, shortSHA, valueOrDash(pageURL), valueOrDash(releaseURL))
 					}
 				}
 			}
@@ -286,7 +310,16 @@ func (a *App) runReleaseUpdate(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	return a.emit(map[string]any{"release": rel}, "Updated release %s (%s build %d)\n", rel.ID, valueOrDash(rel.Version), rel.Build)
+	pageURL := pageURLFromReleaseURL(rel.ReleaseURL)
+	out := map[string]any{"release": rel}
+	if pageURL != "" {
+		out["page_url"] = pageURL
+	}
+	if rel.ReleaseURL != "" {
+		out["release_url"] = rel.ReleaseURL
+		return a.emit(out, "Updated release %s (%s build %d)\nPage URL:    %s\nRelease URL: %s\n", rel.ID, valueOrDash(rel.Version), rel.Build, pageURL, rel.ReleaseURL)
+	}
+	return a.emit(out, "Updated release %s (%s build %d)\n", rel.ID, valueOrDash(rel.Version), rel.Build)
 }
 
 func (a *App) runReleaseList(ctx context.Context, args []string) error {
@@ -309,7 +342,7 @@ func (a *App) runReleaseList(ctx context.Context, args []string) error {
 			return &UsageError{Code: "INVALID_PLATFORM", Message: "unsupported platform " + *platFilter}
 		}
 	}
-	c, _, err := a.newClient(true)
+	c, res, err := a.newClient(true)
 	if err != nil {
 		return err
 	}
@@ -317,6 +350,8 @@ func (a *App) runReleaseList(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	pageURL := productPageURL(res.Server, detail.Product)
+	detail.Product.PageURL = pageURL
 	var items []map[string]any
 	var rows [][]any
 	for _, v := range detail.Variants {
@@ -324,11 +359,12 @@ func (a *App) runReleaseList(ctx context.Context, args []string) error {
 			continue
 		}
 		for _, r := range v.Releases {
+			relURL := releasePageURL(res.Server, detail.Product, r.ID)
 			it := map[string]any{
 				"id": r.ID, "variant_id": v.ID, "platform": v.Platform, "arch": v.Arch, "installer_type": v.InstallerType,
 				"version": r.Version, "build": r.Build, "channel": r.Channel, "min_os": r.MinOS, "size_bytes": r.SizeBytes,
 				"download_count": r.DownloadCount, "file_name": r.FileName, "created_at": r.CreatedAt.Format("2006-01-02T15:04:05Z07:00"),
-				"lan_only": r.LANOnly,
+				"lan_only": r.LANOnly, "release_url": relURL,
 			}
 			if r.ProvisioningProfile != nil {
 				it["provisioning_profile"] = r.ProvisioningProfile
@@ -338,11 +374,14 @@ func (a *App) runReleaseList(ctx context.Context, args []string) error {
 			if r.LANOnly {
 				status = "uploading (office only)"
 			}
-			rows = append(rows, []any{r.ID, v.Platform, valueOrDash(v.Arch), valueOrDash(r.Version), r.Build, r.DownloadCount, status, valueOrDash(r.FileName)})
+			rows = append(rows, []any{r.ID, v.Platform, valueOrDash(v.Arch), valueOrDash(r.Version), r.Build, r.DownloadCount, status, valueOrDash(r.FileName), valueOrDash(relURL)})
 		}
 	}
-	return a.emitTable(map[string]any{"product": detail.Product, "items": items, "total": len(items)},
-		"No releases found.", "RELEASE ID\tPLATFORM\tARCH\tVERSION\tBUILD\tDOWNLOADS\tSTATUS\tFILE", rows, "%s\t%s\t%s\t%s\t%d\t%d\t%s\t%s")
+	if !a.Global.JSON && pageURL != "" {
+		fmt.Fprintf(a.Stdout, "Page URL: %s\n", pageURL)
+	}
+	return a.emitTable(map[string]any{"product": detail.Product, "page_url": pageURL, "items": items, "total": len(items)},
+		"No releases found.", "RELEASE ID\tPLATFORM\tARCH\tVERSION\tBUILD\tDOWNLOADS\tSTATUS\tFILE\tRELEASE URL", rows, "%s\t%s\t%s\t%s\t%d\t%d\t%s\t%s\t%s")
 }
 
 func (a *App) runReleaseParse(ctx context.Context, args []string) error {
@@ -491,6 +530,7 @@ func (a *App) runReleaseUpload(ctx context.Context, args []string) error {
 		}
 	}
 	productCreated, variantCreated := false, false
+	var resolvedProduct *client.ProductSummary
 	if targetVID == "" {
 		if spec.Platform == "" {
 			return &UsageError{Code: "AMBIGUOUS_PLATFORM", Message: fmt.Sprintf("cannot infer platform for %q; pass --platform", spec.FileName)}
@@ -510,6 +550,8 @@ func (a *App) runReleaseUpload(ctx context.Context, args []string) error {
 			}
 			productCreated, detail = true, &client.ProductDetail{Product: *prod}
 		}
+		p := detail.Product
+		resolvedProduct = &p
 		if m := MatchVariant(detail.Variants, spec); m != nil {
 			targetVID = m.ID
 		} else if !meta.createMissing {
@@ -548,15 +590,30 @@ func (a *App) runReleaseUpload(ctx context.Context, args []string) error {
 		a.finishProgress()
 	}
 	a.confirmUploads(pending)
+	pageURL := res.URLs.Page
+	releaseURL := res.URLs.ReleasePage
+	if resolvedProduct != nil {
+		pageURL = firstNonEmpty(pageURL, productPageURL(conf.Server, *resolvedProduct))
+		releaseURL = firstNonEmpty(releaseURL, releasePageURL(conf.Server, *resolvedProduct, res.Release.ID))
+	}
+	res.URLs.Page = pageURL
+	res.URLs.ReleasePage = releaseURL
 	if a.Global.JSON {
-		a.writeJSON(map[string]any{"product_created": productCreated, "variant_created": variantCreated, "smart_upload": smart, "replayed": res.Replayed, "app": res.App, "release": res.Release, "urls": res.URLs})
+		out := map[string]any{
+			"product_created": productCreated, "variant_created": variantCreated, "smart_upload": smart, "replayed": res.Replayed,
+			"app": res.App, "release": res.Release, "urls": res.URLs,
+		}
+		if pageURL != "" {
+			out["page_url"] = pageURL
+		}
+		if releaseURL != "" {
+			out["release_url"] = releaseURL
+		}
+		a.writeJSON(out)
 		return nil
 	}
-	fmt.Fprintf(a.Stdout, "Uploaded %s -> release %s (%s build %d)\nPage URL:     %s\nRelease URL:  %s\nDownload URL: %s\n",
-		spec.FileName, res.Release.ID, valueOrDash(res.Release.Version), res.Release.Build, res.URLs.Page, res.URLs.ReleasePage, res.URLs.Download)
-	if res.URLs.IOSInstall != "" && res.App.Platform == "ios" {
-		fmt.Fprintf(a.Stdout, "iOS Install:  %s\n", res.URLs.IOSInstall)
-	}
+	fmt.Fprintf(a.Stdout, "Uploaded %s -> release %s (%s build %d)\nPage URL:     %s\nRelease URL:  %s\n",
+		spec.FileName, res.Release.ID, valueOrDash(res.Release.Version), res.Release.Build, pageURL, releaseURL)
 	if res.Replayed {
 		fmt.Fprintln(a.Stdout, replayedNote)
 	}
@@ -819,9 +876,7 @@ func (a *App) runReleasePublish(ctx context.Context, args []string) error {
 		ReleaseID      string `json:"release_id,omitempty"`
 		Version        string `json:"version,omitempty"`
 		Build          int64  `json:"build,omitempty"`
-		DownloadURL    string `json:"download_url,omitempty"`
 		ReleaseURL     string `json:"release_url,omitempty"`
-		IOSInstallURL  string `json:"ios_install_url,omitempty"`
 		LANOnly        bool   `json:"lan_only,omitempty"`
 		Replayed       bool   `json:"replayed,omitempty"`
 	}
@@ -1041,6 +1096,7 @@ func (a *App) runReleasePublish(ctx context.Context, args []string) error {
 	}
 	wg.Wait()
 
+	firstPageURL := ""
 	for i := range ops {
 		op := &ops[i]
 		for _, idx := range op.items {
@@ -1049,11 +1105,9 @@ func (a *App) runReleasePublish(ctx context.Context, args []string) error {
 				continue
 			}
 			up := op.res
+			firstPageURL = firstNonEmpty(firstPageURL, up.URLs.Page)
 			results[idx].Success, results[idx].ReleaseID, results[idx].Version, results[idx].Build = true, up.Release.ID, up.Release.Version, up.Release.Build
-			results[idx].DownloadURL, results[idx].ReleaseURL, results[idx].LANOnly, results[idx].Replayed = up.URLs.Download, up.URLs.ReleasePage, up.Release.LANOnly, up.Replayed
-			if planItems[idx].Spec.Platform == "ios" {
-				results[idx].IOSInstallURL = up.URLs.IOSInstall
-			}
+			results[idx].ReleaseURL, results[idx].LANOnly, results[idx].Replayed = firstNonEmpty(up.URLs.ReleasePage, releasePageURL(res.Server, product, up.Release.ID)), up.Release.LANOnly, up.Replayed
 		}
 	}
 
@@ -1081,7 +1135,7 @@ func (a *App) runReleasePublish(ctx context.Context, args []string) error {
 	if failed == 0 && publishErr == nil {
 		a.confirmUploads(pending...)
 	}
-	pageURL := res.Server + "/products/" + product.Slug
+	pageURL := firstNonEmpty(firstPageURL, productPageURL(res.Server, product))
 	summary := map[string]any{"product": product, "product_created": productCreated, "product_published": product.Published, "page_url": pageURL, "total": len(results), "succeeded": succeeded, "failed": failed, "results": results}
 	var retErr error
 	if failed > 0 && succeeded > 0 {
@@ -1125,7 +1179,7 @@ func (a *App) runReleasePublish(ctx context.Context, args []string) error {
 		rows := make([][]any, 0, len(results))
 		lanOnly := false
 		for _, r := range results {
-			st, det := "OK", r.DownloadURL
+			st, det := "OK", r.ReleaseURL
 			if !r.Success {
 				st, det = "FAIL", r.Error
 			} else if r.LANOnly {

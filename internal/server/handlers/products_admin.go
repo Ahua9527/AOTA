@@ -981,7 +981,7 @@ func releaseFieldUpdates(input adminReleaseUpdateInput) (map[string]any, error) 
 }
 
 // AdminUpdateRelease partially updates release metadata: omitted fields are kept, "" clears a field.
-func AdminUpdateRelease(db *gorm.DB) gin.HandlerFunc {
+func AdminUpdateRelease(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var input adminReleaseUpdateInput
 		if err := c.ShouldBindJSON(&input); err != nil {
@@ -1012,6 +1012,21 @@ func AdminUpdateRelease(db *gorm.DB) gin.HandlerFunc {
 		}
 		item := adminReleaseItem(r)
 		item["variant_id"] = r.VariantID
+		var p store.Product
+		if err := db.Select("products.id, products.slug").
+			Joins("INNER JOIN variants ON variants.product_id = products.id").
+			Where("variants.id = ?", r.VariantID).First(&p).Error; err == nil {
+			effectiveCfg := cfg
+			if effectiveCfg == nil {
+				effectiveCfg = config.Default()
+			}
+			domains := resolvePublicDomains(c, db, effectiveCfg)
+			pageURL := productPageURL(domains, p)
+			releaseURL := releasePageURL(domains, p, r.ID)
+			item["release_url"] = releaseURL
+			okJSON(c, http.StatusOK, gin.H{"release": item, "page_url": pageURL, "release_url": releaseURL})
+			return
+		}
 		okJSON(c, http.StatusOK, gin.H{"release": item})
 	}
 }
