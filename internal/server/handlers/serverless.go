@@ -13,8 +13,11 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -37,13 +40,86 @@ const (
 	resignJobStatusRun    = "running"
 	resignJobStatusDone   = "done"
 	resignJobStatusFailed = "failed"
+
+	gcpTokenRefreshSkew                  = 60 * time.Second
+	defaultGCPTokenTTL                   = 5 * time.Minute
+	maxGCPTokenCacheEntries              = 16
+	defaultServerlessDispatchConcurrency = 8
 )
 
 var (
 	gcpMetadataTokenURL  = "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
 	gcpCloudTasksBaseURL = "https://cloudtasks.googleapis.com/v2"
-	serverlessHTTPClient = &http.Client{Timeout: 10 * time.Second}
+	serverlessHTTPClient = newServerlessHTTPClient()
+	gcpTokenNow          = time.Now
 )
+
+func newServerlessHTTPClient() *http.Client {
+	if tr, ok := http.DefaultTransport.(*http.Transport); ok {
+		cloned := tr.Clone()
+		cloned.MaxIdleConns = 64
+		cloned.MaxIdleConnsPerHost = 16
+		cloned.IdleConnTimeout = 90 * time.Second
+		return &http.Client{Timeout: 10 * time.Second, Transport: cloned}
+	}
+	return &http.Client{Timeout: 10 * time.Second}
+}
+
+var serverlessDBs sync.Map
+
+func markServerlessDB(db *gorm.DB, cfg *config.Config) {
+	if db != nil && cfg != nil && cfg.Server.Serverless {
+		serverlessDBs.Store(db, struct{}{})
+	}
+}
+
+func isServerlessMode(db *gorm.DB) bool {
+	if v := strings.TrimSpace(os.Getenv("AOTA_SERVERLESS")); v != "" {
+		if enabled, err := strconv.ParseBool(v); err == nil && enabled {
+			return true
+		}
+	}
+	if db != nil {
+		if _, ok := serverlessDBs.Load(db); ok {
+			return true
+		}
+	}
+	return false
+}
+
+type cachedGCPToken struct {
+	token     string
+	expiresAt time.Time
+}
+
+type gcpTokenFlight struct {
+	done  chan struct{}
+	token string
+	err   error
+}
+
+var gcpTokenCache = struct {
+	mu       sync.Mutex
+	entries  map[string]cachedGCPToken
+	inflight map[string]*gcpTokenFlight
+}{
+	entries:  map[string]cachedGCPToken{},
+	inflight: map[string]*gcpTokenFlight{},
+}
+
+func invalidateGCPMetadataToken(tokenURL, expectedToken string) {
+	gcpTokenCache.mu.Lock()
+	if cur, ok := gcpTokenCache.entries[tokenURL]; ok && (expectedToken == "" || cur.token == expectedToken) {
+		delete(gcpTokenCache.entries, tokenURL)
+	}
+	gcpTokenCache.mu.Unlock()
+}
+
+func resetGCPMetadataTokenCache() {
+	gcpTokenCache.mu.Lock()
+	clear(gcpTokenCache.entries)
+	gcpTokenCache.mu.Unlock()
+}
 
 // signServerlessRequest computes sha256=<hex HMAC-SHA256(secret, ts + "\n" + method + "\n" + path + "\n" + sha256Hex(body))>.
 func signServerlessRequest(secret []byte, timestamp, method, path string, body []byte) string {
@@ -129,35 +205,115 @@ func dispatchServerlessJob(ctx context.Context, cfg *config.Config, kind, id str
 }
 
 func fetchGCPMetadataToken(ctx context.Context) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, gcpMetadataTokenURL, nil)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return "", err
+	}
+	tokenURL := gcpMetadataTokenURL
+	now := gcpTokenNow()
+
+	gcpTokenCache.mu.Lock()
+	if entry, ok := gcpTokenCache.entries[tokenURL]; ok && entry.token != "" && now.Before(entry.expiresAt) {
+		gcpTokenCache.mu.Unlock()
+		return entry.token, nil
+	}
+	if flight, ok := gcpTokenCache.inflight[tokenURL]; ok {
+		gcpTokenCache.mu.Unlock()
+		select {
+		case <-flight.done:
+			return flight.token, flight.err
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	flight := &gcpTokenFlight{done: make(chan struct{})}
+	gcpTokenCache.inflight[tokenURL] = flight
+	gcpTokenCache.mu.Unlock()
+
+	go func() {
+		fetchCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		tok, ttl, err := fetchGCPMetadataTokenUncached(fetchCtx, tokenURL)
+
+		gcpTokenCache.mu.Lock()
+		if err == nil && tok != "" && ttl > 0 {
+			fetchedAt := gcpTokenNow()
+			if len(gcpTokenCache.entries) >= maxGCPTokenCacheEntries {
+				for k, v := range gcpTokenCache.entries {
+					if !fetchedAt.Before(v.expiresAt) {
+						delete(gcpTokenCache.entries, k)
+					}
+				}
+				if len(gcpTokenCache.entries) >= maxGCPTokenCacheEntries {
+					var oldestKey string
+					var oldestExp time.Time
+					first := true
+					for k, v := range gcpTokenCache.entries {
+						if first || v.expiresAt.Before(oldestExp) {
+							oldestKey, oldestExp, first = k, v.expiresAt, false
+						}
+					}
+					delete(gcpTokenCache.entries, oldestKey)
+				}
+			}
+			gcpTokenCache.entries[tokenURL] = cachedGCPToken{
+				token:     tok,
+				expiresAt: fetchedAt.Add(ttl),
+			}
+		}
+		delete(gcpTokenCache.inflight, tokenURL)
+		flight.token = tok
+		flight.err = err
+		close(flight.done)
+		gcpTokenCache.mu.Unlock()
+	}()
+
+	select {
+	case <-flight.done:
+		return flight.token, flight.err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+func fetchGCPMetadataTokenUncached(ctx context.Context, tokenURL string) (string, time.Duration, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, tokenURL, nil)
+	if err != nil {
+		return "", 0, err
 	}
 	req.Header.Set("Metadata-Flavor", "Google")
 	resp, err := serverlessHTTPClient.Do(req)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("metadata token HTTP %d", resp.StatusCode)
+		return "", 0, fmt.Errorf("metadata token HTTP %d", resp.StatusCode)
 	}
 	var out struct {
 		AccessToken string `json:"access_token"`
+		ExpiresIn   *int   `json:"expires_in"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil || out.AccessToken == "" {
-		return "", errors.New("metadata server returned no access_token")
+		return "", 0, errors.New("metadata server returned no access_token")
 	}
-	return out.AccessToken, nil
+	ttl := defaultGCPTokenTTL
+	if out.ExpiresIn != nil {
+		ttl = time.Duration(*out.ExpiresIn)*time.Second - gcpTokenRefreshSkew
+		if ttl < 0 {
+			ttl = 0
+		}
+	}
+	return out.AccessToken, ttl, nil
 }
 
 func dispatchCloudTask(ctx context.Context, cfg *config.Config, kind, id string) error {
 	dctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
+	tokenURL := gcpMetadataTokenURL
 	token, err := fetchGCPMetadataToken(dctx)
 	if err != nil {
 		return err
@@ -189,21 +345,122 @@ func dispatchCloudTask(ctx context.Context, cfg *config.Config, kind, id string)
 		return err
 	}
 	endpoint := strings.TrimRight(gcpCloudTasksBaseURL, "/") + "/" + cfg.Server.CloudTasks.Queue + "/tasks"
-	req, err := http.NewRequestWithContext(dctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	status, err := postCloudTask(dctx, endpoint, token, body)
 	if err != nil {
 		return err
+	}
+	// If a cached token was revoked or expired early, invalidate and retry once.
+	if status == http.StatusUnauthorized {
+		invalidateGCPMetadataToken(tokenURL, token)
+		token, err = fetchGCPMetadataToken(dctx)
+		if err != nil {
+			return err
+		}
+		status, err = postCloudTask(dctx, endpoint, token, body)
+		if err != nil {
+			return err
+		}
+	}
+	if status < 200 || status >= 300 {
+		return fmt.Errorf("cloud tasks HTTP %d", status)
+	}
+	return nil
+}
+
+func postCloudTask(ctx context.Context, endpoint, token string, body []byte) (int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return 0, err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := serverlessHTTPClient.Do(req)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("cloud tasks HTTP %d", resp.StatusCode)
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	_ = resp.Body.Close()
+	return resp.StatusCode, nil
+}
+
+type serverlessTask struct {
+	Kind string
+	ID   string
+}
+
+// dispatchCloudTasksBatch dispatches a slice of Cloud Tasks using a bounded
+// worker pool (default 8 workers) while sharing the cached GCP metadata token
+// and returning per-task errors aligned with tasks.
+func dispatchCloudTasksBatch(ctx context.Context, cfg *config.Config, tasks []serverlessTask, maxConcurrency int) []error {
+	if len(tasks) == 0 {
+		return nil
 	}
-	return nil
+	if maxConcurrency <= 0 {
+		maxConcurrency = defaultServerlessDispatchConcurrency
+	}
+	workers := min(maxConcurrency, len(tasks))
+	errs := make([]error, len(tasks))
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			defer wg.Done()
+			for {
+				idx := int(next.Add(1) - 1)
+				if idx >= len(tasks) {
+					return
+				}
+				if err := ctx.Err(); err != nil {
+					errs[idx] = err
+					continue
+				}
+				errs[idx] = dispatchCloudTask(ctx, cfg, tasks[idx].Kind, tasks[idx].ID)
+			}
+		}()
+	}
+	wg.Wait()
+	return errs
+}
+
+// dispatchServerlessJobsBatch dispatches multiple serverless jobs concurrently
+// with bounded concurrency, preserving per-task error reporting.
+func dispatchServerlessJobsBatch(ctx context.Context, cfg *config.Config, tasks []serverlessTask, maxConcurrency int) []error {
+	if cfg == nil || !cfg.Server.Serverless || len(tasks) == 0 {
+		return nil
+	}
+	if cfg.Server.CloudTasks.Queue != "" {
+		return dispatchCloudTasksBatch(ctx, cfg, tasks, maxConcurrency)
+	}
+	if cfg.Server.TaskDispatchURL == "" {
+		return nil
+	}
+	if maxConcurrency <= 0 {
+		maxConcurrency = defaultServerlessDispatchConcurrency
+	}
+	workers := min(maxConcurrency, len(tasks))
+	errs := make([]error, len(tasks))
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			defer wg.Done()
+			for {
+				idx := int(next.Add(1) - 1)
+				if idx >= len(tasks) {
+					return
+				}
+				if err := ctx.Err(); err != nil {
+					errs[idx] = err
+					continue
+				}
+				errs[idx] = dispatchWebhookTask(ctx, cfg, tasks[idx].Kind, tasks[idx].ID)
+			}
+		}()
+	}
+	wg.Wait()
+	return errs
 }
 
 func dispatchWebhookTask(ctx context.Context, cfg *config.Config, kind, id string) error {
@@ -227,7 +484,8 @@ func dispatchWebhookTask(ctx context.Context, cfg *config.Config, kind, id strin
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	_ = resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("task dispatch HTTP %d", resp.StatusCode)
 	}
@@ -235,6 +493,7 @@ func dispatchWebhookTask(ctx context.Context, cfg *config.Config, kind, id strin
 }
 
 func enqueueServerlessResignJob(db *gorm.DB, cfg *config.Config, rel store.Release, devices []store.IOSDevice) (string, error) {
+	markServerlessDB(db, cfg)
 	newIDs := make([]string, 0, len(devices))
 	seen := map[string]bool{}
 	for _, d := range devices {
@@ -443,6 +702,7 @@ func runPendingDirectUploads(db *gorm.DB, cfg *config.Config, limit int) int {
 // pending direct uploads, pending iOS re-sign jobs, stale upload expiry,
 // orphan object cleanup, and scheduled backup (when enabled and due).
 func ServerlessTick(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
+	markServerlessDB(db, cfg)
 	return func(c *gin.Context) {
 		ctx := c.Request.Context()
 		now := time.Now()
@@ -490,6 +750,7 @@ func ServerlessRunUploadJob(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 }
 
 func ServerlessRunResignJob(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
+	markServerlessDB(db, cfg)
 	return func(c *gin.Context) {
 		id := strings.TrimSpace(c.Param("jobID"))
 		if id == "" {

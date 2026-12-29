@@ -4,19 +4,34 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
 	"github.com/Ahua9527/AOTA/internal/apple"
 	"github.com/Ahua9527/AOTA/internal/config"
+	s3client "github.com/Ahua9527/AOTA/internal/s3"
 	"github.com/Ahua9527/AOTA/internal/store"
 )
 
@@ -428,5 +443,321 @@ func TestManualIOSResignEndpointAndPermissions(t *testing.T) {
 	}
 	if w := post(relIOS.ID, `{}`); w.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("disabled signing: got %d (%s), want 422", w.Code, w.Body.String())
+	}
+}
+
+func makeStapledDMGBytes(totalSize int) []byte {
+	data := make([]byte, totalSize)
+	ticket := []byte("s8ch stapled dmg ticket")
+	blobSize := 8 + len(ticket)
+	signatureSize := 12 + 8 + blobSize
+	signatureOffset := totalSize - dmgKolySize - signatureSize
+	binary.BigEndian.PutUint32(data[signatureOffset:], codeSignatureSuperBlobMagic)
+	binary.BigEndian.PutUint32(data[signatureOffset+4:], uint32(signatureSize))
+	binary.BigEndian.PutUint32(data[signatureOffset+8:], 1)
+	binary.BigEndian.PutUint32(data[signatureOffset+12:], notarizationTicketSlot)
+	binary.BigEndian.PutUint32(data[signatureOffset+16:], 20)
+	binary.BigEndian.PutUint32(data[signatureOffset+20:], codeSignatureBlobWrapperMagic)
+	binary.BigEndian.PutUint32(data[signatureOffset+24:], uint32(blobSize))
+	copy(data[signatureOffset+28:], ticket)
+	footer := data[len(data)-dmgKolySize:]
+	copy(footer, []byte("koly"))
+	binary.BigEndian.PutUint64(footer[dmgCodeSignatureOffset:], uint64(signatureOffset))
+	binary.BigEndian.PutUint64(footer[dmgCodeSignatureSize:], uint64(signatureSize))
+	return data
+}
+
+func makeStapledPKGBytes(totalSize int) []byte {
+	const ticketSize = 20
+	data := make([]byte, totalSize)
+	terminator := len(data) - 16 - ticketSize - 16
+	copy(data[terminator:], []byte("t8lr"))
+	binary.LittleEndian.PutUint16(data[terminator+4:], 1)
+	binary.LittleEndian.PutUint16(data[terminator+6:], 1)
+	copy(data[terminator+16:], []byte("s8ch stapled ticket!"))
+	trailer := len(data) - 16
+	copy(data[trailer:], []byte("t8lr"))
+	binary.LittleEndian.PutUint16(data[trailer+4:], 1)
+	binary.LittleEndian.PutUint16(data[trailer+6:], 2)
+	binary.LittleEndian.PutUint32(data[trailer+8:], ticketSize)
+	return data
+}
+
+func serveStaticRangeObject(t *testing.T, data []byte) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+			w.Header().Set("Accept-Ranges", "bytes")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		rng := r.Header.Get("Range")
+		if strings.HasPrefix(rng, "bytes=") {
+			parts := strings.SplitN(strings.TrimPrefix(rng, "bytes="), "-", 2)
+			s, _ := strconv.Atoi(parts[0])
+			e, _ := strconv.Atoi(parts[1])
+			if e >= len(data) {
+				e = len(data) - 1
+			}
+			slice := data[s : e+1]
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", s, e, len(data)))
+			w.Header().Set("Content-Length", strconv.Itoa(len(slice)))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(slice)
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+		_, _ = w.Write(data)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestDetectMacNotarizationReaderAtS3Range(t *testing.T) {
+	t.Run("16MB S3 DMG inspects in 1 tail Range request", func(t *testing.T) {
+		dmg := makeStapledDMGBytes(16 << 20)
+		srv := serveStaticRangeObject(t, dmg)
+		cloud := s3client.NewClient(srv.URL, "bucket", "ak", "sk")
+
+		ra, err := s3client.NewRangeReaderAt(context.Background(), cloud, "uploads/app.dmg", int64(len(dmg)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !detectMacNotarizationReaderAt(".dmg", ra, ra.Size()) {
+			t.Fatal("expected stapled S3 DMG to be detected as notarized")
+		}
+		if ra.Requests() != 1 || ra.BytesFetched() != s3client.DefaultRangeBlockSize {
+			t.Fatalf("expected 1 Range request of %d bytes, got reqs=%d bytes=%d",
+				s3client.DefaultRangeBlockSize, ra.Requests(), ra.BytesFetched())
+		}
+	})
+
+	t.Run("16MB S3 PKG inspects in 1 tail Range request", func(t *testing.T) {
+		pkg := makeStapledPKGBytes(16 << 20)
+		srv := serveStaticRangeObject(t, pkg)
+		cloud := s3client.NewClient(srv.URL, "bucket", "ak", "sk")
+
+		ra, err := s3client.NewRangeReaderAt(context.Background(), cloud, "uploads/app.pkg", int64(len(pkg)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !detectMacNotarizationReaderAt(".pkg", ra, ra.Size()) {
+			t.Fatal("expected stapled S3 PKG to be detected as notarized")
+		}
+		if ra.Requests() != 1 || ra.BytesFetched() != s3client.DefaultRangeBlockSize {
+			t.Fatalf("expected 1 Range request of %d bytes, got reqs=%d bytes=%d",
+				s3client.DefaultRangeBlockSize, ra.Requests(), ra.BytesFetched())
+		}
+	})
+
+	t.Run("8MB S3 ZIP inspects via Range without full download", func(t *testing.T) {
+		var raw bytes.Buffer
+		zw := zip.NewWriter(&raw)
+		w, _ := zw.Create("Demo.app/Contents/CodeResources")
+		_, _ = w.Write([]byte("s8ch stapled zip ticket"))
+		hw, _ := zw.CreateHeader(&zip.FileHeader{Name: "Demo.app/Contents/MacOS/Demo", Method: zip.Store})
+		_, _ = hw.Write(make([]byte, 8<<20))
+		_ = zw.Close()
+		zipData := raw.Bytes()
+
+		srv := serveStaticRangeObject(t, zipData)
+		cloud := s3client.NewClient(srv.URL, "bucket", "ak", "sk")
+
+		ra, err := s3client.NewRangeReaderAt(context.Background(), cloud, "uploads/app.zip", int64(len(zipData)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !detectMacNotarizationReaderAt(".zip", ra, ra.Size()) {
+			t.Fatal("expected stapled S3 ZIP to be detected as notarized")
+		}
+		if ra.BytesFetched() >= 1<<20 {
+			t.Fatalf("expected < 1 MiB fetched for 8 MiB ZIP, got %d bytes", ra.BytesFetched())
+		}
+	})
+
+	t.Run("unnotarized DMG returns false", func(t *testing.T) {
+		plain := make([]byte, 2048)
+		if detectMacNotarizationReaderAt(".dmg", bytes.NewReader(plain), int64(len(plain))) {
+			t.Fatal("plain bytes must not be classified as notarized")
+		}
+	})
+}
+
+func makeTestSelfSignedCert(t *testing.T) *x509.Certificate {
+	t.Helper()
+	pk, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "Test Dist"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &pk.PublicKey, pk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cert
+}
+
+func makeTestApplePEM(t *testing.T) string {
+	t.Helper()
+	pk, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(pk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))
+}
+
+type testAppleTransport struct {
+	target *url.URL
+	base   http.RoundTripper
+}
+
+func (rt *testAppleTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Host == "api.appstoreconnect.apple.com" {
+		clone := req.Clone(req.Context())
+		clone.URL.Scheme = rt.target.Scheme
+		clone.URL.Host = rt.target.Host
+		clone.Host = rt.target.Host
+		return rt.base.RoundTrip(clone)
+	}
+	return rt.base.RoundTrip(req)
+}
+
+func TestAdHocProfileFetcherAsyncDeleteAndGenerationGuard(t *testing.T) {
+	resetAppleClientCache()
+	t.Cleanup(resetAppleClientCache)
+
+	cert := makeTestSelfSignedCert(t)
+	certB64 := base64.StdEncoding.EncodeToString(cert.Raw)
+	profileB64 := base64.StdEncoding.EncodeToString([]byte("mock-mobileprovision"))
+
+	var mu sync.Mutex
+	var deleted []string
+	var profileSeq atomic.Int64
+	deleteCh := make(chan string, 16)
+	var deleteDelay time.Duration
+
+	appleSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/devices":
+			_, _ = w.Write([]byte(`{"data":[{"id":"D1","attributes":{"udid":"00008140-AAA","deviceClass":"IPHONE"}}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/certificates":
+			_, _ = w.Write([]byte(`{"data":[{"id":"CERT1","attributes":{"certificateType":"DISTRIBUTION","certificateContent":"` + certB64 + `"}}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/bundleIds":
+			_, _ = w.Write([]byte(`{"data":[{"id":"BID1","attributes":{"identifier":"com.example.async"}}]}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/profiles":
+			id := fmt.Sprintf("P_NEW_%d", profileSeq.Add(1))
+			_, _ = w.Write([]byte(`{"data":{"id":"` + id + `","attributes":{"profileContent":"` + profileB64 + `"}}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/bundleIds/BID1/profiles":
+			_, _ = w.Write([]byte(`{"data":[` +
+				`{"id":"P_OLD_1","attributes":{"name":"AOTA 20260101000001 com.example.async","profileType":"IOS_APP_ADHOC"}},` +
+				`{"id":"P_OLD_2","attributes":{"name":"AOTA 20260101000002 com.example.async","profileType":"IOS_APP_ADHOC"}},` +
+				`{"id":"P_OLD_3","attributes":{"name":"AOTA 20260101000003 com.example.async","profileType":"IOS_APP_ADHOC"}},` +
+				`{"id":"P_EXT","attributes":{"name":"Manual Xcode Profile","profileType":"IOS_APP_ADHOC"}},` +
+				`{"id":"P_NEW_1","attributes":{"name":"AOTA 20260101000009 com.example.async","profileType":"IOS_APP_ADHOC"}}` +
+				`]}`))
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/v1/profiles/"):
+			mu.Lock()
+			d := deleteDelay
+			mu.Unlock()
+			if d > 0 {
+				time.Sleep(d)
+			}
+			id := strings.TrimPrefix(r.URL.Path, "/v1/profiles/")
+			mu.Lock()
+			deleted = append(deleted, id)
+			mu.Unlock()
+			deleteCh <- id
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer appleSrv.Close()
+
+	u, _ := url.Parse(appleSrv.URL)
+	origTransport := http.DefaultTransport
+	http.DefaultTransport = &testAppleTransport{target: u, base: appleSrv.Client().Transport}
+	defer func() { http.DefaultTransport = origTransport }()
+
+	db := openEventsTestDB(t)
+	key := make([]byte, 32)
+	settings := store.SystemSettings{
+		AppleKeyID:      "K_ASYNC",
+		AppleIssuerID:   "ISS_ASYNC",
+		ApplePrivateKey: makeTestApplePEM(t),
+		AppleTeamID:     "TEAM_ASYNC",
+	}
+
+	// Non-serverless mode: returns immediately while deleting 3 old AOTA profiles in background.
+	mu.Lock()
+	deleteDelay = 40 * time.Millisecond
+	mu.Unlock()
+
+	t0 := time.Now()
+	fetcher := adHocProfileFetcherWithOptions(db, key, settings, "var_async", false)
+	content, err := fetcher("com.example.async", cert, nil)
+	elapsed := time.Since(t0)
+	if err != nil || string(content) != "mock-mobileprovision" {
+		t.Fatalf("async fetch failed: content=%q err=%v", content, err)
+	}
+	// 3 serial 40ms DELETEs would take >=120ms synchronously; async must return much faster.
+	if elapsed >= 100*time.Millisecond {
+		t.Fatalf("expected async profile issuance to return before slow DELETEs, took %v", elapsed)
+	}
+	for i := 0; i < 3; i++ {
+		select {
+		case <-deleteCh:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for async profile deletion #%d", i+1)
+		}
+	}
+	mu.Lock()
+	gotDeleted := append([]string(nil), deleted...)
+	deleted = nil
+	deleteDelay = 0
+	mu.Unlock()
+	if strings.Join(gotDeleted, ",") != "P_OLD_1,P_OLD_2,P_OLD_3" {
+		t.Fatalf("unexpected async deleted profiles: %v", gotDeleted)
+	}
+
+	// Generation guard: an older generation must immediately abort without deleting anything.
+	oldGen := nextBundleProfileGen("BID1")
+	_ = nextBundleProfileGen("BID1") // simulate newer profile creation starting
+	client, err := getCachedAppleClient(settings.AppleKeyID, settings.AppleIssuerID, settings.ApplePrivateKey, settings.AppleTeamID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deleteOldAOTAProfilesWithTimeout(client, "BID1", "P_NEW_1", oldGen, time.Second)
+	mu.Lock()
+	if len(deleted) != 0 {
+		mu.Unlock()
+		t.Fatalf("superseded generation must not delete any profiles, deleted=%v", deleted)
+	}
+	mu.Unlock()
+
+	// Serverless mode (syncDelete=true): deletes synchronously before returning.
+	fetcherSync := adHocProfileFetcherWithOptions(db, key, settings, "var_sync", true)
+	if _, err := fetcherSync("com.example.async", cert, nil); err != nil {
+		t.Fatalf("sync fetch failed: %v", err)
+	}
+	mu.Lock()
+	syncCount := len(deleted)
+	mu.Unlock()
+	if syncCount < 3 {
+		t.Fatalf("expected synchronous deletion of old AOTA profiles in serverless mode, got %d", syncCount)
 	}
 }

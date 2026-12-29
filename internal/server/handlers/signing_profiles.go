@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -33,12 +34,16 @@ import (
 // bundle ID if needed, stores it for the variant, and deletes the Ad Hoc
 // profiles AOTA created before for that bundle ID.
 func adHocProfileFetcher(db *gorm.DB, key []byte, settings store.SystemSettings, variantID string) func(string, *x509.Certificate, []byte) ([]byte, error) {
+	return adHocProfileFetcherWithOptions(db, key, settings, variantID, isServerlessMode(db))
+}
+
+func adHocProfileFetcherWithOptions(db *gorm.DB, key []byte, settings store.SystemSettings, variantID string, syncDelete bool) func(string, *x509.Certificate, []byte) ([]byte, error) {
 	var client *apple.Client
 	var devices []apple.Device
 	var certID string
 	return func(id string, cert *x509.Certificate, current []byte) ([]byte, error) {
 		if client == nil {
-			c, err := apple.NewClient(settings.AppleKeyID, settings.AppleIssuerID, settings.ApplePrivateKey, settings.AppleTeamID)
+			c, err := getCachedAppleClient(settings.AppleKeyID, settings.AppleIssuerID, settings.ApplePrivateKey, settings.AppleTeamID)
 			if err != nil {
 				return nil, errors.New("App Store Connect API key is not configured in system settings")
 			}
@@ -65,26 +70,37 @@ func adHocProfileFetcher(db *gorm.DB, key []byte, settings store.SystemSettings,
 			}
 		}
 		adHocProfileMu.Lock()
-		defer adHocProfileMu.Unlock()
 		bundle, err := client.FindBundleID(id)
 		if err == nil && bundle == nil {
 			bundle, err = client.CreateBundleID(id, bundleIDName(id))
 		}
 		if err != nil {
+			adHocProfileMu.Unlock()
 			return nil, err
 		}
+		// Advance generation BEFORE CreateAdHocProfile so any in-flight async
+		// cleanup from an earlier issuance aborts before touching the new profile.
+		gen := nextBundleProfileGen(bundle.ID)
 		deviceIDs := make([]string, len(devices))
 		for i, d := range devices {
 			deviceIDs[i] = d.ID
 		}
 		profile, content, err := client.CreateAdHocProfile(bundle.ID, id, certID, deviceIDs, time.Now())
 		if err != nil {
+			adHocProfileMu.Unlock()
 			return nil, err
 		}
 		if _, err := saveSigningSecret(db, key, variantID, "profiles/"+id+".mobileprovision", content); err != nil {
+			adHocProfileMu.Unlock()
 			return nil, errors.New("could not store the new Ad Hoc profile")
 		}
-		deleteOldAOTAProfiles(client, bundle.ID, profile.ID)
+		adHocProfileMu.Unlock()
+
+		if syncDelete {
+			deleteOldAOTAProfilesWithTimeout(client, bundle.ID, profile.ID, gen, oldProfileDeleteTimeout)
+		} else {
+			go deleteOldAOTAProfilesWithTimeout(client, bundle.ID, profile.ID, gen, oldProfileDeleteTimeout)
+		}
 		return content, nil
 	}
 }
@@ -92,6 +108,30 @@ func adHocProfileFetcher(db *gorm.DB, key []byte, settings store.SystemSettings,
 // adHocProfileMu serializes profile creation, so the profile stored last is
 // never one a concurrent signing deleted from the Apple account.
 var adHocProfileMu sync.Mutex
+
+const oldProfileDeleteTimeout = 30 * time.Second
+
+var (
+	bundleProfileGenMu sync.Mutex
+	bundleProfileGen   = map[string]uint64{}
+)
+
+func nextBundleProfileGen(bundleResourceID string) uint64 {
+	bundleProfileGenMu.Lock()
+	defer bundleProfileGenMu.Unlock()
+	bundleProfileGen[bundleResourceID]++
+	return bundleProfileGen[bundleResourceID]
+}
+
+func isBundleProfileGenCurrent(bundleResourceID string, gen uint64) bool {
+	if gen == 0 {
+		return true
+	}
+	bundleProfileGenMu.Lock()
+	cur := bundleProfileGen[bundleResourceID]
+	bundleProfileGenMu.Unlock()
+	return cur == gen
+}
 
 // aotaProfileName matches the names CreateAdHocProfile gives profiles.
 var aotaProfileName = regexp.MustCompile(`^AOTA \d{14} `)
@@ -101,12 +141,29 @@ var aotaProfileName = regexp.MustCompile(`^AOTA \d{14} `)
 // with a deleted profile still install: the profile is embedded in the IPA.
 // It only keeps the Apple account tidy, so failures are logged, not returned.
 func deleteOldAOTAProfiles(client *apple.Client, bundleResourceID, keep string) {
+	deleteOldAOTAProfilesWithTimeout(client, bundleResourceID, keep, 0, oldProfileDeleteTimeout)
+}
+
+func deleteOldAOTAProfilesWithTimeout(client *apple.Client, bundleResourceID, keep string, gen uint64, timeout time.Duration) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	if !isBundleProfileGenCurrent(bundleResourceID, gen) {
+		return
+	}
 	profiles, err := client.BundleIDProfiles(bundleResourceID)
 	if err != nil {
 		log.Printf("[signing] list old Ad Hoc profiles: %v", err)
 		return
 	}
 	for _, p := range profiles {
+		if ctx.Err() != nil {
+			log.Printf("[signing] stop deleting old Ad Hoc profiles after %s timeout", timeout)
+			return
+		}
+		if !isBundleProfileGenCurrent(bundleResourceID, gen) {
+			return
+		}
 		if p.ID == keep || p.Attributes.ProfileType != apple.ProfileTypeIOSAdHoc || !aotaProfileName.MatchString(p.Attributes.Name) {
 			continue
 		}
@@ -173,7 +230,7 @@ func AdminCreateIOSCertificate(db *gorm.DB, cfg *config.Config) gin.HandlerFunc 
 			return
 		}
 		settings, _ := getCachedSettings(db)
-		client, err := apple.NewClient(settings.AppleKeyID, settings.AppleIssuerID, settings.ApplePrivateKey, settings.AppleTeamID)
+		client, err := getCachedAppleClient(settings.AppleKeyID, settings.AppleIssuerID, settings.ApplePrivateKey, settings.AppleTeamID)
 		if err != nil {
 			errJSON(c, http.StatusBadRequest, "APPLE_NOT_CONFIGURED", "App Store Connect API key is not configured in system settings")
 			return
