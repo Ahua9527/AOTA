@@ -673,15 +673,31 @@ func (c *Client) DeleteObjects(ctx context.Context, keys []string) ([]string, er
 			}
 			continue
 		}
+		seenDeleted := make(map[string]struct{}, len(out.Deleted)+len(out.Errors))
 		for _, d := range out.Deleted {
 			if k := aws.ToString(d.Key); k != "" {
-				deleted = append(deleted, k)
+				if _, dup := seenDeleted[k]; !dup {
+					seenDeleted[k] = struct{}{}
+					deleted = append(deleted, k)
+				}
 			}
 		}
-		if len(out.Errors) > 0 && firstErr == nil {
-			e0 := out.Errors[0]
+		var realErrors []types.Error
+		for _, e := range out.Errors {
+			k := aws.ToString(e.Key)
+			if strings.EqualFold(aws.ToString(e.Code), "NoSuchKey") && k != "" {
+				if _, dup := seenDeleted[k]; !dup {
+					seenDeleted[k] = struct{}{}
+					deleted = append(deleted, k)
+				}
+				continue
+			}
+			realErrors = append(realErrors, e)
+		}
+		if len(realErrors) > 0 && firstErr == nil {
+			e0 := realErrors[0]
 			firstErr = fmt.Errorf("s3 delete objects: %d failed (first %s: %s %s)",
-				len(out.Errors), aws.ToString(e0.Key), aws.ToString(e0.Code), aws.ToString(e0.Message))
+				len(realErrors), aws.ToString(e0.Key), aws.ToString(e0.Code), aws.ToString(e0.Message))
 		}
 	}
 	return deleted, firstErr
@@ -761,6 +777,7 @@ func isUnsupportedDeleteObjectsStatus(status int) bool {
 
 func isUnsupportedMultipartStatus(status int) bool {
 	return status == http.StatusBadRequest ||
+		status == http.StatusForbidden ||
 		status == http.StatusNotFound ||
 		status == http.StatusMethodNotAllowed ||
 		status == http.StatusNotImplemented

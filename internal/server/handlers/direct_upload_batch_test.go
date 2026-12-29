@@ -189,6 +189,111 @@ func TestRetryObjectCleanupsPaginationOver500AndPartialFailure(t *testing.T) {
 	}
 }
 
+func TestRetryObjectCleanupsHTTP200PartialErrorsNoSuchKeyVsTransient(t *testing.T) {
+	db := openHandlerTestDB(t)
+	cfg := config.Default()
+
+	var transientFail atomic.Bool
+	transientFail.Store(true)
+	var batchCalls atomic.Int64
+
+	srvCurr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Query().Has("delete") {
+			batchCalls.Add(1)
+			body, _ := io.ReadAll(r.Body)
+			var req testBatchDeleteReq
+			_ = xml.Unmarshal(body, &req)
+			var b strings.Builder
+			b.WriteString(`<?xml version="1.0" encoding="UTF-8"?><DeleteResult>`)
+			for _, obj := range req.Objects {
+				switch {
+				case strings.Contains(obj.Key, "/missing/"):
+					b.WriteString(`<Error><Key>`)
+					_ = xml.EscapeText(&b, []byte(obj.Key))
+					b.WriteString(`</Key><Code>NoSuchKey</Code><Message>object already gone</Message></Error>`)
+				case strings.Contains(obj.Key, "/transient/") && transientFail.Load():
+					b.WriteString(`<Error><Key>`)
+					_ = xml.EscapeText(&b, []byte(obj.Key))
+					b.WriteString(`</Key><Code>InternalError</Code><Message>temporary error</Message></Error>`)
+				default:
+					b.WriteString(`<Deleted><Key>`)
+					_ = xml.EscapeText(&b, []byte(obj.Key))
+					b.WriteString(`</Key></Deleted>`)
+				}
+			}
+			b.WriteString(`</DeleteResult>`)
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = io.WriteString(w, b.String())
+			return
+		}
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}))
+	t.Cleanup(srvCurr.Close)
+
+	srvOther, reqOther, _, _ := newLatencyBatchS3Server(t, 0, "")
+	setS3Target(t, db, srvCurr.URL, "bucket")
+
+	now := time.Now()
+	var tasks []store.ObjectCleanup
+	for i := 0; i < 10; i++ {
+		tasks = append(tasks, store.ObjectCleanup{
+			ObjectKey: fmt.Sprintf("uploads/ok/rel_%02d.ipa", i), S3Endpoint: srvCurr.URL, S3Bucket: "bucket", CreatedAt: now,
+		})
+	}
+	for i := 0; i < 5; i++ {
+		tasks = append(tasks, store.ObjectCleanup{
+			ObjectKey: fmt.Sprintf("uploads/missing/rel_%02d.ipa", i), S3Endpoint: srvCurr.URL, S3Bucket: "bucket", CreatedAt: now,
+		})
+	}
+	for i := 0; i < 4; i++ {
+		tasks = append(tasks, store.ObjectCleanup{
+			ObjectKey: fmt.Sprintf("uploads/transient/rel_%02d.ipa", i), S3Endpoint: srvCurr.URL, S3Bucket: "bucket", CreatedAt: now,
+		})
+	}
+	for i := 0; i < 3; i++ {
+		tasks = append(tasks, store.ObjectCleanup{
+			ObjectKey: fmt.Sprintf("uploads/ok/rel_%02d.ipa", i), S3Endpoint: srvOther.URL, S3Bucket: "bucket", CreatedAt: now,
+		})
+	}
+	if err := db.CreateInBatches(tasks, 100).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	// Pass 1: HTTP 200 partial error response — Deleted (10) + NoSuchKey (5) are purged from DB,
+	// transient InternalError (4) remain queued for retry, and other store (3) stays untouched.
+	retryObjectCleanups(db, cfg)
+
+	if batchCalls.Load() != 1 {
+		t.Fatalf("batchCalls = %d, want 1", batchCalls.Load())
+	}
+	if reqOther.Load() != 0 {
+		t.Fatalf("other store received %d requests, want 0", reqOther.Load())
+	}
+	if n := countRows(t, db, &store.ObjectCleanup{}, "s3_endpoint = ? AND object_key LIKE 'uploads/ok/%'", srvCurr.URL); n != 0 {
+		t.Fatalf("confirmed Deleted rows remaining = %d, want 0", n)
+	}
+	if n := countRows(t, db, &store.ObjectCleanup{}, "s3_endpoint = ? AND object_key LIKE 'uploads/missing/%'", srvCurr.URL); n != 0 {
+		t.Fatalf("NoSuchKey rows remaining = %d, want 0", n)
+	}
+	if n := countRows(t, db, &store.ObjectCleanup{}, "s3_endpoint = ? AND object_key LIKE 'uploads/transient/%'", srvCurr.URL); n != 4 {
+		t.Fatalf("transient InternalError rows remaining = %d, want 4", n)
+	}
+	if n := countRows(t, db, &store.ObjectCleanup{}, "s3_endpoint = ?", srvOther.URL); n != 3 {
+		t.Fatalf("other store rows remaining = %d, want 3", n)
+	}
+
+	// Pass 2: once transient error clears, the 4 remaining rows are cleanly deleted.
+	transientFail.Store(false)
+	retryObjectCleanups(db, cfg)
+
+	if n := countRows(t, db, &store.ObjectCleanup{}, "s3_endpoint = ?", srvCurr.URL); n != 0 {
+		t.Fatalf("current store rows after recovery = %d, want 0", n)
+	}
+	if n := countRows(t, db, &store.ObjectCleanup{}, "s3_endpoint = ?", srvOther.URL); n != 3 {
+		t.Fatalf("other store rows after recovery = %d, want 3", n)
+	}
+}
+
 func TestExpireDirectUploadsBatch150ConcurrentAndTargetIsolation(t *testing.T) {
 	db := openHandlerTestDB(t)
 	cfg := config.Default()

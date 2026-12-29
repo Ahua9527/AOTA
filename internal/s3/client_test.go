@@ -87,16 +87,28 @@ func TestTargetParityWithSDKResolver(t *testing.T) {
 		bucket   string
 	}{
 		{"https://s3.example.com", "bucket"},
+		{"https://s3.example.com/", "bucket"},
+		{"https://s3.example.com///", "bucket"},
 		{"HTTPS://S3.Example.COM:443/", "bucket"},
+		{"HTTPS://S3.EXAMPLE.COM:9000/Gateway/Prefix", "bucket"},
+		{"https://s3.example.com:", "bucket"},
+		{"https://s3.example.com:0443", "bucket"},
 		{"http://s3.example.com:80", "bucket"},
 		{"https://s3.example.com:80", "bucket"},
 		{"http://s3.example.com:443", "bucket"},
 		{"https://s3.example.com/gateway", "bucket"},
 		{"https://s3.example.com/gateway/", "bucket"},
 		{"https://s3.example.com/gateway//", "bucket"},
+		{"https://s3.example.com/a/b/c", "bucket"},
+		{"https://s3.example.com/a/b/c/", "bucket"},
+		{"https://s3.example.com/a/b/c//", "bucket"},
+		{"https://s3.example.com/a/./b", "bucket"},
+		{"https://s3.example.com/a/../b", "bucket"},
 		{"https://s3.example.com/Gateway/Sub", "Bucket.Name-1_2~3"},
 		{"https://s3.example.com/a%20b", "bucket"},
 		{"https://s3.example.com/a%2Fb", "bucket"},
+		{"https://s3.example.com/gw%2520", "bucket"},
+		{"http:///gw", "bucket"},
 		{"https://user:pass@s3.example.com/gw", "bucket"},
 		{"https://s3.example.com/gw#frag", "bucket"},
 		{"https://s3.example.com/gw?x=1", "bucket"},
@@ -505,22 +517,27 @@ func TestUploadMultipartAbortOnMidUploadDrop(t *testing.T) {
 
 func TestUploadMultipartFallbackOnMinimalMock(t *testing.T) {
 	for _, tc := range []struct {
-		name           string
-		createStatus   int
-		partStatus     int
-		expectFallback bool
+		name         string
+		createStatus int
+		partStatus   int
+		useOSFile    bool
 	}{
-		{"create_501", http.StatusNotImplemented, http.StatusOK, true},
-		{"create_405", http.StatusMethodNotAllowed, http.StatusOK, true},
-		{"part_501", http.StatusOK, http.StatusNotImplemented, true},
+		{"create_403_bytes", http.StatusForbidden, http.StatusOK, false},
+		{"create_403_os_file", http.StatusForbidden, http.StatusOK, true},
+		{"create_405_os_file", http.StatusMethodNotAllowed, http.StatusOK, true},
+		{"create_501_os_file", http.StatusNotImplemented, http.StatusOK, true},
+		{"part_501_os_file", http.StatusOK, http.StatusNotImplemented, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tr := newSharedTransport()
 			resetClientCacheForTest(t, &http.Client{Transport: tr})
 
-			var putBytes []byte
-			var aborted atomic.Bool
-			var mu sync.Mutex
+			var (
+				putBytes      []byte
+				putContentLen int64
+				aborted       atomic.Bool
+				mu            sync.Mutex
+			)
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				q := r.URL.Query()
 				switch r.Method {
@@ -541,6 +558,7 @@ func TestUploadMultipartFallbackOnMinimalMock(t *testing.T) {
 					}
 					mu.Lock()
 					putBytes = body
+					putContentLen = r.ContentLength
 					mu.Unlock()
 					w.Header().Set("ETag", `"put"`)
 					w.WriteHeader(http.StatusOK)
@@ -553,22 +571,69 @@ func TestUploadMultipartFallbackOnMinimalMock(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			want := bytes.Repeat([]byte("AOTA-PART-DATA!"), (16<<20)/15+1)[:16<<20]
+			// Build non-uniform 17 MiB payload so any offset/truncation bug is caught immediately.
+			const payloadSize = 17 << 20
+			want := make([]byte, payloadSize)
+			for i := range want {
+				want[i] = byte((i*37 + (i >> 12) + 11) & 0xff)
+			}
+			wantSum := sha256.Sum256(want)
+
+			var body io.Reader
+			if tc.useOSFile {
+				path := filepath.Join(t.TempDir(), "payload.bin")
+				if err := os.WriteFile(path, want, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				f, err := os.Open(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer f.Close()
+				body = f
+			} else {
+				body = bytes.NewReader(want)
+			}
+
 			c := NewClient(srv.URL, "bucket", "ak", "sk")
-			if err := c.Upload(context.Background(), "fb.bin", bytes.NewReader(want), "application/octet-stream"); err != nil {
+			if err := c.Upload(context.Background(), "fb.bin", body, "application/octet-stream"); err != nil {
 				t.Fatalf("Upload fallback failed: %v", err)
 			}
 			mu.Lock()
 			got := putBytes
+			gotLen := putContentLen
 			mu.Unlock()
-			if !bytes.Equal(got, want) {
-				t.Fatalf("fallback PutObject payload length=%d, want %d", len(got), len(want))
+			if len(got) != payloadSize || gotLen != payloadSize {
+				t.Fatalf("fallback PutObject len=%d Content-Length=%d, want %d", len(got), gotLen, payloadSize)
+			}
+			if gotSum := sha256.Sum256(got); gotSum != wantSum {
+				t.Fatal("fallback PutObject SHA-256 mismatch (payload truncated or corrupted)")
 			}
 			if tc.createStatus == http.StatusOK && !aborted.Load() {
 				t.Fatal("expected AbortMultipartUpload before falling back from UploadPart 501")
 			}
 		})
 	}
+
+	t.Run("create_403_and_put_403_returns_error", func(t *testing.T) {
+		tr := newSharedTransport()
+		resetClientCacheForTest(t, &http.Client{Transport: tr})
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.WriteHeader(http.StatusForbidden)
+		}))
+		defer srv.Close()
+
+		c := NewClient(srv.URL, "bucket", "ak", "sk")
+		err := c.Upload(context.Background(), "denied.bin", bytes.NewReader(make([]byte, 16<<20)), "application/octet-stream")
+		if err == nil {
+			t.Fatal("expected 403 error when both CreateMultipartUpload and PutObject are denied")
+		}
+		if s3HTTPStatusCode(err) != http.StatusForbidden {
+			t.Fatalf("status = %d, want 403 (err=%v)", s3HTTPStatusCode(err), err)
+		}
+	})
 }
 
 func TestUploadSmallAndStreamUsesPutObject(t *testing.T) {
@@ -707,6 +772,66 @@ func TestDeleteObjectsBatchPartialAndFallback(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("http_200_partial_errors_distinguishes_nosuchkey_from_transient", func(t *testing.T) {
+		tr := newSharedTransport()
+		resetClientCacheForTest(t, &http.Client{Transport: tr})
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && r.URL.Query().Has("delete") {
+				body, _ := io.ReadAll(r.Body)
+				var req deleteObjectsReqXML
+				_ = xml.Unmarshal(body, &req)
+				var b strings.Builder
+				b.WriteString(`<?xml version="1.0" encoding="UTF-8"?><DeleteResult>`)
+				for _, obj := range req.Objects {
+					switch {
+					case strings.HasPrefix(obj.Key, "missing/"):
+						b.WriteString(`<Error><Key>`)
+						_ = xml.EscapeText(&b, []byte(obj.Key))
+						b.WriteString(`</Key><Code>NoSuchKey</Code><Message>not found</Message></Error>`)
+					case strings.HasPrefix(obj.Key, "transient/"):
+						b.WriteString(`<Error><Key>`)
+						_ = xml.EscapeText(&b, []byte(obj.Key))
+						b.WriteString(`</Key><Code>InternalError</Code><Message>try again</Message></Error>`)
+					default:
+						b.WriteString(`<Deleted><Key>`)
+						_ = xml.EscapeText(&b, []byte(obj.Key))
+						b.WriteString(`</Key></Deleted>`)
+					}
+				}
+				b.WriteString(`</DeleteResult>`)
+				w.Header().Set("Content-Type", "application/xml")
+				_, _ = io.WriteString(w, b.String())
+				return
+			}
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}))
+		defer srv.Close()
+
+		c := NewClient(srv.URL, "bucket", "ak", "sk")
+		// Mix of Deleted + NoSuchKey + transient InternalError:
+		deleted, err := c.DeleteObjects(context.Background(), []string{"ok/1", "missing/2", "transient/3", "ok/4"})
+		if err == nil {
+			t.Fatal("expected error for transient InternalError key")
+		}
+		got := make(map[string]bool, len(deleted))
+		for _, k := range deleted {
+			got[k] = true
+		}
+		if len(deleted) != 3 || !got["ok/1"] || !got["missing/2"] || !got["ok/4"] || got["transient/3"] {
+			t.Fatalf("deleted = %v, want ok/1, missing/2, ok/4 only", deleted)
+		}
+
+		// When all errors are NoSuchKey, DeleteObjects succeeds cleanly with nil error.
+		deletedOnlyMissing, err := c.DeleteObjects(context.Background(), []string{"missing/a", "missing/b"})
+		if err != nil {
+			t.Fatalf("NoSuchKey-only batch returned error: %v", err)
+		}
+		if len(deletedOnlyMissing) != 2 {
+			t.Fatalf("deletedOnlyMissing = %v, want 2 keys", deletedOnlyMissing)
+		}
+	})
 
 	t.Run("403_does_not_fallback", func(t *testing.T) {
 		tr := newSharedTransport()
