@@ -1,14 +1,16 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import * as Dialog from '@radix-ui/react-dialog'
+import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { AppIcon } from './AppIcon'
 import { BrandMark, CheckDrawIcon, Icon, PlatformIcon } from './Icon'
 import { LanguageToggle } from './LanguageToggle'
 import { ThemeToggle } from './ThemeToggle'
+import type { ZoomQrTarget } from './QrZoomDialog'
 import { useQrCode } from '../hooks'
 import { copyText, lanLink, postEvent, probeLAN, triggerDownload } from '../lib/api'
+import { platformFromQuery } from '../lib/navigation.ts'
 import { archLabel, isAppleSiliconArch, isIntelArch, pickVariant, variantMatchesArch, type ClientInfo } from '../lib/platform'
-import { matchesReleaseKey } from '../lib/releaseState'
+import { buildReleaseIndex, buildVersionGroups, findReleaseById, groupKey, selectedReleaseFromIndex } from '../lib/releaseIndex.ts'
+import { hasReleaseKey, matchesReleaseKey } from '../lib/releaseState.ts'
 import { trackTelemetry, withSessionParam } from '../lib/telemetry'
 import {
   changelogLines, extLabel, formatReleaseTime, iosPlatformLabel, isProfileExpired,
@@ -16,22 +18,50 @@ import {
 } from '../lib/format'
 import type { Platform, ProductPayload, ReleaseItem, VariantItem } from '../types'
 
-const DESKTOP_PLATFORMS: Platform[] = ['macos', 'windows', 'linux']
-const groupKey = (r: ReleaseItem) => (r.version && r.build ? `${r.version}:${r.build}` : r.id)
-const downloadKey = (v: VariantItem, r: ReleaseItem | null) => (r ? `${v.platform}-${v.id}:${r.id}` : '')
+export { buildReleaseIndex, buildVersionGroups, selectedReleaseFromIndex }
 
-function selectedRelease(v: VariantItem, sel: ReleaseItem | null): ReleaseItem | null {
-  return (sel && v.releases.find((r) => r.id === sel.id))
-    || (sel?.version && v.releases.find((r) => r.version === sel.version && r.build === sel.build))
-    || (sel?.version && v.releases.find((r) => r.version === sel.version))
-    || v.latest_release || v.releases[0] || null
-}
+const QrZoomDialog = lazy(() => import('./QrZoomDialog').then((m) => ({ default: m.QrZoomDialog })))
+
+const DESKTOP_PLATFORMS: Platform[] = ['macos', 'windows', 'linux']
+const HISTORY_PAGE_SIZE = 30
+const downloadKey = (v: VariantItem, r: ReleaseItem | null) => (r ? `${v.platform}-${v.id}:${r.id}` : '')
 
 function useFlash(ms: number) {
   const [val, setVal] = useState('')
   useEffect(() => { if (!val) return; const t = window.setTimeout(() => setVal(''), ms); return () => window.clearTimeout(t) }, [val, ms])
   return [val, setVal] as const
 }
+
+const VersionHistoryRow = memo(function VersionHistoryRow({
+  release,
+  isOn,
+  unnamedLabel,
+  expiredLabel,
+  onSelect,
+}: {
+  release: ReleaseItem
+  isOn: boolean
+  unnamedLabel: string
+  expiredLabel: string
+  onSelect: (id: string) => void
+}) {
+  return (
+    <button
+      type="button"
+      className={joinClasses('ver-row', isOn && 'ver-row--on')}
+      onClick={() => onSelect(release.id)}
+    >
+      <span className="ver-row-title">
+        <span className="ver-row-ver">{release.version ? `v${release.version}` : unnamedLabel}</span>
+        {release.build ? <span className="ver-row-build">Build {release.build}</span> : null}
+      </span>
+      <span className="release-history-meta">
+        {isProfileExpired(release.provisioning_profile) ? <span className="text-danger">{expiredLabel}</span> : null}
+        <time dateTime={release.created_at}>{formatReleaseTime(release.created_at)}</time>
+      </span>
+    </button>
+  )
+})
 
 function MobileCard({
   platform, title, badge, sizeText, danger, reqParts, action, qr, qrAlt, scanLabel, zoomHint, onZoomQr, showQr = true,
@@ -78,7 +108,14 @@ function MobileCard({
   )
 }
 
-export function DesktopPage({ data, client, releaseParam }: { data: ProductPayload; client: ClientInfo; releaseParam: string }) {
+export function DesktopPage({
+  data, client, releaseParam, onNavigate,
+}: {
+  data: ProductPayload
+  client: ClientInfo
+  releaseParam: string
+  onNavigate?: (overrides: Record<string, string | null>) => void
+}) {
   const { t } = useTranslation()
   const { variants } = data
 
@@ -89,34 +126,38 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
     return archLabel(variant.arch) || (platform === 'linux' ? 'x64' : t('common.download'))
   }
 
-  const pinnedRelease = useMemo(
-    () => (releaseParam ? variants.flatMap((v) => v.releases).find((r) => r.id === releaseParam) || null : null),
-    [variants, releaseParam],
-  )
-  const versionGroups = useMemo(() => {
+  const releaseIndex = useMemo(() => buildReleaseIndex(variants), [variants])
+  const pinnedRelease = useMemo(() => findReleaseById(releaseIndex, releaseParam), [releaseIndex, releaseParam])
+  const versionGroups = useMemo(() => buildVersionGroups(variants), [variants])
+  const versionGroupById = useMemo(() => {
     const map = new Map<string, ReleaseItem>()
-    for (const v of variants) {
-      for (const r of v.releases) {
-        const k = groupKey(r), cur = map.get(k)
-        if (!cur || Date.parse(r.created_at) > Date.parse(cur.created_at)) map.set(k, r)
-      }
-    }
-    return [...map.values()].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))
-  }, [variants])
+    for (const g of versionGroups) map.set(g.id, g)
+    return map
+  }, [versionGroups])
 
   const [selectedID, setSelectedID] = useState('')
+  const [historyLimit, setHistoryLimit] = useState(HISTORY_PAGE_SIZE)
   const [downloaded, setDownloaded] = useFlash(4000)
   const [copiedKey, setCopiedKey] = useFlash(1800)
   const [officeOnly, setOfficeOnly] = useFlash(4000)
-  const [probingKey, setProbingKey] = useState('')
-  const [zoomQr, setZoomQr] = useState<{ title: string; url: string; qr: string } | null>(null)
-  const active = versionGroups.find((g) => g.id === selectedID) || pinnedRelease || versionGroups[0] || null
+  const [probingKeys, setProbingKeys] = useState<ReadonlySet<string>>(() => new Set())
+  const [zoomQr, setZoomQr] = useState<ZoomQrTarget | null>(null)
+
+  useEffect(() => {
+    setHistoryLimit(HISTORY_PAGE_SIZE)
+  }, [data.product.id])
+
+  useEffect(() => {
+    setSelectedID('')
+  }, [releaseParam])
+
+  const active = (selectedID ? versionGroupById.get(selectedID) : undefined) || pinnedRelease || versionGroups[0] || null
   const activeKey = active && groupKey(active)
-  const lines = changelogLines(active?.changelog)
-  const iosVariant = pickVariant(variants, 'ios', client.arch)
-  const androidVariant = pickVariant(variants, 'android', client.arch)
-  const iosRel = iosVariant ? selectedRelease(iosVariant, active) : null
-  const androidRel = androidVariant ? selectedRelease(androidVariant, active) : null
+  const lines = useMemo(() => changelogLines(active?.changelog), [active?.changelog])
+  const iosVariant = useMemo(() => pickVariant(variants, 'ios', client.arch), [variants, client.arch])
+  const androidVariant = useMemo(() => pickVariant(variants, 'android', client.arch), [variants, client.arch])
+  const iosRel = iosVariant ? selectedReleaseFromIndex(releaseIndex, iosVariant, active) : null
+  const androidRel = androidVariant ? selectedReleaseFromIndex(releaseIndex, androidVariant, active) : null
   const pageBase = `${window.location.origin}/products/${data.product.slug || data.product.id}`
   const shareToken = new URLSearchParams(window.location.search).get('s') || ''
   const installPageUrl = shareToken ? `${pageBase}?s=${encodeURIComponent(shareToken)}` : pageBase
@@ -126,10 +167,12 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
     if (shareToken) p.set('s', shareToken)
     return `${pageBase}?${p.toString()}`
   }
+  const showMobileQr = !client.ios && !client.android
   const iosUrl = iosVariant ? makeLink(iosRel, 'ios') : ''
   const androidUrl = androidVariant ? makeLink(androidRel, 'android') : ''
-  const iosQr = useQrCode(iosUrl, 240)
-  const androidQr = useQrCode(androidUrl, 240)
+  const iosQr = useQrCode(iosUrl, 240, showMobileQr)
+  const androidQr = useQrCode(androidUrl, 240, showMobileQr)
+
   const track = (
     v: VariantItem,
     r: ReleaseItem | null,
@@ -148,12 +191,13 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
       )
     }
   }
+
   const visitedProduct = useRef('')
   useEffect(() => {
     if (visitedProduct.current === data.product.id) return
     visitedProduct.current = data.product.id
     const primaryVariant = pickVariant(variants, (DESKTOP_PLATFORMS.includes(client.platform as Platform) ? client.platform : 'macos') as Platform, client.arch) || variants[0] || null
-    const primaryRel = primaryVariant ? selectedRelease(primaryVariant, active) : null
+    const primaryRel = primaryVariant ? selectedReleaseFromIndex(releaseIndex, primaryVariant, active) : null
     trackTelemetry({
       type: 'visit',
       productID: data.product.id,
@@ -162,7 +206,8 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
       status: 'ok',
       extra: { layout: 'desktop', os: client.platform, arch: client.arch, path: window.location.pathname },
     })
-  }, [data.product.id, variants, client.platform, client.arch, active])
+  }, [data.product.id, variants, releaseIndex, client.platform, client.arch, active])
+
   const [lanAttempt, setLANAttempt] = useState('')
   const lanProbes = useRef(new Map<AbortController, string>())
   useEffect(() => {
@@ -172,10 +217,14 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
       probes.clear()
     }
   }, [activeKey])
-  const liveKeys = variants
-    .filter((v) => DESKTOP_PLATFORMS.includes(v.platform) || v === androidVariant)
-    .map((v) => downloadKey(v, selectedRelease(v, active)))
-    .join(' ')
+
+  const liveKeys = useMemo(
+    () => variants
+      .filter((v) => DESKTOP_PLATFORMS.includes(v.platform) || v === androidVariant)
+      .map((v) => downloadKey(v, selectedReleaseFromIndex(releaseIndex, v, active)))
+      .join(' '),
+    [variants, androidVariant, releaseIndex, active],
+  )
   useLayoutEffect(() => {
     const live = new Set(liveKeys.split(' '))
     for (const [c, key] of lanProbes.current) if (!live.has(key)) c.abort()
@@ -183,19 +232,30 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
 
   const download = async (v: VariantItem, r: ReleaseItem | null, key: string) => {
     const href = r?.actions.download
-    if (!href || !key) return
+    if (!href || !key || probingKeys.has(key)) return
     const switchingPublic = Boolean(lanAttempt === r.id && !r.uploading)
     let ticket = ''
     if (r.lan_cache && (r.uploading || lanAttempt !== r.id)) {
       const controller = new AbortController()
       lanProbes.current.set(controller, key)
-      setProbingKey(key)
+      setProbingKeys((cur) => {
+        if (cur.has(key)) return cur
+        const next = new Set(cur)
+        next.add(key)
+        return next
+      })
       const probeStart = performance.now()
+      const forceProbe = Boolean(r.uploading && matchesReleaseKey(officeOnly, key))
       try {
-        ticket = await probeLAN(href, controller.signal)
+        ticket = await probeLAN(href, controller.signal, forceProbe ? { force: true } : undefined)
       } finally {
         lanProbes.current.delete(controller)
-        setProbingKey((cur) => (cur === key ? '' : cur))
+        setProbingKeys((cur) => {
+          if (!cur.has(key)) return cur
+          const next = new Set(cur)
+          next.delete(key)
+          return next
+        })
       }
       if (controller.signal.aborted) return
       const probeMs = Math.round(performance.now() - probeStart)
@@ -213,14 +273,29 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
     triggerDownload(withSessionParam(lanLink(href, ticket)))
   }
 
+  const handleIosLinkClick = (e: MouseEvent<HTMLAnchorElement>) => {
+    if (iosVariant) track(iosVariant, iosRel, iosUrl)
+    if (!onNavigate || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return
+    e.preventDefault()
+    onNavigate({ platform: 'ios', r: iosRel?.id || null })
+  }
+
+  const handleSelectVersion = useCallback((id: string) => {
+    setSelectedID(id)
+  }, [])
+
+  const handleCopyZoom = useCallback(async (url: string) => {
+    if (await copyText(url)) setCopiedKey('zoom')
+  }, [setCopiedKey])
+
   const recDesktopVariant = useMemo(() => {
     if (!DESKTOP_PLATFORMS.includes(client.platform as Platform)) return null
     return pickVariant(variants, client.platform as Platform, client.arch)
   }, [variants, client.platform, client.arch])
-  const recDesktopRel = recDesktopVariant ? selectedRelease(recDesktopVariant, active) : null
+  const recDesktopRel = recDesktopVariant ? selectedReleaseFromIndex(releaseIndex, recDesktopVariant, active) : null
   const recDesktopKey = recDesktopVariant ? downloadKey(recDesktopVariant, recDesktopRel) : ''
   const recDesktopDone = matchesReleaseKey(downloaded, recDesktopKey)
-  const recDesktopProbing = matchesReleaseKey(probingKey, recDesktopKey)
+  const recDesktopProbing = hasReleaseKey(probingKeys, recDesktopKey)
   const recDesktopOfficeOnly = Boolean(recDesktopRel?.uploading) && (!recDesktopRel?.lan_cache || matchesReleaseKey(officeOnly, recDesktopKey))
 
   const iosCopyKey = iosRel ? `ios:${iosRel.id}` : ''
@@ -228,10 +303,17 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
   const iosExpired = isProfileExpired(iosRel?.provisioning_profile)
   const androidKey = androidVariant ? downloadKey(androidVariant, androidRel) : ''
   const androidDone = matchesReleaseKey(downloaded, androidKey)
-  const androidProbing = matchesReleaseKey(probingKey, androidKey)
+  const androidProbing = hasReleaseKey(probingKeys, androidKey)
   const androidOfficeOnly = Boolean(androidRel?.uploading) && (!androidRel?.lan_cache || matchesReleaseKey(officeOnly, androidKey))
-  const desktopGroups = DESKTOP_PLATFORMS.map((p) => [p, variants.filter((v) => v.platform === p)] as const).filter(([, vs]) => vs.length > 0)
+  const desktopGroups = useMemo(
+    () => DESKTOP_PLATFORMS.map((p) => [p, variants.filter((v) => v.platform === p)] as const).filter(([, vs]) => vs.length > 0),
+    [variants],
+  )
   const isMobileClient = client.ios || client.android
+  const visibleVersions = versionGroups.slice(0, historyLimit)
+  const remainingVersions = versionGroups.length - visibleVersions.length
+  const unnamedVersionLabel = t('desktop.unnamedVersion')
+  const expiredShortLabel = t('desktop.expiredShort')
 
   const renderIosCard = () => (iosVariant ? (
     <MobileCard
@@ -249,12 +331,12 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
       qrAlt={t('desktop.iosQrAlt')}
       scanLabel={t('desktop.scanToInstall')}
       zoomHint={t('desktop.zoomQrHint')}
-      showQr={!client.ios}
+      showQr={showMobileQr}
       onZoomQr={() => iosQr && setZoomQr({ title: `${data.product.name} · ${iosPlatformLabel(iosRel?.device_family)}`, url: iosUrl, qr: iosQr })}
       action={
         client.ios ? (
           iosRel && !iosExpired ? (
-            <a className="mob-pill mob-pill--rec" href={iosUrl} onClick={() => track(iosVariant, iosRel, iosUrl)}>
+            <a className="mob-pill mob-pill--rec" href={iosUrl} onClick={handleIosLinkClick}>
               <Icon name="download" size={14} />
               <span>{t('desktop.installNow')}</span>
             </a>
@@ -299,7 +381,7 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
       qrAlt={t('desktop.androidQrAlt')}
       scanLabel={t('desktop.scanToInstall')}
       zoomHint={t('desktop.zoomQrHint')}
-      showQr={!client.android}
+      showQr={showMobileQr}
       onZoomQr={() => androidQr && setZoomQr({ title: `${data.product.name} · Android`, url: androidUrl, qr: androidQr })}
       action={
         <button
@@ -335,7 +417,7 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
     <div className="grid-3">
       {desktopGroups.map(([platform, pvs]) => {
         const rec = client.platform === platform ? pvs.find((v) => variantMatchesArch(v, client.arch)) || pvs[0] : null
-        const firstRel = selectedRelease(pvs[0], active)
+        const firstRel = selectedReleaseFromIndex(releaseIndex, pvs[0], active)
         const reqItems = requirementsParts(platform, pvs[0].min_os, firstRel?.min_os, undefined, pvs[0].arch)
         return (
           <article key={platform} className="plat">
@@ -353,11 +435,11 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
             </div>
             <div className="dl-list">
               {pvs.map((v) => {
-                const rel = selectedRelease(v, active)
+                const rel = selectedReleaseFromIndex(releaseIndex, v, active)
                 const key = downloadKey(v, rel)
                 const done = matchesReleaseKey(downloaded, key)
                 const showOfficeOnly = Boolean(rel?.uploading) && (!rel?.lan_cache || matchesReleaseKey(officeOnly, key))
-                const probing = matchesReleaseKey(probingKey, key)
+                const probing = hasReleaseKey(probingKeys, key)
                 const isRec = Boolean(rel) && !done && rec?.id === v.id
                 const ext = extLabel(v, rel)
                 const ver = releaseLabel(rel)
@@ -464,7 +546,7 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
               <a
                 className="hero-dl-btn"
                 href={iosUrl}
-                onClick={() => track(iosVariant, iosRel, iosUrl)}
+                onClick={handleIosLinkClick}
               >
                 <PlatformIcon platform="ios" size={16} />
                 <span>{t('desktop.installFor', { platform: iosPlatformLabel(iosRel.device_family) })}</span>
@@ -543,63 +625,45 @@ export function DesktopPage({ data, client, releaseParam }: { data: ProductPaylo
               <span className="sec-meta">{t('desktop.buildCount', { count: versionGroups.length })}</span>
             </div>
             <div className="ver-list">
-              {versionGroups.map((g) => {
+              {visibleVersions.map((g) => {
                 const k = groupKey(g)
-                const isOn = k === activeKey
                 return (
-                  <button key={k} type="button" className={joinClasses('ver-row', isOn && 'ver-row--on')} onClick={() => setSelectedID(g.id)}>
-                    <span className="ver-row-title">
-                      <span className="ver-row-ver">{g.version ? `v${g.version}` : t('desktop.unnamedVersion')}</span>
-                      {g.build ? <span className="ver-row-build">Build {g.build}</span> : null}
-                    </span>
-                    <span className="release-history-meta">
-                      {isProfileExpired(g.provisioning_profile) ? <span className="text-danger">{t('desktop.expiredShort')}</span> : null}
-                      <time dateTime={g.created_at}>{formatReleaseTime(g.created_at)}</time>
-                    </span>
-                  </button>
+                  <VersionHistoryRow
+                    key={k}
+                    release={g}
+                    isOn={k === activeKey}
+                    unnamedLabel={unnamedVersionLabel}
+                    expiredLabel={expiredShortLabel}
+                    onSelect={handleSelectVersion}
+                  />
                 )
               })}
+              {remainingVersions > 0 ? (
+                <button
+                  type="button"
+                  className="list-more-btn"
+                  onClick={() => setHistoryLimit((n) => n + HISTORY_PAGE_SIZE)}
+                >
+                  {t('common.showMore', { count: remainingVersions })}
+                </button>
+              ) : null}
             </div>
           </div>
         </section>
       </main>
 
-      <Dialog.Root open={Boolean(zoomQr)} onOpenChange={(open) => { if (!open) setZoomQr(null) }}>
-        <Dialog.Portal>
-          <Dialog.Overlay className="front-dialog-mask" />
-          <Dialog.Content className="front-dialog">
-            <div className="front-dialog-head">
-              <div>
-                <Dialog.Title className="front-dialog-title">{zoomQr?.title}</Dialog.Title>
-                <Dialog.Description className="front-dialog-sub">{t('desktop.qrDialogSub')}</Dialog.Description>
-              </div>
-              <Dialog.Close asChild>
-                <button type="button" className="sheet-close" aria-label={t('common.close')}>
-                  <Icon name="x" size={14} />
-                </button>
-              </Dialog.Close>
-            </div>
-            {zoomQr ? (
-              <div className="front-dialog-body">
-                <div className="qr-wrap">
-                  <img src={zoomQr.qr} width={192} height={192} alt={zoomQr.title} />
-                </div>
-                <button
-                  type="button"
-                  className={joinClasses('cta', copiedKey === 'zoom' ? 'cta--done' : 'cta--primary', 'cta--wide')}
-                  onClick={async () => { if (await copyText(zoomQr.url)) setCopiedKey('zoom') }}
-                >
-                  {copiedKey === 'zoom' ? <CheckDrawIcon size={16} /> : <Icon name="copy" size={16} />}
-                  <span>{copiedKey === 'zoom' ? t('desktop.copiedLink') : t('desktop.copyInstallLink')}</span>
-                </button>
-              </div>
-            ) : null}
-          </Dialog.Content>
-        </Dialog.Portal>
-      </Dialog.Root>
+      {zoomQr ? (
+        <Suspense fallback={null}>
+          <QrZoomDialog
+            zoomQr={zoomQr}
+            copied={copiedKey === 'zoom'}
+            onClose={() => setZoomQr(null)}
+            onCopy={(url) => void handleCopyZoom(url)}
+          />
+        </Suspense>
+      ) : null}
     </div>
   )
 }
 
-export const mobilePlatformFromQuery = (v: string | null): Platform | null =>
-  v === 'ios' || v === 'android' || v === 'macos' || v === 'windows' || v === 'linux' ? v : null
+export const mobilePlatformFromQuery = platformFromQuery

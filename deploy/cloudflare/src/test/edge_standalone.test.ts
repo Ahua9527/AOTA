@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { runCron } from '../cron.ts'
 import worker from '../index.ts'
 import { createMockEnv } from './mock_env.ts'
 
@@ -410,4 +411,494 @@ test('standalone Cloudflare mode supports Admin Web CRUD, multipart icon, direct
     ctx,
   )
   assert.equal(varDel.status, 200)
+})
+
+test('UDID callback re-binding an existing iOS device succeeds on strict SQLite and /udid/status runs in 1 D1 RTT', async () => {
+  const { env, db, ctx } = createMockEnv()
+  const now = '2026-12-24T08:00:00.000Z'
+  db.db
+    .prepare("INSERT INTO products (id, slug, name, published, created_at, updated_at, access_mode, access_version) VALUES ('prd_u', 'udid-app', 'UDID App', 1, ?, ?, 'public', 0)")
+    .run(now, now)
+  db.db
+    .prepare("INSERT INTO variants (id, product_id, platform, identifier, published, sort_order, created_at, updated_at) VALUES ('var_u', 'prd_u', 'ios', 'com.demo.udid', 1, 0, ?, ?)")
+    .run(now, now)
+  db.db
+    .prepare("INSERT INTO releases (id, app_id, variant_id, version, build, storage_path, lan_only, created_at) VALUES ('rel_u', '', 'var_u', '1.0', 1, 's3://u.ipa', 0, ?)")
+    .run(now)
+  db.db
+    .prepare("INSERT INTO provisioning_profiles (id, release_id, uuid, name, bundle_id, platform, profile_type, provisions_all_devices, provisioned_devices, created_at) VALUES ('pp_u', 'rel_u', 'u', 'AdHoc', 'com.demo.udid', 'ios', 'ad-hoc', 0, '[\"00008110-REBIND-TEST\"]', ?)")
+    .run(now)
+
+  const bindOnce = async (product: string, version: string) => {
+    const profResp = await worker.fetch(
+      new Request('https://ota.example.com/udid/profile.mobileconfig?variant=var_u&name=MyPhone&release=rel_u'),
+      env,
+      ctx,
+    )
+    assert.equal(profResp.status, 200)
+    const mc = await profResp.text()
+    const nonce = mc.match(/nonce=([a-f0-9]+)/)?.[1]
+    assert.ok(nonce)
+    const pendingCookie = (profResp.headers.get('Set-Cookie') || '').split(';')[0]
+    const plist = `<plist><dict><key>UDID</key><string>00008110-REBIND-TEST</string><key>CHALLENGE</key><string>${nonce}</string>${product ? `<key>PRODUCT</key><string>${product}</string>` : ''}${version ? `<key>VERSION</key><string>${version}</string>` : ''}</dict></plist>`
+    const cbResp = await worker.fetch(
+      new Request(`https://ota.example.com/udid/callback?nonce=${nonce}`, { method: 'POST', body: plist }),
+      env,
+      ctx,
+    )
+    assert.equal(cbResp.status, 301)
+    return { cbResp, pendingCookie }
+  }
+
+  // First bind creates the device
+  await bindOnce('iPhone16,1', '18.0')
+  let dev = db.db.prepare("SELECT model, os_version FROM ios_devices WHERE ud_id = '00008110-REBIND-TEST'").get() as {
+    model: string
+    os_version: string
+  }
+  assert.deepEqual({ ...dev }, { model: 'iPhone16,1', os_version: '18.0' })
+
+  // Second bind (re-bind with new model/OS) must NOT throw `no such column: ""`
+  await bindOnce('iPhone17,1', '18.2')
+  dev = db.db.prepare("SELECT model, os_version FROM ios_devices WHERE ud_id = '00008110-REBIND-TEST'").get() as {
+    model: string
+    os_version: string
+  }
+  assert.deepEqual({ ...dev }, { model: 'iPhone17,1', os_version: '18.2' })
+
+  // Third bind (re-bind with empty model/OS) preserves existing model & OS via COALESCE(NULLIF(?, ''), ...)
+  const { pendingCookie } = await bindOnce('', '')
+  dev = db.db.prepare("SELECT model, os_version FROM ios_devices WHERE ud_id = '00008110-REBIND-TEST'").get() as {
+    model: string
+    os_version: string
+  }
+  assert.deepEqual({ ...dev }, { model: 'iPhone17,1', os_version: '18.2' })
+
+  // GET /udid/status checks eligibility in 1 D1 RTT
+  db.resetMetrics()
+  const statusResp = await worker.fetch(
+    new Request('https://ota.example.com/udid/status?release=rel_u', { headers: { Cookie: pendingCookie } }),
+    env,
+    ctx,
+  )
+  assert.equal(statusResp.status, 200)
+  assert.equal(db.rttCount, 1)
+  assert.deepEqual(((await statusResp.json()) as { data: unknown }).data, { bound: true, eligibility: 'eligible' })
+})
+
+test('scale & strict D1 100-param enforcement: 120 products list, 120-product token CRUD, 150-release cascade delete & retention prune', async () => {
+  const { env, db, bucket, ctx } = createMockEnv({
+    R2_ENDPOINT: 'https://acct.r2.cloudflarestorage.com',
+    R2_BUCKET: 'aota-releases',
+    R2_ACCESS_KEY_ID: 'AKIAEXAMPLE',
+    R2_SECRET_ACCESS_KEY: 'SECRETEXAMPLE',
+  })
+  const auth = { 'X-Auth-Token': 'admin-token-secret', 'Content-Type': 'application/json' }
+  const baseMs = Date.parse('2026-12-01T00:00:00.000Z')
+
+  db.db.exec('BEGIN')
+  const insProd = db.db.prepare(
+    "INSERT INTO products (id, slug, name, icon_path, published, created_at, updated_at, retain_releases, access_mode, access_version) VALUES (?, ?, ?, ?, 1, ?, ?, ?, 'public', 0)",
+  )
+  const insVar = db.db.prepare(
+    'INSERT INTO variants (id, product_id, platform, arch, published, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?, ?)',
+  )
+  const insRel = db.db.prepare(
+    "INSERT INTO releases (id, app_id, variant_id, version, build, size_bytes, sha256, storage_path, file_name, file_ext, mime_type, download_count, channel, device_family, lan_only, created_at) VALUES (?, '', ?, ?, ?, 1024, 'a', ?, 'app.ipa', '.ipa', 'application/octet-stream', ?, 'stable', ?, 0, ?)",
+  )
+  const insProf = db.db.prepare(
+    "INSERT INTO provisioning_profiles (id, release_id, uuid, name, bundle_id, platform, profile_type, provisions_all_devices, created_at) VALUES (?, ?, 'u', 'AdHoc', 'com.demo', 'ios', 'ad-hoc', 1, ?)",
+  )
+
+  for (let p = 0; p < 120; p++) {
+    const ts = new Date(baseMs + p * 1000).toISOString()
+    insProd.run(`prd_${p}`, `prod-${p}`, `Prod ${p}`, `s3://uploads/prd_${p}/icon.png`, ts, ts, p === 1 ? 2 : 0)
+    insVar.run(`var_${p}_ios`, `prd_${p}`, 'ios', 'arm64', 0, ts, ts)
+    insVar.run(`var_${p}_mac`, `prd_${p}`, 'macos', 'arm64', 1, ts, ts)
+    const count = p === 0 || p === 1 ? 120 : 2
+    for (let r = 1; r <= count; r++) {
+      const rts = new Date(baseMs + r * 60_000).toISOString()
+      const key = `uploads/prd_${p}/var_${p}_ios/rel_${p}_${r}/app.ipa`
+      insRel.run(`rel_${p}_${r}`, `var_${p}_ios`, `1.0.${r}`, r, `s3://${key}`, r, 'iphone', rts)
+      if (p === 0 || p === 1) {
+        insProf.run(`pp_${p}_${r}`, `rel_${p}_${r}`, rts)
+        bucket.objects.set(key, { data: new Uint8Array([1]), etag: '"e"' })
+      }
+    }
+    if (p === 0) {
+      bucket.objects.set('uploads/prd_0/icon.png', { data: new Uint8Array([2]), etag: '"i"' })
+    }
+  }
+  db.db.exec('COMMIT')
+
+  // 1. GET /admin/api/products with 120 products (strict <= 100 params!)
+  db.resetMetrics()
+  const listResp = await worker.fetch(new Request('https://ota.example.com/admin/api/products?limit=200', { headers: auth }), env, ctx)
+  assert.equal(listResp.status, 200)
+  assert.equal(db.rttCount, 2)
+  assert.ok(db.maxBindParams <= 80, `maxBindParams=${db.maxBindParams}`)
+  const listData = (await listResp.json()) as {
+    data: { total: number; items: Array<{ id: string; variant_count: number; platforms: string[]; downloads: number; latest_build: number; ios_device_family: string }> }
+  }
+  assert.equal(listData.data.total, 120)
+  const p0 = listData.data.items.find((x) => x.id === 'prd_0')!
+  assert.equal(p0.variant_count, 2)
+  assert.deepEqual(p0.platforms, ['ios', 'macos'])
+  assert.equal(p0.downloads, (120 * 121) / 2)
+  assert.equal(p0.latest_build, 120)
+  assert.equal(p0.ios_device_family, 'iphone')
+
+  // 2. POST /admin/api/tokens & PUT with 120 products (mix of IDs & slugs + duplicate) in <= 3 D1 RTTs
+  const mixed120 = Array.from({ length: 120 }, (_, i) => (i % 2 === 0 ? `prd_${i}` : `prod-${i}`))
+  mixed120.push('prd_0') // duplicate
+  db.resetMetrics()
+  const tokResp = await worker.fetch(
+    new Request('https://ota.example.com/admin/api/tokens', {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ name: 'Bulk Token', product_ids: mixed120 }),
+    }),
+    env,
+    ctx,
+  )
+  assert.equal(tokResp.status, 201)
+  assert.equal(db.rttCount, 2)
+  assert.ok(db.maxBindParams <= 80)
+  const tokData = ((await tokResp.json()) as { data: { token: { id: string; token: string; product_ids: string[] } } }).data.token
+  assert.equal(tokData.product_ids.length, 120)
+
+  // Personal token authenticate() uses 1 D1 RTT & member GET /admin/api/products stays <= 80 params
+  db.resetMetrics()
+  const whoami = await worker.fetch(
+    new Request('https://ota.example.com/api/whoami', { headers: { 'X-Auth-Token': tokData.token } }),
+    env,
+    ctx,
+  )
+  assert.equal(whoami.status, 200)
+  assert.equal(db.rttCount, 1)
+
+  db.resetMetrics()
+  const memberList = await worker.fetch(
+    new Request('https://ota.example.com/admin/api/products?limit=200', { headers: { 'X-Auth-Token': tokData.token } }),
+    env,
+    ctx,
+  )
+  assert.equal(memberList.status, 200)
+  assert.ok(db.maxBindParams <= 80)
+
+  db.resetMetrics()
+  const tokPut = await worker.fetch(
+    new Request(`https://ota.example.com/admin/api/tokens/${tokData.id}`, {
+      method: 'PUT',
+      headers: auth,
+      body: JSON.stringify({ name: 'Bulk Token Updated', product_ids: mixed120 }),
+    }),
+    env,
+    ctx,
+  )
+  assert.equal(tokPut.status, 200)
+  assert.equal(db.rttCount, 3)
+  assert.ok(db.maxBindParams <= 80)
+
+  // 3. DELETE /admin/api/products/prd_0 (120 releases + profiles + icon) in 3 D1 RTTs & 1 R2 batch delete
+  db.resetMetrics()
+  bucket.deleteCalls = 0
+  const delProd = await worker.fetch(
+    new Request('https://ota.example.com/admin/api/products/prd_0', { method: 'DELETE', headers: auth }),
+    env,
+    ctx,
+  )
+  assert.equal(delProd.status, 200)
+  assert.equal(db.rttCount, 3)
+  assert.equal(bucket.deleteCalls, 1)
+  const remP0Rels = db.db.prepare("SELECT COUNT(*) AS cnt FROM releases WHERE variant_id = 'var_0_ios'").get() as { cnt: number }
+  const remP0Profs = db.db.prepare("SELECT COUNT(*) AS cnt FROM provisioning_profiles WHERE id LIKE 'pp_0_%'").get() as { cnt: number }
+  assert.equal(remP0Rels.cnt, 0)
+  assert.equal(remP0Profs.cnt, 0)
+  assert.equal(bucket.objects.has('uploads/prd_0/icon.png'), false)
+
+  // 4. Retention pruning on prd_1 (retain_releases=2, 120 existing releases -> drops 119 via 1 batch + 1 R2 delete)
+  const origFetch = globalThis.fetch
+  let uploadedKey = ''
+  globalThis.fetch = async (input, init) => {
+    const u = String(input)
+    if (u.includes('uploads=')) {
+      uploadedKey = new URL(u).pathname.replace(/^\/aota-releases\//, '')
+      return new Response('<InitiateMultipartUploadResult><UploadId>mp-ret</UploadId></InitiateMultipartUploadResult>', { status: 200 })
+    }
+    if (u.includes('uploadId=mp-ret') && init?.method === 'POST') {
+      await bucket.put(uploadedKey, new Uint8Array(1024))
+      return new Response('<CompleteMultipartUploadResult/>', { status: 200 })
+    }
+    return origFetch(input, init)
+  }
+  try {
+    const startUp = await worker.fetch(
+      new Request('https://ota.example.com/admin/api/uploads', {
+        method: 'POST',
+        headers: auth,
+        body: JSON.stringify({ variant_id: 'var_1_ios', file_name: 'new.ipa', size: 1024, version: '2.0.0', build: 200 }),
+      }),
+      env,
+      ctx,
+    )
+    assert.equal(startUp.status, 201)
+    const uplID = ((await startUp.json()) as { data: { upload: { id: string } } }).data.upload.id
+
+    db.resetMetrics()
+    bucket.deleteCalls = 0
+    const compUp = await worker.fetch(
+      new Request(`https://ota.example.com/admin/api/uploads/${uplID}/complete`, {
+        method: 'POST',
+        headers: auth,
+        body: JSON.stringify({ parts: [{ number: 1, etag: '"e1"' }] }),
+      }),
+      env,
+      ctx,
+    )
+    assert.equal(compUp.status, 202)
+    assert.equal(bucket.deleteCalls, 1)
+    assert.ok(db.maxBindParams <= 100)
+    const keptRels = db.db.prepare("SELECT build FROM releases WHERE variant_id = 'var_1_ios' ORDER BY build DESC").all() as Array<{ build: number }>
+    assert.deepEqual(keptRels.map((r) => r.build), [200, 120])
+    const keptProfs = db.db.prepare("SELECT COUNT(*) AS cnt FROM provisioning_profiles WHERE id LIKE 'pp_1_%'").get() as { cnt: number }
+    assert.equal(keptProfs.cnt, 1) // only build 120's profile kept
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
+
+test('authenticate() LEFT JOIN RBAC covers 0-product token, multi-product token, rotated token, and revoked/deleted token', async () => {
+  const { env, db, ctx } = createMockEnv()
+  const auth = { 'X-Auth-Token': 'admin-token-secret', 'Content-Type': 'application/json' }
+  const now = '2026-12-24T08:00:00.000Z'
+
+  for (const id of ['prd_a', 'prd_b', 'prd_c']) {
+    db.db
+      .prepare("INSERT INTO products (id, slug, name, published, created_at, updated_at, access_mode, access_version) VALUES (?, ?, ?, 1, ?, ?, 'public', 0)")
+      .run(id, id, `Name ${id}`, now, now)
+    db.db
+      .prepare("INSERT INTO variants (id, product_id, platform, published, sort_order, created_at, updated_at) VALUES (?, ?, 'macos', 1, 0, ?, ?)")
+      .run(`var_${id}`, id, now, now)
+  }
+
+  // (a) Personal token with 0 granted products (LEFT JOIN returns 1 row with product_id = null)
+  const zeroResp = await worker.fetch(
+    new Request('https://ota.example.com/admin/api/tokens', {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ name: 'Zero Scope', product_ids: [] }),
+    }),
+    env,
+    ctx,
+  )
+  assert.equal(zeroResp.status, 201)
+  const zeroTok = ((await zeroResp.json()) as { data: { token: { id: string; token: string } } }).data.token
+
+  db.resetMetrics()
+  const zeroWho = await worker.fetch(
+    new Request('https://ota.example.com/api/whoami', { headers: { 'X-Auth-Token': zeroTok.token } }),
+    env,
+    ctx,
+  )
+  assert.equal(zeroWho.status, 200)
+  assert.equal(db.rttCount, 1)
+  const zeroWhoData = ((await zeroWho.json()) as { data: { scope: string; product_ids: string[] } }).data
+  assert.equal(zeroWhoData.scope, 'member')
+  assert.deepEqual(zeroWhoData.product_ids, [])
+
+  const zeroList = await worker.fetch(
+    new Request('https://ota.example.com/admin/api/products', { headers: { 'X-Auth-Token': zeroTok.token } }),
+    env,
+    ctx,
+  )
+  assert.deepEqual(((await zeroList.json()) as { data: { items: unknown[]; total: number } }).data, { items: [], total: 0 })
+  assert.equal(
+    (await worker.fetch(new Request('https://ota.example.com/admin/api/products/prd_a', { headers: { 'X-Auth-Token': zeroTok.token } }), env, ctx)).status,
+    404,
+  )
+  assert.equal(
+    (await worker.fetch(new Request('https://ota.example.com/admin/api/settings', { headers: { 'X-Auth-Token': zeroTok.token } }), env, ctx)).status,
+    403,
+  )
+
+  // (b) Personal token with multiple products (prd_a, prd_b; NOT prd_c)
+  const multiResp = await worker.fetch(
+    new Request('https://ota.example.com/admin/api/tokens', {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ name: 'Multi Scope', product_ids: ['prd_b', 'prd_a'] }),
+    }),
+    env,
+    ctx,
+  )
+  assert.equal(multiResp.status, 201)
+  const multiTok = ((await multiResp.json()) as { data: { token: { id: string; token: string } } }).data.token
+
+  db.resetMetrics()
+  const multiWho = await worker.fetch(
+    new Request('https://ota.example.com/api/whoami', { headers: { 'X-Auth-Token': multiTok.token } }),
+    env,
+    ctx,
+  )
+  assert.equal(multiWho.status, 200)
+  assert.equal(db.rttCount, 1)
+  assert.deepEqual(((await multiWho.json()) as { data: { product_ids: string[] } }).data.product_ids, ['prd_a', 'prd_b'])
+  assert.equal(
+    (await worker.fetch(new Request('https://ota.example.com/admin/api/products/prd_a', { headers: { 'X-Auth-Token': multiTok.token } }), env, ctx)).status,
+    200,
+  )
+  assert.equal(
+    (await worker.fetch(new Request('https://ota.example.com/admin/api/products/prd_b', { headers: { 'X-Auth-Token': multiTok.token } }), env, ctx)).status,
+    200,
+  )
+  assert.equal(
+    (await worker.fetch(new Request('https://ota.example.com/admin/api/products/prd_c', { headers: { 'X-Auth-Token': multiTok.token } }), env, ctx)).status,
+    404,
+  )
+
+  // (c) Rotated token: old secret immediately rejected (403), new secret retains exact grants (200)
+  const rotResp = await worker.fetch(
+    new Request(`https://ota.example.com/admin/api/tokens/${multiTok.id}/rotate`, { method: 'POST', headers: auth }),
+    env,
+    ctx,
+  )
+  assert.equal(rotResp.status, 200)
+  const rotatedSecret = ((await rotResp.json()) as { data: { token: { token: string } } }).data.token.token
+  assert.equal(
+    (await worker.fetch(new Request('https://ota.example.com/api/whoami', { headers: { 'X-Auth-Token': multiTok.token } }), env, ctx)).status,
+    403,
+  )
+  const rotWho = await worker.fetch(
+    new Request('https://ota.example.com/api/whoami', { headers: { 'X-Auth-Token': rotatedSecret } }),
+    env,
+    ctx,
+  )
+  assert.equal(rotWho.status, 200)
+  assert.deepEqual(((await rotWho.json()) as { data: { product_ids: string[] } }).data.product_ids, ['prd_a', 'prd_b'])
+
+  // (d) Deleted/revoked token immediately rejected (403)
+  assert.equal(
+    (await worker.fetch(new Request(`https://ota.example.com/admin/api/tokens/${multiTok.id}`, { method: 'DELETE', headers: auth }), env, ctx)).status,
+    200,
+  )
+  assert.equal(
+    (await worker.fetch(new Request('https://ota.example.com/api/whoami', { headers: { 'X-Auth-Token': rotatedSecret } }), env, ctx)).status,
+    403,
+  )
+})
+
+test('failing R2 delete during DELETE product and pruneRetention queues failed keys into object_cleanup_tasks for cron retry', async () => {
+  const { env, db, bucket, ctx } = createMockEnv({
+    R2_ENDPOINT: 'https://acct.r2.cloudflarestorage.com',
+    R2_BUCKET: 'aota-releases',
+    R2_ACCESS_KEY_ID: 'AKIAEXAMPLE',
+    R2_SECRET_ACCESS_KEY: 'SECRETEXAMPLE',
+  })
+  const auth = { 'X-Auth-Token': 'admin-token-secret', 'Content-Type': 'application/json' }
+  const now = '2026-12-24T08:00:00.000Z'
+
+  // Seed product P_del (with 3 releases + icon) and product P_ret (retain_releases=1, with 2 existing releases)
+  db.db
+    .prepare("INSERT INTO products (id, slug, name, icon_path, published, created_at, updated_at, retain_releases, access_mode, access_version) VALUES ('prd_fail', 'fail-del', 'Fail Del', 's3://uploads/prd_fail/icon.png', 1, ?, ?, 0, 'public', 0)")
+    .run(now, now)
+  db.db
+    .prepare("INSERT INTO variants (id, product_id, platform, published, sort_order, created_at, updated_at) VALUES ('var_fail', 'prd_fail', 'macos', 1, 0, ?, ?)")
+    .run(now, now)
+  for (let i = 1; i <= 3; i++) {
+    const key = `uploads/prd_fail/r${i}.dmg`
+    db.db
+      .prepare("INSERT INTO releases (id, app_id, variant_id, version, build, storage_path, lan_only, created_at) VALUES (?, '', 'var_fail', '1.0', ?, ?, 0, ?)")
+      .run(`rel_f_${i}`, i, `s3://${key}`, now)
+    await bucket.put(key, new Uint8Array([i]))
+  }
+  await bucket.put('uploads/prd_fail/icon.png', new Uint8Array([9]))
+
+  db.db
+    .prepare("INSERT INTO products (id, slug, name, published, created_at, updated_at, retain_releases, access_mode, access_version) VALUES ('prd_retf', 'ret-fail', 'Ret Fail', 1, ?, ?, 1, 'public', 0)")
+    .run(now, now)
+  db.db
+    .prepare("INSERT INTO variants (id, product_id, platform, published, sort_order, created_at, updated_at) VALUES ('var_retf', 'prd_retf', 'macos', 1, 0, ?, ?)")
+    .run(now, now)
+  db.db
+    .prepare("INSERT INTO releases (id, app_id, variant_id, version, build, storage_path, lan_only, created_at) VALUES ('rel_rf_1', '', 'var_retf', '1.0', 1, 's3://uploads/prd_retf/old.dmg', 0, ?)")
+    .run(now)
+  await bucket.put('uploads/prd_retf/old.dmg', new Uint8Array([7]))
+
+  // Inject R2 failure: batch delete fails AND two specific keys fail individual deletes
+  let injectFail = true
+  const failKeys = new Set(['uploads/prd_fail/r2.dmg', 'uploads/prd_fail/icon.png', 'uploads/prd_retf/old.dmg'])
+  const origDelete = bucket.delete.bind(bucket)
+  bucket.delete = async (keys: string | string[]) => {
+    if (injectFail && Array.isArray(keys)) throw new Error('R2 batch transient error')
+    if (injectFail && typeof keys === 'string' && failKeys.has(keys)) throw new Error('R2 key transient error')
+    return origDelete(keys)
+  }
+
+  // 1. DELETE product: healthy R2 keys deleted, failed keys enqueued into object_cleanup_tasks (zero lost orphans)
+  const delResp = await worker.fetch(
+    new Request('https://ota.example.com/admin/api/products/prd_fail', { method: 'DELETE', headers: auth }),
+    env,
+    ctx,
+  )
+  assert.equal(delResp.status, 200)
+  assert.equal(bucket.objects.has('uploads/prd_fail/r1.dmg'), false)
+  assert.equal(bucket.objects.has('uploads/prd_fail/r3.dmg'), false)
+  assert.equal(bucket.objects.has('uploads/prd_fail/r2.dmg'), true)
+  assert.equal(bucket.objects.has('uploads/prd_fail/icon.png'), true)
+
+  // 2. pruneRetention via upload complete: failed old.dmg delete is also enqueued into object_cleanup_tasks
+  const origFetch = globalThis.fetch
+  let newKey = ''
+  globalThis.fetch = async (input, init) => {
+    const u = String(input)
+    if (u.includes('uploads=')) {
+      newKey = new URL(u).pathname.replace(/^\/aota-releases\//, '')
+      return new Response('<InitiateMultipartUploadResult><UploadId>mp-rf</UploadId></InitiateMultipartUploadResult>', { status: 200 })
+    }
+    if (u.includes('uploadId=mp-rf') && init?.method === 'POST') {
+      await bucket.put(newKey, new Uint8Array(64))
+      return new Response('<CompleteMultipartUploadResult/>', { status: 200 })
+    }
+    return origFetch(input, init)
+  }
+  try {
+    const startUp = await worker.fetch(
+      new Request('https://ota.example.com/admin/api/uploads', {
+        method: 'POST',
+        headers: auth,
+        body: JSON.stringify({ variant_id: 'var_retf', file_name: 'new.dmg', size: 64, version: '2.0', build: 2 }),
+      }),
+      env,
+      ctx,
+    )
+    const uplID = ((await startUp.json()) as { data: { upload: { id: string } } }).data.upload.id
+    const compUp = await worker.fetch(
+      new Request(`https://ota.example.com/admin/api/uploads/${uplID}/complete`, {
+        method: 'POST',
+        headers: auth,
+        body: JSON.stringify({ parts: [{ number: 1, etag: '"e1"' }] }),
+      }),
+      env,
+      ctx,
+    )
+    assert.equal(compUp.status, 202)
+  } finally {
+    globalThis.fetch = origFetch
+  }
+
+  const queued = (db.db.prepare('SELECT object_key FROM object_cleanup_tasks ORDER BY object_key').all() as Array<{ object_key: string }>).map(
+    (r) => r.object_key,
+  )
+  assert.deepEqual(queued, ['uploads/prd_fail/icon.png', 'uploads/prd_fail/r2.dmg', 'uploads/prd_retf/old.dmg'])
+
+  // 3. Once R2 recovers, runCron drains all 3 queued orphans cleanly
+  injectFail = false
+  const sum = await runCron(env, Date.parse('2026-12-24T12:00:00.000Z'))
+  assert.equal(sum.cleanedObjects, 3)
+  assert.equal(bucket.objects.has('uploads/prd_fail/r2.dmg'), false)
+  assert.equal(bucket.objects.has('uploads/prd_fail/icon.png'), false)
+  assert.equal(bucket.objects.has('uploads/prd_retf/old.dmg'), false)
+  const remTasks = db.db.prepare('SELECT COUNT(*) AS cnt FROM object_cleanup_tasks').get() as { cnt: number }
+  assert.equal(remTasks.cnt, 0)
 })

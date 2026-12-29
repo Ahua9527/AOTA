@@ -1,9 +1,9 @@
 package client
 
 import (
-	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -15,8 +15,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -73,12 +76,74 @@ func (e *APIError) ExitCode() int {
 type Client struct {
 	BaseURL, UploadURL, Token, UserAgent string
 	HTTP, UploadHTTP                     *http.Client
+
+	cacheMu       sync.Mutex
+	ucInFlight    chan struct{}
+	ucCachedURL   string
+	ucCached      *UploadConfigData
+	lanInFlight   chan struct{}
+	lanCached     bool
+	lanCachedURL  string
+	lanOrigin     string
+	lanHTTP       *http.Client
+	lanPassesKeys bool
+	lanErr        error
+}
+
+var (
+	lanProbeDialTimeout  = 600 * time.Millisecond
+	lanProbeTimeout      = 1200 * time.Millisecond
+	multipartMaxAttempts = 3
+	multipartRetryBase   = 500 * time.Millisecond
+)
+
+func newUploadTransport() *http.Transport {
+	var tr *http.Transport
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+		tr = dt.Clone()
+	} else {
+		tr = &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+			DialContext: (&net.Dialer{
+				Timeout:   30 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		}
+	}
+	// Disable HTTP/2 ALPN for large parallel uploads so concurrent part PUTs
+	// use independent TCP connections instead of collapsing onto a single H2
+	// connection against R2/CloudFront/H2 endpoints.
+	tr.ForceAttemptHTTP2 = false
+	tr.TLSNextProto = make(map[string]func(authority string, c *tls.Conn) http.RoundTripper)
+	tr.MaxIdleConns = 32
+	tr.MaxIdleConnsPerHost = 16
+	tr.WriteBufferSize = 256 << 10
+	tr.ReadBufferSize = 64 << 10
+	tr.ResponseHeaderTimeout = 60 * time.Second
+	return tr
+}
+
+func newLANTransport() *http.Transport {
+	return &http.Transport{
+		Proxy:               http.ProxyFromEnvironment,
+		DialContext:         (&net.Dialer{Timeout: lanProbeDialTimeout, KeepAlive: 30 * time.Second}).DialContext,
+		TLSHandshakeTimeout: lanProbeTimeout,
+		MaxIdleConns:        8,
+		MaxIdleConnsPerHost: 8,
+		IdleConnTimeout:     90 * time.Second,
+		WriteBufferSize:     256 << 10,
+		ReadBufferSize:      64 << 10,
+	}
 }
 
 func New(baseURL, token string) *Client {
 	return &Client{
 		BaseURL: NormalizeServerURL(baseURL), Token: strings.TrimSpace(token), UserAgent: "aota-cli",
-		HTTP: &http.Client{Timeout: 30 * time.Second}, UploadHTTP: &http.Client{Timeout: 0},
+		HTTP:       &http.Client{Timeout: 30 * time.Second},
+		UploadHTTP: &http.Client{Timeout: 0, Transport: newUploadTransport()},
 	}
 }
 
@@ -203,7 +268,53 @@ func (c *Client) WhoAmI(ctx context.Context) (*WhoAmIData, error) {
 	return doReq[WhoAmIData](c, ctx, http.MethodGet, "/api/whoami", nil, nil)
 }
 func (c *Client) UploadConfig(ctx context.Context) (*UploadConfigData, error) {
-	return doReq[UploadConfigData](c, ctx, http.MethodGet, "/admin/api/upload-config", nil, nil)
+	baseURL := c.BaseURL
+	for {
+		c.cacheMu.Lock()
+		if c.ucCached != nil && c.ucCachedURL == baseURL {
+			cp := *c.ucCached
+			c.cacheMu.Unlock()
+			return &cp, nil
+		}
+		if ch := c.ucInFlight; ch != nil {
+			c.cacheMu.Unlock()
+			select {
+			case <-ch:
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		ch := make(chan struct{})
+		c.ucInFlight = ch
+		c.cacheMu.Unlock()
+
+		var (
+			cfg       *UploadConfigData
+			err       error
+			completed bool
+		)
+		func() {
+			defer func() {
+				c.cacheMu.Lock()
+				if completed && err == nil && cfg != nil {
+					cp := *cfg
+					c.ucCached = &cp
+					c.ucCachedURL = baseURL
+				}
+				c.ucInFlight = nil
+				close(ch)
+				c.cacheMu.Unlock()
+			}()
+			cfg, err = doReq[UploadConfigData](c, ctx, http.MethodGet, "/admin/api/upload-config", nil, nil)
+			completed = true
+		}()
+		if err != nil {
+			return nil, err
+		}
+		cp := *cfg
+		return &cp, nil
+	}
 }
 
 type ListProductsOptions struct {
@@ -327,10 +438,8 @@ func (c *Client) lanUpload(ctx context.Context, req UploadRequest) (*UploadResul
 	if origin == "" || err != nil || (req.RequestKey != "" && !passesKeys) {
 		return nil, errLANUnavailable
 	}
-	lan := *c
-	lan.UploadHTTP = hc
 	var result UploadResult
-	err = lan.doMultipart(ctx, origin+uploadPath(req), "app_file", req.FilePath, uploadFields(req), req.OnProgress, &result)
+	err = c.doMultipartWithClient(ctx, hc, origin+uploadPath(req), "app_file", req.FilePath, uploadFields(req), req.OnProgress, &result)
 	var apiErr *APIError
 	if errors.As(err, &apiErr) && (apiErr.StatusCode == http.StatusNotFound || apiErr.Code == "LAN_PUBLISH_UNAVAILABLE") {
 		return nil, errLANUnavailable
@@ -345,31 +454,79 @@ func (c *Client) lanUpload(ctx context.Context, req UploadRequest) (*UploadResul
 // none, an HTTP client for it, and whether it passes request keys on to the
 // server. err is set when this machine cannot reach it, or when it answers
 // with a server error, as a reverse proxy does (502) while the cache behind it
-// is down.
+// is down. Results are single-flighted and cached for the lifetime of Client.
 func (c *Client) LANCache(ctx context.Context) (string, *http.Client, bool, error) {
 	cfg, err := c.UploadConfig(ctx)
 	if err != nil || cfg.LANCacheOrigin == "" {
 		return "", nil, false, err
 	}
 	origin := NormalizeServerURL(cfg.LANCacheOrigin)
-	hc := &http.Client{Transport: &http.Transport{
-		Proxy: http.ProxyFromEnvironment, DialContext: (&net.Dialer{Timeout: 5 * time.Second}).DialContext, TLSHandshakeTimeout: 10 * time.Second,
-	}}
-	probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	passesKeys := false
-	probe, err := http.NewRequestWithContext(probeCtx, http.MethodHead, origin, nil)
-	if err == nil {
-		var resp *http.Response
-		if resp, err = hc.Do(probe); err == nil {
-			resp.Body.Close()
-			passesKeys = resp.Header.Get("X-AOTA-Upload-Receipts") == "1"
-			if resp.StatusCode >= 500 {
-				err = fmt.Errorf("HEAD %s answered %s", origin, resp.Status)
+	for {
+		c.cacheMu.Lock()
+		if c.lanCached && c.lanCachedURL == origin {
+			o, hc, pk, lErr := c.lanOrigin, c.lanHTTP, c.lanPassesKeys, c.lanErr
+			c.cacheMu.Unlock()
+			return o, hc, pk, lErr
+		}
+		if ch := c.lanInFlight; ch != nil {
+			c.cacheMu.Unlock()
+			select {
+			case <-ch:
+				continue
+			case <-ctx.Done():
+				return "", nil, false, ctx.Err()
 			}
 		}
+		ch := make(chan struct{})
+		c.lanInFlight = ch
+		c.cacheMu.Unlock()
+
+		var (
+			hc         *http.Client
+			passesKeys bool
+			probeErr   error
+			completed  bool
+		)
+		func() {
+			defer func() {
+				c.cacheMu.Lock()
+				if completed && ctx.Err() == nil {
+					c.lanCached = true
+					c.lanCachedURL = origin
+					c.lanOrigin = origin
+					c.lanHTTP = hc
+					c.lanPassesKeys = passesKeys
+					c.lanErr = probeErr
+				}
+				c.lanInFlight = nil
+				close(ch)
+				c.cacheMu.Unlock()
+			}()
+
+			tr := newLANTransport()
+			hc = &http.Client{Transport: tr}
+			probeCtx, cancel := context.WithTimeout(ctx, lanProbeTimeout)
+			defer cancel()
+			var probe *http.Request
+			probe, probeErr = http.NewRequestWithContext(probeCtx, http.MethodHead, origin, nil)
+			if probeErr == nil {
+				var resp *http.Response
+				if resp, probeErr = hc.Do(probe); probeErr == nil {
+					resp.Body.Close()
+					passesKeys = resp.Header.Get("X-AOTA-Upload-Receipts") == "1"
+					if resp.StatusCode >= 500 {
+						probeErr = fmt.Errorf("HEAD %s answered %s", origin, resp.Status)
+					}
+				}
+			}
+			if probeErr != nil {
+				tr.CloseIdleConnections()
+				hc = nil
+			}
+			completed = true
+		}()
+		return origin, hc, passesKeys, probeErr
 	}
-	return origin, hc, passesKeys, err
 }
 
 func uploadPath(req UploadRequest) string {
@@ -432,77 +589,121 @@ func (c *Client) uploadBase(ctx context.Context) (string, error) {
 }
 
 func (c *Client) doMultipart(ctx context.Context, endpoint, fileField, filePath string, fields map[string]string, onProgress func(sent, total int64), out any) error {
-	if c.BaseURL == "" && c.UploadURL == "" {
-		return &APIError{StatusCode: http.StatusUnauthorized, Code: "NO_SERVER", Message: "server URL not configured"}
-	}
-	f, err := os.Open(filePath)
-	if err != nil {
-		return fmt.Errorf("open file %s: %w", filePath, err)
-	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return fmt.Errorf("stat file %s: %w", filePath, err)
-	}
-
-	pr, pw := io.Pipe()
-	defer pr.Close()
-	bw := bufio.NewWriterSize(pw, 256<<10)
-	mw := multipart.NewWriter(bw)
-	go func() {
-		defer pw.Close()
-		write := func() error {
-			for k, v := range fields {
-				if err := mw.WriteField(k, v); err != nil {
-					return err
-				}
-			}
-			part, err := mw.CreateFormFile(fileField, filepath.Base(filePath))
-			if err != nil {
-				return err
-			}
-			var dst io.Writer = part
-			if onProgress != nil {
-				dst = &progressWriter{w: part, total: st.Size(), cb: onProgress}
-			}
-			if _, err := io.Copy(dst, f); err != nil {
-				return err
-			}
-			if err := mw.Close(); err != nil {
-				return err
-			}
-			return bw.Flush()
-		}
-		if err := write(); err != nil {
-			_ = pw.CloseWithError(err)
-		}
-	}()
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, pr)
-	if err != nil {
-		return err
-	}
-	c.setHeaders(req, mw.FormDataContentType())
 	hc := c.UploadHTTP
 	if hc == nil {
 		hc = c.HTTP
 	}
-	resp, err := hc.Do(req)
-	if err != nil {
-		return &APIError{StatusCode: 0, Code: "NETWORK_ERROR", Message: err.Error()}
-	}
-	defer resp.Body.Close()
-	return decodeEnvelope(resp, out)
+	return c.doMultipartWithClient(ctx, hc, endpoint, fileField, filePath, fields, onProgress, out)
 }
 
-type progressWriter struct {
-	w           io.Writer
+func (c *Client) doMultipartWithClient(ctx context.Context, hc *http.Client, endpoint, fileField, filePath string, fields map[string]string, onProgress func(sent, total int64), out any) error {
+	if c.BaseURL == "" && c.UploadURL == "" {
+		return &APIError{StatusCode: http.StatusUnauthorized, Code: "NO_SERVER", Message: "server URL not configured"}
+	}
+	if hc == nil {
+		hc = c.HTTP
+	}
+	keys := make([]string, 0, len(fields))
+	for k := range fields {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	maxAttempts := 1
+	if fields["request_key"] != "" {
+		maxAttempts = multipartMaxAttempts
+	}
+
+	var lastErr error
+	for attempt := range maxAttempts {
+		if attempt > 0 {
+			delay := multipartRetryBase << (attempt - 1)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(delay):
+			}
+		}
+		sent, total, err := c.sendMultipartOnce(ctx, hc, endpoint, fileField, filePath, keys, fields, onProgress, out)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		var apiErr *APIError
+		if attempt+1 < maxAttempts && ctx.Err() == nil && errors.As(err, &apiErr) && apiErr.StatusCode == 0 && sent < total {
+			continue
+		}
+		return err
+	}
+	return lastErr
+}
+
+func (c *Client) sendMultipartOnce(ctx context.Context, hc *http.Client, endpoint, fileField, filePath string, fieldKeys []string, fields map[string]string, onProgress func(sent, total int64), out any) (int64, int64, error) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return 0, 0, fmt.Errorf("open file %s: %w", filePath, err)
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return 0, 0, fmt.Errorf("stat file %s: %w", filePath, err)
+	}
+	fileSize := st.Size()
+
+	var head bytes.Buffer
+	mw := multipart.NewWriter(&head)
+	for _, k := range fieldKeys {
+		if err := mw.WriteField(k, fields[k]); err != nil {
+			return 0, 0, err
+		}
+	}
+	if _, err := mw.CreateFormFile(fileField, filepath.Base(filePath)); err != nil {
+		return 0, 0, err
+	}
+	footer := []byte("\r\n--" + mw.Boundary() + "--\r\n")
+	totalLen := int64(head.Len()) + fileSize + int64(len(footer))
+
+	var fileReader io.Reader = io.LimitReader(f, fileSize)
+	if onProgress != nil {
+		fileReader = &progressReader{r: fileReader, total: fileSize, cb: onProgress}
+	}
+	body := &byteCountReader{r: io.MultiReader(bytes.NewReader(head.Bytes()), fileReader, bytes.NewReader(footer))}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, body)
+	if err != nil {
+		return 0, totalLen, err
+	}
+	req.ContentLength = totalLen
+	c.setHeaders(req, mw.FormDataContentType())
+	resp, err := hc.Do(req)
+	if err != nil {
+		return body.n.Load(), totalLen, &APIError{StatusCode: 0, Code: "NETWORK_ERROR", Message: err.Error()}
+	}
+	defer resp.Body.Close()
+	return body.n.Load(), totalLen, decodeEnvelope(resp, out)
+}
+
+type byteCountReader struct {
+	r io.Reader
+	n atomic.Int64
+}
+
+func (r *byteCountReader) Read(p []byte) (int, error) {
+	n, err := r.r.Read(p)
+	if n > 0 {
+		r.n.Add(int64(n))
+	}
+	return n, err
+}
+
+type progressReader struct {
+	r           io.Reader
 	sent, total int64
 	cb          func(sent, total int64)
 }
 
-func (p *progressWriter) Write(b []byte) (int, error) {
-	n, err := p.w.Write(b)
+func (p *progressReader) Read(b []byte) (int, error) {
+	n, err := p.r.Read(b)
 	if n > 0 {
 		p.sent += int64(n)
 		p.cb(p.sent, p.total)

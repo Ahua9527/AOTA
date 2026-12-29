@@ -1,5 +1,5 @@
 import { createRoot } from 'react-dom/client'
-import './i18n'
+import { initI18n } from './i18n'
 import { initTheme } from './lib/theme'
 import { App } from './App'
 import './tokens.css'
@@ -9,5 +9,7 @@ initTheme()
 
 const root = document.getElementById('root')
 if (root) {
-  createRoot(root).render(<App />)
+  void initI18n().then(() => {
+    createRoot(root).render(<App />)
+  })
 }

@@ -319,18 +319,6 @@ func parseProductDetailLimit(raw string) (int, error) {
 	return n, nil
 }
 
-// warmGrantKey loads an existing access-grant signing key into dbReadCache with
-// a read-only SELECT so grantKey skips its ON CONFLICT INSERT (which triggers
-// GORM's create callback and invalidates dbReadCache on locked-product reads).
-func warmGrantKey(db *gorm.DB) {
-	if _, gen, ok := cacheGet[[]byte](db, "key:"+grantKeyName); !ok {
-		var row store.ServerKey
-		if db.Where("name = ?", grantKeyName).First(&row).Error == nil && len(row.Value) > 0 {
-			cachePut(db, "key:"+grantKeyName, gen, row.Value)
-		}
-	}
-}
-
 func etagMatches(ifNoneMatch, etag string) bool {
 	if ifNoneMatch == "" || etag == "" {
 		return false
@@ -567,6 +555,21 @@ func buildLockedProductTemplate(
 	return cachedLockedProduct{}, fmt.Errorf("failed to build locked product template")
 }
 
+type productDetailLoad struct {
+	status  int
+	errCode string
+	errMsg  string
+	product store.Product
+	cached  cachedProductDetail
+}
+
+type lockedProductLoad struct {
+	status  int
+	errCode string
+	errMsg  string
+	base    cachedLockedProduct
+}
+
 func ProductDetailJSON(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		limit, err := parseProductDetailLimit(c.Query("limit"))
@@ -593,7 +596,6 @@ func ProductDetailJSON(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 
 		baseKey := "baseProd:" + cacheSuffix
 		if base, _, hasBase := cacheGet[cachedLockedProduct](db, baseKey); hasBase {
-			warmGrantKey(db)
 			allowed, grant, err := productAccess(c, db, base.product)
 			if err != nil {
 				errJSON(c, http.StatusInternalServerError, "DB", "failed to check access")
@@ -613,18 +615,44 @@ func ProductDetailJSON(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			return
 		}
 
-		product, err := findProductForKey(db, key)
-		if err != nil {
-			errJSON(c, http.StatusNotFound, "NOT_FOUND", "product not found")
+		res, _ := cacheDo(db, cacheKey, gen, func() (productDetailLoad, error) {
+			if hitEntry, _, hit := cacheGet[cachedProductDetail](db, cacheKey); hit {
+				return productDetailLoad{status: http.StatusOK, cached: hitEntry}, nil
+			}
+			product, err := findProductForKey(db, key)
+			if err != nil {
+				return productDetailLoad{status: http.StatusNotFound, errCode: "NOT_FOUND", errMsg: "product not found"}, nil
+			}
+			if !product.Published {
+				return productDetailLoad{status: http.StatusNotFound, errCode: "NOT_PUBLISHED", errMsg: "product not published"}, nil
+			}
+			// Non-public products require per-visitor access verification and signed links.
+			if !isPublicProduct(product) {
+				return productDetailLoad{product: product}, nil
+			}
+			variants, releaseMap, profileMap, err := loadPublicProductTree(db, product.ID, limit)
+			if err != nil {
+				return productDetailLoad{status: http.StatusInternalServerError, errCode: "DB", errMsg: "failed to load product variants"}, nil
+			}
+			env, _ := buildProductDetailEnvelope(product, variants, releaseMap, profileMap, domains, officeClient, "")
+			body, err := json.Marshal(env)
+			if err != nil {
+				return productDetailLoad{status: http.StatusInternalServerError, errCode: "ENCODE", errMsg: err.Error()}, nil
+			}
+			entry := cachedProductDetail{body: body, etag: sha256ETag(body)}
+			cachePut(db, cacheKey, gen, entry)
+			return productDetailLoad{status: http.StatusOK, cached: entry}, nil
+		})
+		if res.status == http.StatusOK {
+			writePublicProductDetail(c, res.cached, officeClient)
 			return
 		}
-		if !product.Published {
-			errJSON(c, http.StatusNotFound, "NOT_PUBLISHED", "product not published")
+		if res.status != 0 {
+			errJSON(c, res.status, res.errCode, res.errMsg)
 			return
 		}
-		if !isPublicProduct(product) {
-			warmGrantKey(db)
-		}
+
+		product := res.product
 		allowed, grant, err := productAccess(c, db, product)
 		if err != nil {
 			errJSON(c, http.StatusInternalServerError, "DB", "failed to check access")
@@ -640,35 +668,47 @@ func ProductDetailJSON(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			return
 		}
 
-		variants, releaseMap, profileMap, err := loadPublicProductTree(db, product.ID, limit)
-		if err != nil {
-			errJSON(c, http.StatusInternalServerError, "DB", "failed to load product variants")
-			return
-		}
-
-		// Links in a non-public product's payload are signed for this visitor.
-		if grant == nil {
-			env, _ := buildProductDetailEnvelope(product, variants, releaseMap, profileMap, domains, officeClient, "")
-			body, err := json.Marshal(env)
-			if err != nil {
-				errJSON(c, http.StatusInternalServerError, "ENCODE", err.Error())
-				return
+		lockedRes, _ := cacheDo(db, baseKey, gen, func() (lockedProductLoad, error) {
+			if hitBase, _, hit := cacheGet[cachedLockedProduct](db, baseKey); hit {
+				return lockedProductLoad{status: http.StatusOK, base: hitBase}, nil
 			}
-			entry := cachedProductDetail{body: body, etag: sha256ETag(body)}
-			cachePut(db, cacheKey, gen, entry)
-			writePublicProductDetail(c, entry, officeClient)
+			variants, releaseMap, profileMap, err := loadPublicProductTree(db, product.ID, limit)
+			if err != nil {
+				return lockedProductLoad{status: http.StatusInternalServerError, errCode: "DB", errMsg: "failed to load product variants"}, nil
+			}
+			base, err := buildLockedProductTemplate(product, variants, releaseMap, profileMap, domains, officeClient)
+			if err != nil {
+				return lockedProductLoad{status: http.StatusInternalServerError, errCode: "ENCODE", errMsg: err.Error()}, nil
+			}
+			cachePut(db, baseKey, gen, base)
+			return lockedProductLoad{status: http.StatusOK, base: base}, nil
+		})
+		if lockedRes.status != http.StatusOK {
+			errJSON(c, lockedRes.status, lockedRes.errCode, lockedRes.errMsg)
 			return
 		}
-
-		base, err := buildLockedProductTemplate(product, variants, releaseMap, profileMap, domains, officeClient)
-		if err != nil {
-			errJSON(c, http.StatusInternalServerError, "ENCODE", err.Error())
-			return
-		}
-		cachePut(db, baseKey, gen, base)
 		c.Header("Cache-Control", "private, no-store")
-		c.Data(http.StatusOK, "application/json; charset=utf-8", base.render(grantParam))
+		c.Data(http.StatusOK, "application/json; charset=utf-8", lockedRes.base.render(grantParam))
 	}
+}
+
+type cachedLatestRelease struct {
+	build           int64
+	bodyNoBuild     []byte
+	bodyUpdateTrue  []byte
+	bodyUpdateFalse []byte
+}
+
+type latestReleaseLoad struct {
+	status  int
+	errCode string
+	errMsg  string
+	data    cachedLatestRelease
+}
+
+type latestReleaseRow struct {
+	store.Release
+	VariantArch string `gorm:"column:variant_arch"`
 }
 
 // ProductLatestRelease answers in-app update checks with a platform's newest
@@ -691,52 +731,101 @@ func ProductLatestRelease(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			}
 			current = n
 		}
-		p, err := findProductForKey(db, c.Param("productID"))
-		if err != nil || !p.Published {
-			errJSON(c, http.StatusNotFound, "NOT_FOUND", "product not found")
+		productParam := c.Param("productID")
+		arch := c.Query("arch")
+		channel := c.Query("channel")
+		officeClient := cfg.Server.LANCache.Origin != "" && isOfficeClient(cfg.Server.LANCache.OfficeNetworks, c.ClientIP())
+		domains := resolvePublicDomains(c, db, cfg)
+		cacheKey := "latest:" + productParam + "\x00" + platform + "\x00" + arch + "\x00" + channel + "\x00" + domains.Primary + "\x00" + domains.DownloadBase
+		if officeClient {
+			cacheKey += "\x00lan"
+		}
+
+		writeLatest := func(cl cachedLatestRelease) {
+			c.Header("Cache-Control", "no-store")
+			body := cl.bodyNoBuild
+			if hasBuild {
+				if cl.build > current {
+					body = cl.bodyUpdateTrue
+				} else {
+					body = cl.bodyUpdateFalse
+				}
+			}
+			c.Data(http.StatusOK, "application/json; charset=utf-8", body)
+		}
+
+		cl, gen, ok := cacheGet[cachedLatestRelease](db, cacheKey)
+		if ok {
+			writeLatest(cl)
 			return
 		}
-		q := db.Model(&store.Release{}).Select("releases.*").Joins("JOIN variants ON variants.id = releases.variant_id").
-			Where("variants.product_id = ? AND variants.published AND variants.platform = ?", p.ID, platform)
-		if arch := c.Query("arch"); arch != "" {
-			q = q.Where("variants.arch = ?", arch)
-		}
-		if channel := c.Query("channel"); channel != "" {
-			q = q.Where("releases.channel = ?", channel)
-		}
-		// Builds still uploading to S3 can only be installed in the office.
-		if cache := cfg.Server.LANCache; cache.Origin == "" || !isOfficeClient(cache.OfficeNetworks, c.ClientIP()) {
-			q = q.Where("NOT releases.lan_only")
-		}
-		var r store.Release
-		if err := q.Order("releases.build desc, releases.created_at desc").Limit(1).Find(&r).Error; err != nil {
-			errJSON(c, http.StatusInternalServerError, "DB", "failed to load releases")
+
+		res, _ := cacheDo(db, cacheKey, gen, func() (latestReleaseLoad, error) {
+			if cached, _, hit := cacheGet[cachedLatestRelease](db, cacheKey); hit {
+				return latestReleaseLoad{status: http.StatusOK, data: cached}, nil
+			}
+			p, err := findProductForKey(db, productParam)
+			if err != nil || !p.Published {
+				return latestReleaseLoad{status: http.StatusNotFound, errCode: "NOT_FOUND", errMsg: "product not found"}, nil
+			}
+			q := db.Model(&store.Release{}).Select("releases.*, variants.arch AS variant_arch").
+				Joins("JOIN variants ON variants.id = releases.variant_id").
+				Where("variants.product_id = ? AND variants.published AND variants.platform = ?", p.ID, platform)
+			if arch != "" {
+				q = q.Where("variants.arch = ?", arch)
+			}
+			if channel != "" {
+				q = q.Where("releases.channel = ?", channel)
+			}
+			// Builds still uploading to S3 can only be installed in the office.
+			// Unary + prevents SQLite from choosing idx_releases_lan_only.
+			if !officeClient {
+				q = q.Where("(+releases.lan_only = 0)")
+			}
+			var row latestReleaseRow
+			if err := q.Order("releases.build desc, releases.created_at desc").Limit(1).Find(&row).Error; err != nil {
+				return latestReleaseLoad{status: http.StatusInternalServerError, errCode: "DB", errMsg: "failed to load releases"}, nil
+			}
+			if row.ID == "" {
+				return latestReleaseLoad{status: http.StatusNotFound, errCode: "NOT_FOUND", errMsg: "no matching release"}, nil
+			}
+			data := gin.H{
+				"product": gin.H{"id": p.ID, "slug": p.Slug, "name": p.Name}, "platform": platform, "arch": row.VariantArch,
+				"version": row.Version, "build": row.Build, "channel": row.Channel, "changelog": row.Changelog, "min_os": row.MinOS,
+				"size_bytes": row.SizeBytes, "sha256": row.SHA256, "created_at": row.CreatedAt,
+				"page_url": domains.Primary + "/products/" + productPathKey(p) + "?r=" + row.ID,
+			}
+			if isPublicProduct(p) {
+				data["download_url"] = domains.DownloadBase + "/d/" + row.ID
+			}
+			bodyNoBuild, err := json.Marshal(gin.H{"ok": true, "data": data})
+			if err != nil {
+				return latestReleaseLoad{status: http.StatusInternalServerError, errCode: "ENCODE", errMsg: err.Error()}, nil
+			}
+			data["update_available"] = true
+			bodyUpdateTrue, err := json.Marshal(gin.H{"ok": true, "data": data})
+			if err != nil {
+				return latestReleaseLoad{status: http.StatusInternalServerError, errCode: "ENCODE", errMsg: err.Error()}, nil
+			}
+			data["update_available"] = false
+			bodyUpdateFalse, err := json.Marshal(gin.H{"ok": true, "data": data})
+			if err != nil {
+				return latestReleaseLoad{status: http.StatusInternalServerError, errCode: "ENCODE", errMsg: err.Error()}, nil
+			}
+			built := cachedLatestRelease{
+				build:           row.Build,
+				bodyNoBuild:     bodyNoBuild,
+				bodyUpdateTrue:  bodyUpdateTrue,
+				bodyUpdateFalse: bodyUpdateFalse,
+			}
+			cachePut(db, cacheKey, gen, built)
+			return latestReleaseLoad{status: http.StatusOK, data: built}, nil
+		})
+		if res.status != http.StatusOK {
+			errJSON(c, res.status, res.errCode, res.errMsg)
 			return
 		}
-		if r.ID == "" {
-			errJSON(c, http.StatusNotFound, "NOT_FOUND", "no matching release")
-			return
-		}
-		var v store.Variant
-		if err := db.Select("id, arch").Where("id = ?", r.VariantID).First(&v).Error; err != nil {
-			errJSON(c, http.StatusInternalServerError, "DB", "failed to load variant")
-			return
-		}
-		d := resolvePublicDomains(c, db, cfg)
-		data := gin.H{
-			"product": gin.H{"id": p.ID, "slug": p.Slug, "name": p.Name}, "platform": platform, "arch": v.Arch,
-			"version": r.Version, "build": r.Build, "channel": r.Channel, "changelog": r.Changelog, "min_os": r.MinOS,
-			"size_bytes": r.SizeBytes, "sha256": r.SHA256, "created_at": r.CreatedAt,
-			"page_url": d.Primary + "/products/" + productPathKey(p) + "?r=" + r.ID,
-		}
-		if isPublicProduct(p) {
-			data["download_url"] = d.DownloadBase + "/d/" + r.ID
-		}
-		if hasBuild {
-			data["update_available"] = r.Build > current
-		}
-		c.Header("Cache-Control", "no-store")
-		okJSON(c, http.StatusOK, data)
+		writeLatest(res.data)
 	}
 }
 
@@ -745,7 +834,7 @@ func findProductForKey(db *gorm.DB, key string) (store.Product, error) {
 		return store.Product{}, gorm.ErrRecordNotFound
 	}
 	var p store.Product
-	if db.Where("id = ? OR slug = ?", key, key).First(&p).Error != nil {
+	if db.Where("id = ? OR slug = ?", key, key).Take(&p).Error != nil {
 		return store.Product{}, gorm.ErrRecordNotFound
 	}
 	return p, nil

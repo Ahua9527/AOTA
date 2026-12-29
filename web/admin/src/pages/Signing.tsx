@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Field, Modal, useFeedback } from '../components/Feedback'
+import { Field, useFeedback } from '../components/Feedback'
+import { Modal } from '../components/Modal'
 import { Icon } from '../components/Icon'
 import { SpecularCard, StatusPill } from '../components/Primitives'
 import {

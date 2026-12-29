@@ -1,6 +1,9 @@
 import i18n from '../i18n'
 import type { Platform, ProvisioningProfile, ReleaseItem } from '../types'
+import { changelogLines, firstLine } from './changelog.ts'
 import { archLabel } from './platform'
+
+export { changelogLines, firstLine }
 
 const PLATFORMS: Record<Platform, string> = { ios: 'iOS', android: 'Android', macos: 'macOS', windows: 'Windows', linux: 'Linux' }
 const pad = (n: number) => String(n).padStart(2, '0')
@@ -43,11 +46,6 @@ export const releaseMetaParts = (r?: ReleaseItem | null): string[] =>
 
 export const releaseMeta = (r?: ReleaseItem | null) =>
   releaseMetaParts(r).join('  ')
-
-export const changelogLines = (c?: string) =>
-  c ? c.split(/\r?\n/).map((l) => l.replace(/^\s*[-*•]\s*/, '').trim()).filter(Boolean) : []
-
-export const firstLine = (c?: string) => changelogLines(c)[0] || ''
 
 export function requirementsParts(p: Platform, vMin?: string, rMin?: string, prof?: ProvisioningProfile, arch?: string, family?: string): string[] {
   const m = cleanMinOS(rMin || vMin)
