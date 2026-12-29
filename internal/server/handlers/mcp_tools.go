@@ -13,6 +13,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"gorm.io/gorm"
 
+	"github.com/Ahua9527/AOTA/internal/apple"
 	"github.com/Ahua9527/AOTA/internal/config"
 	"github.com/Ahua9527/AOTA/internal/issuereport"
 	"github.com/Ahua9527/AOTA/internal/server/middleware"
@@ -156,6 +157,27 @@ type mcpListDevicesInput struct {
 	Unregistered bool   `json:"unregistered,omitempty" jsonschema:"Only devices awaiting Apple Developer registration"`
 }
 
+type mcpUpdateDeviceInput struct {
+	DeviceID   string `json:"device_id" jsonschema:"Registered iOS device ID (dev_...)"`
+	DeviceName string `json:"device_name" jsonschema:"New local display name in AOTA (1-128 characters, no control characters)"`
+}
+
+type mcpDeviceOutput struct {
+	ID                string     `json:"id"`
+	UDID              string     `json:"udid"`
+	DeviceName        string     `json:"device_name"`
+	Model             string     `json:"model,omitempty"`
+	ModelName         string     `json:"model_name,omitempty"`
+	OSVersion         string     `json:"os_version,omitempty"`
+	CreatedAt         time.Time  `json:"created_at"`
+	VerifiedAt        *time.Time `json:"verified_at,omitempty"`
+	AppleRegistered   bool       `json:"apple_registered"`
+	AppleRegisteredAt *time.Time `json:"apple_registered_at,omitempty"`
+	AppleDeviceID     string     `json:"apple_device_id,omitempty"`
+	ApplePortalSynced *bool      `json:"apple_portal_synced,omitempty"`
+	Note              string     `json:"note,omitempty"`
+}
+
 type mcpEmptyInput struct{}
 
 type mcpSetProductWebhookInput struct {
@@ -272,6 +294,7 @@ func NewMCPServer(db *gorm.DB, cfg *config.Config, principal *middleware.Princip
 	if principal != nil && principal.Admin {
 		mcp.AddTool(srv, &mcp.Tool{Name: "aota_list_events", Description: "List distribution events (views, downloads, installs), newest first. Results include client IP and user agent.", Annotations: readOnly}, t.listEvents)
 		mcp.AddTool(srv, &mcp.Tool{Name: "aota_list_devices", Description: "List iOS devices that bound a UDID, newest first, with Apple registration status.", Annotations: readOnly}, t.listDevices)
+		mcp.AddTool(srv, &mcp.Tool{Name: "aota_update_device", Description: "Rename a registered iOS device's display name in AOTA (reflected in device lists, telemetry, and events). Updates AOTA's local display name only and does not modify the device name in Apple Developer Portal.", Annotations: &mcp.ToolAnnotations{IdempotentHint: true}}, t.updateDevice)
 		mcp.AddTool(srv, &mcp.Tool{Name: "aota_get_admin_webhook", Description: "Inspect the global admin notification webhook used for pending iOS UDID registration alerts (DingTalk or JSON). URL tokens and secrets are redacted.", Annotations: readOnly}, t.getAdminWebhook)
 		mcp.AddTool(srv, &mcp.Tool{Name: "aota_set_admin_webhook", Description: "Configure or update the global admin DingTalk or JSON webhook for pending iOS UDID registration alerts. Omitting url or secret keeps the stored value.", Annotations: &mcp.ToolAnnotations{IdempotentHint: true}}, t.setAdminWebhook)
 		mcp.AddTool(srv, &mcp.Tool{Name: "aota_test_admin_webhook", Description: "Send a test pending-device alert to the configured global admin notification webhook."}, t.testAdminWebhook)
@@ -727,6 +750,38 @@ func (t *mcpProductTools) listDevices(ctx context.Context, _ *mcp.CallToolReques
 		return nil, mcpListOutput{}, err
 	}
 	return nil, mcpListOutput{Items: items, Total: total}, nil
+}
+
+func (t *mcpProductTools) updateDevice(ctx context.Context, _ *mcp.CallToolRequest, in mcpUpdateDeviceInput) (*mcp.CallToolResult, mcpDeviceOutput, error) {
+	if _, err := t.requireAdminPrincipal(ctx); err != nil {
+		return nil, mcpDeviceOutput{}, err
+	}
+	dev, err := renameIOSDeviceByID(t.db.WithContext(ctx), in.DeviceID, in.DeviceName)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, mcpDeviceOutput{}, errors.New("device not found")
+		}
+		return nil, mcpDeviceOutput{}, err
+	}
+	out := mcpDeviceOutput{
+		ID:                dev.ID,
+		UDID:              dev.UDID,
+		DeviceName:        dev.DeviceName,
+		Model:             dev.Model,
+		ModelName:         apple.ModelName(dev.Model),
+		OSVersion:         dev.OSVersion,
+		CreatedAt:         dev.CreatedAt,
+		VerifiedAt:        dev.VerifiedAt,
+		AppleRegistered:   dev.AppleRegistered,
+		AppleRegisteredAt: dev.AppleRegisteredAt,
+		AppleDeviceID:     dev.AppleDeviceID,
+	}
+	if dev.AppleDeviceID != "" || dev.AppleRegistered {
+		synced := false
+		out.ApplePortalSynced = &synced
+		out.Note = applePortalNameSyncNote
+	}
+	return nil, out, nil
 }
 
 func (t *mcpProductTools) getProductWebhook(ctx context.Context, _ *mcp.CallToolRequest, in mcpProductInput) (*mcp.CallToolResult, productWebhookView, error) {

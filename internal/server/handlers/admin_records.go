@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -147,13 +148,25 @@ func listEvents(db *gorm.DB, f eventFilter, limit, offset int) ([]gin.H, int64, 
 	if err := q.Order("ts desc").Limit(limit).Offset(offset).Find(&evs).Error; err != nil {
 		return nil, 0, err
 	}
+	devIDSet := make(map[string]struct{})
+	for _, e := range evs {
+		if e.DeviceID != "" {
+			devIDSet[e.DeviceID] = struct{}{}
+		}
+	}
+	deviceNames := make(map[string]string, len(devIDSet))
+	if len(devIDSet) > 0 {
+		for id, meta := range loadTelemetryDeviceMeta(db, mapKeys(devIDSet)) {
+			deviceNames[id] = meta.DeviceName
+		}
+	}
 	items := make([]gin.H, 0, len(evs))
 	for _, e := range evs {
 		items = append(items, gin.H{
 			"ts": e.Ts, "type": e.Type, "product_id": e.ProductID, "app_id": e.AppID,
 			"variant_id": e.VariantID, "release_id": e.ReleaseID, "session_id": e.SessionID,
-			"device_id": e.DeviceID, "status": e.Status, "error_code": e.ErrorCode,
-			"duration_ms": e.DurationMs, "ip": e.IP, "ua": e.UA, "extra": e.Extra,
+			"device_id": e.DeviceID, "device_name": deviceNames[e.DeviceID], "status": e.Status,
+			"error_code": e.ErrorCode, "duration_ms": e.DurationMs, "ip": e.IP, "ua": e.UA, "extra": e.Extra,
 		})
 	}
 	return items, total, nil
@@ -198,32 +211,80 @@ func parseLimitOffset(c *gin.Context, defLimit, maxLimit int) (int, int) {
 	return limit, offset
 }
 
+const applePortalNameSyncNote = "Local AOTA display name updated; Apple Developer Portal device name is not automatically modified."
+
+var (
+	errInvalidDeviceID   = errors.New("device id is required")
+	errInvalidDeviceName = errors.New("device_name must be 1 to 128 characters without control characters")
+)
+
 func validDeviceName(name string) bool {
 	return name != "" && utf8.RuneCountInString(name) <= 128 && !strings.ContainsFunc(name, unicode.IsControl)
+}
+
+func iosDeviceItem(d store.IOSDevice) gin.H {
+	return gin.H{
+		"id": d.ID, "udid": d.UDID, "device_name": d.DeviceName, "model": d.Model, "model_name": apple.ModelName(d.Model), "os_version": d.OSVersion,
+		"created_at": d.CreatedAt, "verified_at": d.VerifiedAt, "apple_registered": d.AppleRegistered,
+		"apple_registered_at": d.AppleRegisteredAt, "apple_device_id": d.AppleDeviceID,
+	}
+}
+
+func renameIOSDeviceByID(db *gorm.DB, id, rawName string) (store.IOSDevice, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return store.IOSDevice{}, errInvalidDeviceID
+	}
+	name := strings.TrimSpace(rawName)
+	if !validDeviceName(name) {
+		return store.IOSDevice{}, errInvalidDeviceName
+	}
+	var dev store.IOSDevice
+	if err := db.Where("id = ?", id).First(&dev).Error; err != nil {
+		return store.IOSDevice{}, err
+	}
+	if err := db.Model(&store.IOSDevice{}).Where("id = ?", dev.ID).Update("device_name", name).Error; err != nil {
+		return store.IOSDevice{}, err
+	}
+	dev.DeviceName = name
+	return dev, nil
 }
 
 func AdminRenameIOSDevice(db *gorm.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var input struct {
-			Name string `json:"device_name"`
+			DeviceName *string `json:"device_name"`
+			Name       *string `json:"name"`
 		}
 		if c.ShouldBindJSON(&input) != nil {
-			errJSON(c, http.StatusBadRequest, "BAD_REQUEST", "请输入设备名称")
+			errJSON(c, http.StatusBadRequest, "BAD_REQUEST", "invalid JSON payload")
 			return
 		}
-		name := strings.TrimSpace(input.Name)
-		if !validDeviceName(name) {
-			errJSON(c, http.StatusBadRequest, "BAD_REQUEST", "设备名称须为 1 至 128 个字符，且不能包含控制字符")
-			return
-		}
-		res := db.WithContext(c.Request.Context()).Model(&store.IOSDevice{}).Where("id = ?", c.Param("id")).Update("device_name", name)
+		var rawName string
 		switch {
-		case res.Error != nil:
-			errJSON(c, http.StatusInternalServerError, "DB", "设备名称保存失败")
-		case res.RowsAffected == 0:
-			errJSON(c, http.StatusNotFound, "DEVICE_NOT_FOUND", "设备不存在")
+		case input.DeviceName != nil:
+			rawName = *input.DeviceName
+		case input.Name != nil:
+			rawName = *input.Name
 		default:
-			okJSON(c, http.StatusOK, gin.H{"device_name": name})
+			errJSON(c, http.StatusBadRequest, "BAD_REQUEST", "device_name is required")
+			return
+		}
+		dev, err := renameIOSDeviceByID(db.WithContext(c.Request.Context()), c.Param("id"), rawName)
+		switch {
+		case errors.Is(err, errInvalidDeviceID), errors.Is(err, errInvalidDeviceName):
+			errJSON(c, http.StatusBadRequest, "BAD_REQUEST", err.Error())
+		case errors.Is(err, gorm.ErrRecordNotFound):
+			errJSON(c, http.StatusNotFound, "NOT_FOUND", "device not found")
+		case err != nil:
+			errJSON(c, http.StatusInternalServerError, "DB", "failed to update device name")
+		default:
+			out := iosDeviceItem(dev)
+			if dev.AppleDeviceID != "" || dev.AppleRegistered {
+				out["apple_portal_synced"] = false
+				out["note"] = applePortalNameSyncNote
+			}
+			okJSON(c, http.StatusOK, out)
 		}
 	}
 }
@@ -259,11 +320,7 @@ func listIOSDevices(db *gorm.DB, f deviceFilter, limit, offset int) ([]gin.H, in
 	}
 	items := make([]gin.H, 0, len(ds))
 	for _, d := range ds {
-		items = append(items, gin.H{
-			"id": d.ID, "udid": d.UDID, "device_name": d.DeviceName, "model": d.Model, "model_name": apple.ModelName(d.Model), "os_version": d.OSVersion,
-			"created_at": d.CreatedAt, "verified_at": d.VerifiedAt, "apple_registered": d.AppleRegistered,
-			"apple_registered_at": d.AppleRegisteredAt, "apple_device_id": d.AppleDeviceID,
-		})
+		items = append(items, iosDeviceItem(d))
 	}
 	return items, total, nil
 }

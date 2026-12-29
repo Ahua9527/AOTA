@@ -157,6 +157,7 @@ export interface EventItem {
   release_id: string
   session_id?: string
   device_id?: string
+  device_name?: string
   status?: string
   error_code?: string
   duration_ms?: number
@@ -350,6 +351,7 @@ export interface TelemetryTraceEvent {
   release_label?: string
   session_id?: string
   device_id?: string
+  device_name?: string
   status?: string
   error_code?: string
   duration_ms?: number

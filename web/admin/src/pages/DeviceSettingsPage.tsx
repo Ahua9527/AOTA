@@ -253,11 +253,11 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
   async function saveName(e: FormEvent) {
     e.preventDefault(); if (!renaming || busy) return
     const next = name.trim()
-    if (!next || [...next].length > 128) { setRenameError(t('devices.errDeviceNameLen')); return }
+    if (!next || [...next].length > 128 || /\p{Cc}/u.test(next)) { setRenameError(t('devices.errDeviceNameLen')); return }
     setBusy(true); setRenameError('')
     try {
       const u = await renameIOSDevice(renaming.id, next)
-      setDevices((cur) => cur.map((x) => (x.id === renaming.id ? { ...x, ...u } : x)))
+      setDevices((cur) => cur.map((x) => (x.id === renaming.id ? { ...x, device_name: u.device_name } : x)))
       setRenaming(null)
       notify(t('devices.deviceRenamed'), 'success')
       if (query.trim()) await load(page)
@@ -382,8 +382,8 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
       {renaming ? (
         <Modal title={t('devices.renameModalTitle')} subtitle={t('devices.renameModalSub')} onClose={() => { if (!busy) setRenaming(null) }}>
           <form className="form-stack" onSubmit={saveName}>
-            <Field label={t('devices.deviceNameLabel')}>
-              <input className="input" value={name} onChange={(e) => setName(e.target.value)} autoFocus required disabled={busy} />
+            <Field label={t('devices.deviceNameLabel')} hint={t('devices.renamePortalHint')}>
+              <input className="input" value={name} onChange={(e) => setName(e.target.value)} maxLength={128} autoFocus required disabled={busy} />
             </Field>
             {renameError ? <p className="form-error" role="alert">{renameError}</p> : null}
             <div className="modal-actions">
@@ -615,6 +615,7 @@ function RecordsPanel() {
                   <span className={eventBadgeClass(ev)}>{eventTypeLabel(ev.type)}</span>
                   <span className="event-target">
                     <span>{variantNames.get(ev.variant_id) || ev.variant_id || ev.release_id || ev.product_id || '—'}</span>
+                    {ev.device_name ? <span className="mini-tag">{ev.device_name}</span> : null}
                     {ev.error_code ? <span className="mini-tag mini-tag--danger">{ev.error_code}</span> : null}
                   </span>
                   <span className="event-ip tabular">{ev.ip || '—'}</span>
@@ -631,7 +632,7 @@ function RecordsPanel() {
                         onClick={() => setTraceTarget({
                           sessionID: ev.session_id,
                           deviceID: ev.device_id,
-                          title: ev.device_id || ev.session_id,
+                          title: ev.device_name || ev.device_id || ev.session_id,
                         })}
                       >
                         {t('records.traceAction')}

@@ -90,6 +90,7 @@ func (a *App) runSchema(_ []string) error {
 			{"path": "release resign [<release-id>]", "description": "Manually queue an iOS release for re-signing with the latest Ad Hoc profile (specify <release-id>, --variant, or --product)", "flags": []string{"--variant", "--product", "--no-lan-cache", "--wait", "--timeout"}},
 			{"path": "release delete <release-id>", "description": "Delete release", "flags": []string{"--yes", "--force"}},
 			{"path": "device list", "description": "List bound iOS devices", "flags": []string{"--variant", "--q", "--from", "--to", "--unregistered", "--limit", "--offset"}},
+			{"path": "device rename <device-id> <new-name>", "description": "Rename a registered iOS device's local display name in AOTA (does not modify Apple Developer Portal)", "flags": []string{"--name"}},
 			{"path": "device register [ids...]", "description": "Register iOS devices to Apple Developer Portal", "flags": []string{"--all-unregistered", "--variant"}},
 			{"path": "device apple-status", "description": "Test Apple Developer API status"},
 			{"path": "device apple-list", "description": "List Apple Developer Portal devices"},

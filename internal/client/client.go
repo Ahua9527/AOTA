@@ -721,6 +721,9 @@ func (c *Client) ListDevices(ctx context.Context, o ListDevicesOptions) (*IOSDev
 	return doReq[IOSDeviceListData](c, ctx, http.MethodGet, "/admin/api/ios_devices",
 		buildQuery("variant_id", o.VariantID, "app_id", o.AppID, "q", o.Query, "from", o.From, "to", o.To, "limit", intStr(o.Limit), "offset", intStr(o.Offset), "unregistered", boolStr(o.Unregistered)), nil)
 }
+func (c *Client) UpdateDevice(ctx context.Context, deviceID, deviceName string) (*IOSDevice, error) {
+	return doReq[IOSDevice](c, ctx, http.MethodPatch, "/admin/api/devices/"+url.PathEscape(deviceID), nil, map[string]any{"device_name": deviceName})
+}
 func (c *Client) RegisterDevice(ctx context.Context, deviceID string) (map[string]any, error) {
 	var data map[string]any
 	return data, c.doJSON(ctx, http.MethodPost, "/admin/api/devices/"+url.PathEscape(deviceID)+"/register-apple", nil, nil, &data)

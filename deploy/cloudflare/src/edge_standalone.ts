@@ -1802,6 +1802,8 @@ export async function handleStandaloneRoute(req: Request, env: Env, url: URL): P
         pathname === '/admin/api/events' ||
         pathname === '/admin/api/ios_devices' ||
         pathname.startsWith('/admin/api/ios_devices/') ||
+        pathname === '/admin/api/devices' ||
+        pathname.startsWith('/admin/api/devices/') ||
         pathname === '/admin/api/ios_variants' ||
         pathname === '/admin/api/apple/status' ||
         pathname === '/admin/api/signing/secrets' ||
@@ -1957,7 +1959,28 @@ export async function handleStandaloneRoute(req: Request, env: Env, url: URL): P
       const res = await env.DB.prepare(`SELECT * FROM events ${where} ORDER BY ts DESC LIMIT ? OFFSET ?`)
         .bind(...args, limit, offset)
         .all<Record<string, unknown>>()
-      return okResponse({ items: res.results ?? [], total: Number(cntRow?.cnt ?? 0) })
+      const rows = res.results ?? []
+      const devIDs = Array.from(new Set(rows.map((e) => String(e.device_id || '')).filter(Boolean)))
+      const devNames = new Map<string, string>()
+      if (devIDs.length > 0) {
+        const stmts: D1PreparedStatement[] = []
+        for (let i = 0; i < devIDs.length; i += D1_IN_CHUNK) {
+          const chunk = devIDs.slice(i, i + D1_IN_CHUNK)
+          const ph = chunk.map(() => '?').join(',')
+          stmts.push(env.DB.prepare(`SELECT id, device_name FROM ios_devices WHERE id IN (${ph})`).bind(...chunk))
+        }
+        const batchRes = await env.DB.batch<{ id: string; device_name: string }>(stmts)
+        for (const r of batchRes) {
+          for (const d of r.results ?? []) {
+            devNames.set(d.id, d.device_name || '')
+          }
+        }
+      }
+      const items = rows.map((e) => ({
+        ...e,
+        device_name: devNames.get(String(e.device_id || '')) || '',
+      }))
+      return okResponse({ items, total: Number(cntRow?.cnt ?? 0) })
     }
 
     if (method === 'GET' && pathname === '/admin/api/ios_devices') {
@@ -1998,17 +2021,52 @@ export async function handleStandaloneRoute(req: Request, env: Env, url: URL): P
       return okResponse({ items, total: Number(cntRow?.cnt ?? 0) })
     }
 
-    if (method === 'PATCH' && (m = pathname.match(/^\/admin\/api\/ios_devices\/([^/]+)$/))) {
+    if ((method === 'PATCH' || method === 'PUT') && (m = pathname.match(/^\/admin\/api\/(?:ios_)?devices\/([^/]+)$/))) {
       const body = await parseJSON(req)
-      const name = typeof body?.device_name === 'string' ? body.device_name.trim() : ''
+      if (!body) {
+        return errResponse(400, 'BAD_REQUEST', 'invalid JSON payload')
+      }
+      let rawName: unknown
+      if ('device_name' in body && body.device_name !== undefined && body.device_name !== null) {
+        rawName = body.device_name
+      } else if ('name' in body && body.name !== undefined && body.name !== null) {
+        rawName = body.name
+      } else {
+        return errResponse(400, 'BAD_REQUEST', 'device_name is required')
+      }
+      const name = typeof rawName === 'string' ? rawName.trim() : ''
       if (!validDeviceName(name)) {
         return errResponse(400, 'BAD_REQUEST', 'device_name must be 1 to 128 characters without control characters')
       }
-      const res = await env.DB.prepare('UPDATE ios_devices SET device_name = ? WHERE id = ?')
-        .bind(name, decodeURIComponent(m[1]))
-        .run()
-      if (!res.meta?.changes) return errResponse(404, 'DEVICE_NOT_FOUND', 'device not found')
-      return okResponse({ device_name: name })
+      const deviceID = decodeURIComponent(m[1]).trim()
+      if (!deviceID) {
+        return errResponse(400, 'BAD_REQUEST', 'device id is required')
+      }
+      const dev = await env.DB.prepare('SELECT * FROM ios_devices WHERE id = ? LIMIT 1')
+        .bind(deviceID)
+        .first<Record<string, unknown>>()
+      if (!dev) return errResponse(404, 'NOT_FOUND', 'device not found')
+      await env.DB.prepare('UPDATE ios_devices SET device_name = ? WHERE id = ?').bind(name, deviceID).run()
+      const appleRegistered = Boolean(dev.apple_registered)
+      const appleDeviceID = String(dev.apple_device_id || '')
+      const out: Record<string, unknown> = {
+        id: dev.id,
+        udid: dev.ud_id,
+        device_name: name,
+        model: dev.model || '',
+        model_name: dev.model || '',
+        os_version: dev.os_version || '',
+        created_at: dev.created_at,
+        verified_at: dev.verified_at,
+        apple_registered: appleRegistered,
+        apple_registered_at: dev.apple_registered_at || undefined,
+        apple_device_id: appleDeviceID || undefined,
+      }
+      if (appleDeviceID || appleRegistered) {
+        out.apple_portal_synced = false
+        out.note = 'Local AOTA display name updated; Apple Developer Portal device name is not automatically modified.'
+      }
+      return okResponse(out)
     }
 
     if (method === 'GET' && pathname === '/admin/api/apple/status') {
