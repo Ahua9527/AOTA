@@ -443,8 +443,9 @@ func streamTableKeyset[T any](
 }
 
 // snapshotLogicalJSON exports all application tables from a remote database
-// (such as Cloudflare D1, where VACUUM INTO a local path is unsupported) into
-// a versioned gzipped JSON archive by streaming keyset-paginated chunks.
+// (such as PostgreSQL / Cloud SQL or Cloudflare D1, where SQLite VACUUM INTO a
+// local path is unsupported) into a versioned gzipped JSON archive by streaming
+// keyset-paginated chunks.
 func snapshotLogicalJSON(db *gorm.DB, archive string) error {
 	return snapshotLogicalJSONContext(context.Background(), db, archive)
 }

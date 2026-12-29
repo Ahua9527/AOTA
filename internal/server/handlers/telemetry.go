@@ -225,7 +225,7 @@ func cacheSessionDevice(db *gorm.DB, sessionID, deviceID string) {
 }
 
 func telemetryInChunkSize(db *gorm.DB) int {
-	if store.IsRemoteDB(db) {
+	if store.IsD1DB(db) {
 		return 80
 	}
 	return 400
@@ -2619,15 +2619,20 @@ func AdminTelemetryTrace(db *gorm.DB) gin.HandlerFunc {
 		}
 
 		// Also include batch resign events whose extra mentions this device_id.
-		// Use literal type equality + unary `+device_id = ''` so SQLite chooses
-		// idx_events_type_ts rather than scanning ~67% of events via idx_events_dev_ts.
+		// On SQLite/D1, unary `+device_id = ''` makes the planner choose
+		// idx_events_type_ts rather than scanning ~67% of events via idx_events_dev_ts;
+		// PostgreSQL does not support unary `+` on text and uses column stats natively.
 		if deviceID != "" {
 			var batchResigns []store.Event
 			likePat := "%" + deviceID + "%"
+			batchResignWhere := "type = ? AND +device_id = '' AND extra LIKE ?"
+			if store.IsPostgresDB(qdb) {
+				batchResignWhere = "type = ? AND device_id = '' AND extra LIKE ?"
+			}
 			for _, resignType := range []string{"resign", "resign_failed"} {
 				part, err := scanTraceEvents(
 					qdb.Model(&store.Event{}).
-						Where("type = ? AND +device_id = '' AND extra LIKE ?", resignType, likePat).
+						Where(batchResignWhere, resignType, likePat).
 						Order("ts desc, id desc").
 						Limit(50),
 				)

@@ -73,9 +73,9 @@ func computeManifestMeta(db *gorm.DB, releaseID string) cachedManifestMeta {
 	err := db.Table("releases").
 		Select(`releases.id, releases.app_id, releases.variant_id, releases.version, releases.build,
 			COALESCE(variants.id, '') AS v_id, COALESCE(variants.platform, '') AS v_platform,
-			COALESCE(variants.identifier, '') AS v_identifier, COALESCE(variants.published, 0) AS v_published,
+			COALESCE(variants.identifier, '') AS v_identifier, COALESCE(variants.published, FALSE) AS v_published,
 			COALESCE(products.id, '') AS p_id, COALESCE(products.name, '') AS p_name,
-			COALESCE(products.published, 0) AS p_published,
+			COALESCE(products.published, FALSE) AS p_published,
 			COALESCE(products.access_mode, '') AS p_access_mode, COALESCE(products.access_version, 0) AS p_access_version,
 			COALESCE(provisioning_profiles.bundle_id, '') AS pp_bundle_id`).
 		Joins("LEFT JOIN variants ON variants.id = releases.variant_id").

@@ -15,6 +15,8 @@ func TestClientPureGoBoundary(t *testing.T) {
 		"github.com/Ahua9527/AOTA/internal/store",
 		"gorm.io/gorm",
 		"gorm.io/driver/sqlite",
+		"gorm.io/driver/postgres",
+		"github.com/jackc/pgx/v5",
 		"github.com/mattn/go-sqlite3",
 	}
 

@@ -147,14 +147,25 @@ func (n *webhookNotifier) deliverPending(ctx context.Context, now time.Time) {
 	// Single-query idle gate: seek idx_releases_created_at past the earliest
 	// webhook cursor and return only webhooks that actually have newer releases.
 	var hooks []store.ProductWebhook
-	if err := n.db.Raw(`
+	pendingQuery := `
 		SELECT DISTINCT pw.product_id, pw.kind, pw.url, pw.secret, pw.notified_at, pw.updated_at
 		FROM releases r
 		JOIN variants v ON v.id = r.variant_id
 		JOIN product_webhooks pw ON pw.product_id = v.product_id
 		WHERE r.created_at > (SELECT MIN(COALESCE(notified_at, '')) FROM product_webhooks)
 		  AND r.created_at > COALESCE(pw.notified_at, '')
-	`).Scan(&hooks).Error; err != nil {
+	`
+	if store.IsPostgresDB(n.db) {
+		pendingQuery = `
+		SELECT DISTINCT pw.product_id, pw.kind, pw.url, pw.secret, pw.notified_at, pw.updated_at
+		FROM releases r
+		JOIN variants v ON v.id = r.variant_id
+		JOIN product_webhooks pw ON pw.product_id = v.product_id
+		WHERE r.created_at > (SELECT MIN(COALESCE(notified_at, '-infinity'::timestamptz)) FROM product_webhooks)
+		  AND r.created_at > COALESCE(pw.notified_at, '-infinity'::timestamptz)
+	`
+	}
+	if err := n.db.Raw(pendingQuery).Scan(&hooks).Error; err != nil {
 		log.Printf("[webhook] load webhooks: %v", err)
 		return
 	}

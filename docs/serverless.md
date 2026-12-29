@@ -9,7 +9,8 @@ AOTA supports two independent serverless deployment modes designed to stay insid
 | Mode | Stack | Cost Target | Feature Parity | Best For |
 | :--- | :--- | :--- | :--- | :--- |
 | **1. Pure Cloudflare Serverless (Primary)** | **Cloudflare** (Workers + Static Assets + D1 + R2 + Cron) | **$0/mo** (no GCP account needed) | Desktop + pre-signed mobile CRUD, direct R2 multipart uploads, R2 icons, Sparkle, UDID, webhooks, share links, password gates, personal tokens, CSV exports | Teams without server-side signing/parsing needs |
-| **2. Standalone Google Cloud Run** | **Google Cloud Run** (`min-instances=0`) + **Cloudflare D1 REST API** + **Cloudflare R2** (+ optional Cloud Tasks & Cloud Scheduler) | **$0/mo** within Always Free | **100%** (incl. auto iOS re-signing, APK signing, package parsing, MCP) | Teams needing full native features with scale-to-zero |
+| **2. Standalone Google Cloud Run (Pure GCP)** | **Google Cloud Run** (`min-instances=0`) + **Cloud SQL for PostgreSQL** (`DATABASE_URL`) + **GCS** (S3 HMAC) (+ optional Cloud Tasks & Cloud Scheduler) | Cloud Run Always Free + Cloud SQL instance | **100%** (incl. auto iOS re-signing, APK signing, package parsing, MCP, multi-instance safe auto-migrations) | Teams standardizing on pure GCP with scale-to-zero compute |
+| **3. Standalone Google Cloud Run (Hybrid D1 & R2)** | **Google Cloud Run** (`min-instances=0`) + **Cloudflare D1 REST API** + **Cloudflare R2** (+ optional Cloud Tasks & Cloud Scheduler) | **$0/mo** within Always Free | **100%** (incl. auto iOS re-signing, APK signing, package parsing, MCP) | Teams needing full native features at $0/mo database & storage cost |
 
 ---
 
@@ -84,19 +85,62 @@ Expected response includes `"edge": true` and `"mode": "cloudflare"`.
 
 ---
 
-## Option 2: Standalone Google Cloud Run (+ Cloudflare D1 & R2)
+## Option 2: Standalone Google Cloud Run (Pure GCP or Hybrid Cloudflare D1 & R2)
+
+Use Cloud Run when you need full feature parity (`zsign`, `apksigner`, desktop icon extraction, Apple Developer API, and MCP) with scale-to-zero compute.
+
+### Option 2A: Pure GCP (Cloud Run + Cloud SQL for PostgreSQL + GCS)
+
+Run the entire stack inside Google Cloud with no always-on VM:
+
+1. **Create Cloud SQL for PostgreSQL instance, database, and user** (in the same region as Cloud Run, e.g. `us-central1`):
+   ```sh
+   gcloud sql instances create aota-pg \
+     --database-version=POSTGRES_16 \
+     --tier=db-f1-micro \
+     --region=us-central1
+
+   gcloud sql databases create aota --instance=aota-pg
+   gcloud sql users create aota --instance=aota-pg --password="<strong-password>"
+   ```
+   Retrieve the connection name (`<project>:<region>:aota-pg`):
+   ```sh
+   gcloud sql instances describe aota-pg --format='value(connectionName)'
+   ```
+2. **Create a GCS bucket and HMAC credentials** (for S3-compatible presigned downloads and direct uploads at `https://storage.googleapis.com`), and configure bucket CORS to allow browser/CLI uploads and expose `ETag`.
+3. **Grant IAM permissions** to the Cloud Run runtime service account:
+   - `roles/cloudsql.client` (required for `/cloudsql/<project>:<region>:<instance>` Unix socket connections)
+   - `roles/cloudtasks.enqueuer` (when using `--with-cloud-tasks`)
+4. **Deploy with [`deploy/gcp/deploy.sh`](../deploy/gcp/deploy.sh)** (for production, prefer mounting `DATABASE_URL` and tokens via Google Secret Manager instead of plain env vars):
+   ```sh
+   export AOTA_PRIMARY_DOMAIN="https://ota.example.com"
+   export AOTA_ADMIN_TOKEN="$(openssl rand -hex 32)"
+   export AOTA_SECRET_KEY="$(openssl rand -base64 32)"
+   export AOTA_SERVERLESS_SECRET="$(openssl rand -hex 32)"
+   export CLOUDSQL_INSTANCE="<project>:us-central1:aota-pg"
+   export DATABASE_URL="postgres://aota:<url-encoded-password>@/aota?host=/cloudsql/${CLOUDSQL_INSTANCE}&sslmode=disable"
+   export AOTA_S3_ENDPOINT="https://storage.googleapis.com"
+   export AOTA_S3_BUCKET="aota-releases"
+   export AOTA_S3_ACCESS_KEY="<gcs-hmac-access-id>"
+   export AOTA_S3_SECRET_KEY="<gcs-hmac-secret>"
+
+   ./deploy/gcp/deploy.sh --with-cloud-tasks --with-scheduler
+   ```
+
+> [!NOTE]
+> **Multi-instance safe migrations & connection pooling:** Setting `DATABASE_URL` automatically selects `AOTA_DB_DRIVER=postgres` (when `AOTA_DB_DRIVER` is unset). On startup, `AutoMigrate` acquires a PostgreSQL session advisory lock (`pg_advisory_lock`) on a pinned connection so concurrent Cloud Run cold starts never race on DDL, and subsequent restarts fast-skip in a single catalog probe. With `AOTA_SERVERLESS=true`, AOTA automatically caps per-instance PostgreSQL pooling (`MaxOpenConns=5`, `MaxIdleConns=2`) so scale-out containers do not exhaust Cloud SQL connection limits.
+
+### Option 2B: Hybrid Cloud Run (+ Cloudflare D1 & R2)
 
 [![Run on Google Cloud](https://deploy.cloud.run/button.svg)](https://deploy.cloud.run?git_repo=https://github.com/Ahua9527/AOTA)
 
 Clicking the button builds the root [`Dockerfile`](../Dockerfile) using [`app.json`](../app.json), auto-generates `AOTA_ADMIN_TOKEN` and `AOTA_SERVERLESS_SECRET`, and prompts for your Cloudflare D1 & R2 settings. Pick an Always Free region (`us-central1`, `us-east1`, or `us-west1`). To optionally enable Google Cloud Tasks or Cloud Scheduler afterward, run [`deploy/gcp/deploy.sh`](../deploy/gcp/deploy.sh) with `--with-cloud-tasks` / `--with-scheduler`.
 
-Use this mode when you need full feature parity (`zsign`, `apksigner`, desktop icon extraction, Apple Developer API, and MCP) with scale-to-zero compute.
-
-### 1. Prepare Cloudflare D1 & R2
+#### 1. Prepare Cloudflare D1 & R2
 
 Create the D1 database and R2 bucket using the commands in Option 1, then create a Cloudflare API Token with **D1 Edit** permission for the target database and note your `ACCOUNT_ID` and `DATABASE_ID`.
 
-### 2. Deploy Cloud Run Service
+#### 2. Deploy Cloud Run Service
 
 ```sh
 export AOTA_PRIMARY_DOMAIN="https://ota.example.com"
@@ -116,7 +160,7 @@ export AOTA_S3_SECRET_KEY="<r2-secret-access-key>"
 
 When using `--with-cloud-tasks`, grant the Cloud Run runtime service account the `roles/cloudtasks.enqueuer` IAM role so it can enqueue background upload and re-sign jobs.
 
-### 3. Verify
+### Verify Cloud Run Deployment
 
 ```sh
 curl -fsS https://<cloud-run-service-url>/healthz
@@ -153,5 +197,5 @@ The Worker test suite runs directly on Node 26's built-in `node:sqlite` emulator
 
 - **Keep secrets out of git**: `deploy/cloudflare/wrangler.toml` is gitignored; upload secrets with `wrangler secret put` and Google Secret Manager.
 - **Internal endpoints**: In Cloud Run mode, `/internal/serverless/*` requires `X-AOTA-Serverless-Secret` or HMAC-SHA256 signed timestamps (`AOTA_SERVERLESS_SECRET`, min 16 bytes).
-- **Backups**: Remote D1 backups in `aota-server` write versioned gzipped JSON snapshots (`backups/aota-<timestamp>.json.gz`) to R2 in addition to D1's built-in 7-day Time Travel.
+- **Backups**: Remote PostgreSQL / Cloud SQL and D1 backups in `aota-server` write versioned gzipped JSON snapshots (`backups/aota-<timestamp>.json.gz`) to object storage in addition to Cloud SQL automated backups or D1's built-in 7-day Time Travel.
 - **PBKDF2 compatibility**: Passwords hashed on the Go server use 600,000 iterations; Cloudflare Workers WebCrypto caps PBKDF2 at 100,000 iterations.

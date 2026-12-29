@@ -265,7 +265,9 @@ type publicProfileRow struct {
 const (
 	publicProfileScalarCols = "release_id, COALESCE(uuid,''), COALESCE(name,''), COALESCE(team_id,''), COALESCE(team_name,''), " +
 		"COALESCE(app_id_name,''), COALESCE(app_id_prefix,''), COALESCE(bundle_id,''), COALESCE(platform,''), COALESCE(profile_type,''), " +
-		"COALESCE(provisions_all_devices,0), creation_date, expiration_date, "
+		"COALESCE(provisions_all_devices,FALSE), creation_date, expiration_date, "
+
+	publicProfilePostgresSelectSQL = publicProfileScalarCols + "COALESCE(provisioned_devices, '')"
 
 	publicProfileFastSelectSQL = publicProfileScalarCols +
 		"CASE WHEN provisioned_devices IS NOT NULL AND provisioned_devices <> '' AND (SUBSTR(provisioned_devices, 1, 1) = '[' OR SUBSTR(LTRIM(provisioned_devices, ' ' || char(9, 10, 13)), 1, 1) = '[') " +
@@ -377,6 +379,44 @@ func loadPublicProfilesByIDs(db *gorm.DB, relIDs []string) (map[string]publicPro
 	if len(relIDs) == 0 {
 		return out, nil
 	}
+	if store.IsPostgresDB(db) {
+		for start := 0; start < len(relIDs); start += sqlInBatchSize {
+			end := start + sqlInBatchSize
+			if end > len(relIDs) {
+				end = len(relIDs)
+			}
+			rows, err := db.Model(&store.ProvisioningProfile{}).
+				Select(publicProfilePostgresSelectSQL).
+				Where("release_id IN ?", relIDs[start:end]).
+				Rows()
+			if err != nil {
+				return nil, err
+			}
+			var p publicProfileRow
+			var createdAt, expiresAt flexTime
+			var rawDevices string
+			for rows.Next() {
+				if err := rows.Scan(
+					&p.ReleaseID, &p.UUID, &p.Name, &p.TeamID, &p.TeamName,
+					&p.AppIDName, &p.AppIDPrefix, &p.BundleID, &p.Platform, &p.ProfileType,
+					&p.ProvisionsAllDevices, &createdAt, &expiresAt, &rawDevices,
+				); err != nil {
+					_ = rows.Close()
+					return nil, err
+				}
+				p.CreationDate = createdAt.t
+				p.ExpirationDate = expiresAt.t
+				p.DeviceCount = countPublicProfileDevices(rawDevices)
+				out[p.ReleaseID] = p
+			}
+			if err := rows.Err(); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			_ = rows.Close()
+		}
+		return out, nil
+	}
 	scanBatch := func(selectSQL string, chunk []string) error {
 		rows, err := db.Model(&store.ProvisioningProfile{}).
 			Select(selectSQL).
@@ -453,6 +493,24 @@ func skipJSONWS(s string, i int) int {
 
 func isJSONHex(b byte) bool {
 	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+// countPublicProfileDevices counts JSON array elements in provisioned_devices
+// without letting malformed text trigger a PostgreSQL json/jsonb parse error,
+// returning -1 when empty, non-array, or invalid JSON (matching SQLite's path).
+func countPublicProfileDevices(raw string) int {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return -1
+	}
+	if n, ok := countJSONStringArray(trimmed); ok {
+		return n
+	}
+	var arr []json.RawMessage
+	if json.Unmarshal([]byte(trimmed), &arr) == nil {
+		return len(arr)
+	}
+	return -1
 }
 
 // countJSONStringArray validates that s is a JSON array of strings (or JSON

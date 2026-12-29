@@ -179,7 +179,7 @@ func StartAsyncTelemetryWriter(db *gorm.DB, opts ...AsyncTelemetryOptions) func(
 	}
 	insertChunkSize := opt.InsertChunkSize
 	if insertChunkSize <= 0 {
-		if store.IsRemoteDB(db) {
+		if store.IsD1DB(db) {
 			insertChunkSize = d1AsyncTelemetryInsertChunkSize
 		} else {
 			insertChunkSize = DefaultAsyncTelemetryInsertChunkSize

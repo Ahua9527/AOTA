@@ -11,9 +11,9 @@ AOTA 提供开箱即用的多架构 Docker 镜像（`ghcr.io/ahua9527/aota`，�
 | **1. 单容器极简版** | 小团队、3 分钟快速自托管 | 1 个容器（`aota`）+ HTTPS 反向代理 | 本地 Docker 卷 |
 | **2. 云端对象存储版** | 正式生产环境、低带宽 VPS | 轻量公网 VPS（`aota`）+ 私有 S3 / Cloudflare R2 | 私有 S3 / R2 + 定时 SQLite 备份 |
 | **3. 办公网加速版** | 高频内测、大体积移动端/桌面端安装包 | 公网 VPS（`aota`）+ S3 / R2 + 办公室缓存机（`aota-cache`） | S3 / R2 + 办公室本地高速缓存 |
-| **4. Serverless 版（Cloudflare 优先）** | 零闲置成本、全球边缘分发 | Cloudflare Workers + D1 + R2（可选 Google Cloud Run 按需计算） | D1 + R2（$0 流量费） |
+| **4. Serverless 版（Cloudflare 或纯 GCP）** | 零闲置成本、全球边缘分发或免维护虚拟机 | Cloudflare Workers + D1 + R2，或 Google Cloud Run + Cloud SQL for PostgreSQL + GCS | D1 + R2 或 Cloud SQL + GCS |
 
-完整的 Serverless 部署方案（纯 Cloudflare Serverless 模式、独立 Google Cloud Run + Cloudflare D1/R2 模式）请参阅 [`docs/serverless.zh-CN.md`](serverless.zh-CN.md)。
+完整的 Serverless 部署方案（纯 Cloudflare Serverless 模式、纯 GCP Cloud Run + Cloud SQL + GCS 模式、混合 Cloud Run + Cloudflare D1/R2 模式）请参阅 [`docs/serverless.zh-CN.md`](serverless.zh-CN.md)。
 
 ---
 
@@ -165,8 +165,13 @@ AOTA 不再读取任何 Fenfa 命名。已有部署在启动新版本前先完�
 | `AOTA_LAN_CACHE_KEY` | 启用缓存时必填 | — | 32 字节 Base64 密钥，用于主站与缓存节点双向鉴权 |
 | `AOTA_OFFICE_NETWORKS` | 启用缓存时必填 | — | 逗号分隔的办公室公网出口 CIDR（如 `192.0.2.10/32`） |
 | `AOTA_TRUSTED_PROXIES` | 否 | *（空，不信任任意代理）* | 逗号分隔的可信反向代理 IP/CIDR 列表（如 Caddy、Cloudflare 网段） |
-| `AOTA_DATA_DIR` | 否 | `data` | 数据目录（Docker 内默认 `/data`） |
+| `AOTA_DATA_DIR` | 否 | `data` | SQLite 模式下的数据目录（Docker 内默认 `/data`） |
 | `AOTA_DB_PATH` | 否 | `<data_dir>/aota.db` | 显式指定 SQLite 数据库文件路径 |
+| `DATABASE_URL` | 否 | — | PostgreSQL / Cloud SQL 连接串（`postgres://...`、`postgresql://...` 或 libpq `host=...`）；未显式设置 `AOTA_DB_DRIVER` 时自动切换为 `postgres` 驱动 |
+| `AOTA_DATABASE_URL` | 否 | — | 当 `DATABASE_URL` 未设置时使用的备选 PostgreSQL / Cloud SQL 连接串 |
+| `AOTA_DB_DRIVER` | 否 | `sqlite` | 数据库后端驱动：`sqlite`、`postgres` 或 `d1` |
+| `AOTA_SERVERLESS` | 否 | `false` | 开启 Serverless 运行模式（默认关闭进程内后台循环与读缓存，并收敛 PostgreSQL 连接池上限） |
+| `AOTA_AUTO_MIGRATE` | 否 | `true` | 启动时自动执行 Schema 迁移（PostgreSQL 下通过 `pg_advisory_lock` 支持多实例并发安全启动） |
 | `AOTA_SECONDARY_DOMAINS` | 否 | — | 逗号分隔的备用分发域名 |
 | `AOTA_BUNDLE_ID_PREFIX` | 否 | `com.aota.profile` | UDID 登记描述文件标识符前缀 |
 | `AOTA_SIGNING_DIR` | 否 | — | 可选的宿主机 iOS/Android 签名策略目录 |

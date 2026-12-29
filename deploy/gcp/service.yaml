@@ -3,7 +3,15 @@
 # - Scale-to-zero (minScale: 0), capped concurrency & maxScale: 2
 # - Request-based CPU allocation (cpu-throttling: true)
 #
-# Replace <PROJECT_ID>, <REGION>, <IMAGE_TAG>, and secret references before applying:
+# Supports two database backends:
+#   1. Cloudflare D1 REST API (default below) + Cloudflare R2
+#   2. Pure GCP: Cloud SQL for PostgreSQL + Google Cloud Storage (S3 HMAC)
+#      - Uncomment run.googleapis.com/cloudsql-instances below
+#      - Set AOTA_DB_DRIVER="postgres", AOTA_AUTO_MIGRATE="true"
+#      - Mount DATABASE_URL from Secret Manager (e.g. postgres://user:pass@/aota?host=/cloudsql/<PROJECT>:<REGION>:<INSTANCE>&sslmode=disable)
+#      - Set AOTA_S3_ENDPOINT="https://storage.googleapis.com" and GCS HMAC keys
+#
+# Replace placeholders and secret references before applying:
 #   gcloud run services replace deploy/gcp/service.yaml --region=us-central1
 apiVersion: serving.knative.dev/v1
 kind: Service
@@ -21,6 +29,8 @@ spec:
         autoscaling.knative.dev/maxScale: "2"
         run.googleapis.com/cpu-throttling: "true"
         run.googleapis.com/startup-cpu-boost: "true"
+        # Uncomment for Cloud SQL for PostgreSQL Unix socket attachment:
+        # run.googleapis.com/cloudsql-instances: "<PROJECT_ID>:<REGION>:<INSTANCE_NAME>"
     spec:
       containerConcurrency: 20
       timeoutSeconds: 900
@@ -48,6 +58,8 @@ spec:
           env:
             - name: AOTA_SERVERLESS
               value: "true"
+            # For PostgreSQL / Cloud SQL, set AOTA_AUTO_MIGRATE="true" (safe across
+            # concurrent cold starts via pg_advisory_lock) and AOTA_DB_DRIVER="postgres".
             - name: AOTA_AUTO_MIGRATE
               value: "false"
             - name: AOTA_READ_CACHE_TTL_SECONDS
@@ -70,16 +82,19 @@ spec:
               value: "auto"
             - name: AOTA_STORAGE_TYPE
               value: "s3"
+            # Use https://storage.googleapis.com for GCS S3-compatible HMAC storage,
+            # or https://<ACCOUNT_ID>.r2.cloudflarestorage.com for Cloudflare R2.
             - name: AOTA_S3_ENDPOINT
               value: "https://<ACCOUNT_ID>.r2.cloudflarestorage.com"
             - name: AOTA_S3_BUCKET
               value: "aota-releases"
             - name: AOTA_TRUSTED_PROXIES
               value: "0.0.0.0/0,::/0"
-            # Mount these from Google Secret Manager (recommended) or pass via deploy.sh:
+            # Mount secrets from Google Secret Manager (recommended) or pass via deploy.sh:
+            # - DATABASE_URL            (required when AOTA_DB_DRIVER=postgres)
+            # - AOTA_D1_API_TOKEN       (required when AOTA_DB_DRIVER=d1)
             # - AOTA_ADMIN_TOKEN
             # - AOTA_SECRET_KEY
-            # - AOTA_D1_API_TOKEN
             # - AOTA_SERVERLESS_SECRET
             # - AOTA_S3_ACCESS_KEY
             # - AOTA_S3_SECRET_KEY

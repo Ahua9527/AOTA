@@ -19,7 +19,10 @@ const defaultReadCacheTTL = 30 * time.Second
 var cloudTasksQueueRe = regexp.MustCompile(`^projects/[^/]+/locations/[^/]+/queues/[^/]+$`)
 
 type DatabaseConfig struct {
-	Driver       string `json:"driver"`
+	Driver string `json:"driver"`
+	// DSN holds the PostgreSQL / Cloud SQL connection string read only from
+	// DATABASE_URL or AOTA_DATABASE_URL so credentials never land in config files.
+	DSN          string `json:"-"`
 	D1AccountID  string `json:"d1_account_id"`
 	D1DatabaseID string `json:"d1_database_id"`
 	// D1APIToken authenticates direct Go -> Cloudflare D1 REST API requests.
@@ -203,6 +206,18 @@ func applyEnv(c *Config, portFromFile bool) error {
 			*pair.dst = v
 		}
 	}
+	explicitDBDriver := strings.TrimSpace(os.Getenv("AOTA_DB_DRIVER")) != ""
+	if v := strings.TrimSpace(os.Getenv("DATABASE_URL")); v != "" {
+		c.Server.Database.DSN = v
+	} else if v := strings.TrimSpace(os.Getenv("AOTA_DATABASE_URL")); v != "" {
+		c.Server.Database.DSN = v
+	}
+	if !explicitDBDriver && IsPostgresDSN(c.Server.Database.DSN) {
+		curDriver := strings.ToLower(strings.TrimSpace(c.Server.Database.Driver))
+		if curDriver == "" || curDriver == "sqlite" {
+			c.Server.Database.Driver = "postgres"
+		}
+	}
 	if v := strings.TrimSpace(os.Getenv("AOTA_SERVERLESS_SECRET")); v != "" {
 		c.Server.ServerlessSecret = []byte(v)
 	}
@@ -279,9 +294,22 @@ func (c *Config) validateDatabase() error {
 	if driver == "" {
 		driver = "sqlite"
 	}
+	if driver == "postgresql" {
+		driver = "postgres"
+	}
 	c.Server.Database.Driver = driver
 	switch driver {
 	case "sqlite":
+		return nil
+	case "postgres":
+		dsn := strings.TrimSpace(c.Server.Database.DSN)
+		if dsn == "" {
+			return errors.New("database.driver=postgres requires DATABASE_URL or AOTA_DATABASE_URL")
+		}
+		if !IsPostgresDSN(dsn) {
+			return errors.New("database.driver=postgres requires a valid PostgreSQL DATABASE_URL (postgres://, postgresql://, or libpq key=value format)")
+		}
+		c.Server.Database.DSN = dsn
 		return nil
 	case "d1":
 		db := &c.Server.Database
@@ -290,8 +318,157 @@ func (c *Config) validateDatabase() error {
 		}
 		return nil
 	default:
-		return fmt.Errorf("unsupported database.driver %q (expected sqlite or d1)", driver)
+		return fmt.Errorf("unsupported database.driver %q (expected sqlite, postgres, or d1)", driver)
 	}
+}
+
+// IsPostgresDSN reports whether dsn is a PostgreSQL connection URI
+// (postgres:// or postgresql://, including Cloud SQL Unix socket URLs) or a
+// libpq key=value connection string (such as "host=/cloudsql/... dbname=...").
+func IsPostgresDSN(dsn string) bool {
+	s := strings.TrimSpace(dsn)
+	if s == "" {
+		return false
+	}
+	lower := strings.ToLower(s)
+	if strings.HasPrefix(lower, "postgres://") || strings.HasPrefix(lower, "postgresql://") {
+		u, err := url.Parse(s)
+		if err != nil {
+			return false
+		}
+		// Allow Cloud SQL Unix socket URLs where host is in the query string
+		// (e.g. postgres://user:pass@/dbname?host=/cloudsql/project:region:instance).
+		return u.Host != "" || strings.TrimSpace(u.Query().Get("host")) != "" || strings.TrimSpace(u.Query().Get("hostaddr")) != ""
+	}
+	if strings.Contains(lower, "://") || strings.HasPrefix(lower, "file:") {
+		return false
+	}
+	kv, ok := parseLibpqKV(s)
+	if !ok || len(kv) == 0 {
+		return false
+	}
+	for _, key := range []string{"host", "hostaddr", "dbname", "user", "service"} {
+		if strings.TrimSpace(kv[key]) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// RedactionSecrets returns sensitive values (DSN, extracted Postgres passwords,
+// and D1 API token) that must be redacted from logs and issue reports.
+func (d DatabaseConfig) RedactionSecrets() []string {
+	var out []string
+	seen := make(map[string]struct{}, 4)
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return
+		}
+		if _, ok := seen[s]; ok {
+			return
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	add(d.D1APIToken)
+	dsn := strings.TrimSpace(d.DSN)
+	if dsn == "" {
+		return out
+	}
+	add(dsn)
+	lower := strings.ToLower(dsn)
+	if strings.HasPrefix(lower, "postgres://") || strings.HasPrefix(lower, "postgresql://") {
+		if u, err := url.Parse(dsn); err == nil {
+			if u.User != nil {
+				if pw, ok := u.User.Password(); ok && pw != "" {
+					add(pw)
+					add(url.QueryEscape(pw))
+					add(u.User.String())
+				}
+			}
+			if pw := u.Query().Get("password"); pw != "" {
+				add(pw)
+				add(url.QueryEscape(pw))
+			}
+		}
+		return out
+	}
+	if kv, ok := parseLibpqKV(dsn); ok {
+		if pw := kv["password"]; pw != "" {
+			add(pw)
+		}
+	}
+	return out
+}
+
+// parseLibpqKV parses a libpq key=value connection string, supporting
+// single-quoted values with backslash escapes.
+func parseLibpqKV(s string) (map[string]string, bool) {
+	kv := make(map[string]string)
+	n := len(s)
+	i := 0
+	for i < n {
+		for i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		keyStart := i
+		for i < n && s[i] != '=' && s[i] != ' ' && s[i] != '\t' && s[i] != '\n' && s[i] != '\r' {
+			i++
+		}
+		if i == keyStart || i >= n || s[i] != '=' {
+			return nil, false
+		}
+		key := strings.ToLower(s[keyStart:i])
+		for j := 0; j < len(key); j++ {
+			c := key[j]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
+				return nil, false
+			}
+		}
+		i++ // skip '='
+		if i >= n {
+			kv[key] = ""
+			break
+		}
+		var val strings.Builder
+		if s[i] == '\'' {
+			i++
+			closed := false
+			for i < n {
+				if s[i] == '\\' && i+1 < n {
+					val.WriteByte(s[i+1])
+					i += 2
+					continue
+				}
+				if s[i] == '\'' {
+					i++
+					closed = true
+					break
+				}
+				val.WriteByte(s[i])
+				i++
+			}
+			if !closed {
+				return nil, false
+			}
+		} else {
+			for i < n && s[i] != ' ' && s[i] != '\t' && s[i] != '\n' && s[i] != '\r' {
+				if s[i] == '\\' && i+1 < n {
+					val.WriteByte(s[i+1])
+					i += 2
+					continue
+				}
+				val.WriteByte(s[i])
+				i++
+			}
+		}
+		kv[key] = val.String()
+	}
+	return kv, len(kv) > 0
 }
 
 func (c *Config) validateStorageBootstrap() error {

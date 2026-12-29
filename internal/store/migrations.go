@@ -37,56 +37,58 @@ var (
 )
 
 // IsRemoteDB reports whether db is backed by a remote database driver (such as
-// Cloudflare D1) rather than a local SQLite file.
+// PostgreSQL / Cloud SQL or Cloudflare D1) rather than a local SQLite file.
 func IsRemoteDB(db *gorm.DB) bool {
-	if db == nil {
-		return false
-	}
-	sqlDB, err := db.DB()
-	if err != nil || sqlDB == nil {
-		return false
-	}
-	if v, ok := remoteDBs.Load(sqlDB); ok && v.(bool) {
+	if IsPostgresDB(db) {
 		return true
 	}
-	if rd, ok := sqlDB.Driver().(interface{ IsRemoteDriver() bool }); ok && rd.IsRemoteDriver() {
-		return true
-	}
-	return false
+	return IsD1DB(db)
 }
 
-// OpenDBWithConfig opens either local SQLite or Cloudflare D1 according to cfg.
+// OpenDBFromConfig is an alias for OpenDBWithConfig.
+func OpenDBFromConfig(cfg *config.Config) (*gorm.DB, error) {
+	return OpenDBWithConfig(cfg)
+}
+
+// OpenDBWithConfig opens local SQLite, PostgreSQL / Cloud SQL, or Cloudflare D1
+// according to cfg.
 func OpenDBWithConfig(cfg *config.Config) (*gorm.DB, error) {
-	if cfg != nil && cfg.Server.Database.Driver == "d1" {
-		conn, err := d1.NewConnector(d1.Config{
-			AccountID:  cfg.Server.Database.D1AccountID,
-			DatabaseID: cfg.Server.Database.D1DatabaseID,
-			APIToken:   cfg.Server.Database.D1APIToken,
-		})
-		if err != nil {
-			return nil, err
+	if cfg != nil {
+		switch cfg.Server.Database.Driver {
+		case "postgres":
+			return OpenPostgresDB(cfg.Server.Database.DSN, cfg.Server.Serverless)
+		case "d1":
+			conn, err := d1.NewConnector(d1.Config{
+				AccountID:  cfg.Server.Database.D1AccountID,
+				DatabaseID: cfg.Server.Database.D1DatabaseID,
+				APIToken:   cfg.Server.Database.D1APIToken,
+			})
+			if err != nil {
+				return nil, err
+			}
+			sqlDB := sql.OpenDB(conn)
+			sqlDB.SetMaxOpenConns(8)
+			lg := logger.New(log.New(os.Stderr, "\r\n", log.LstdFlags), logger.Config{
+				SlowThreshold:             500 * time.Millisecond,
+				LogLevel:                  logger.Warn,
+				IgnoreRecordNotFoundError: true,
+			})
+			db, err := gorm.Open(sqlite.New(sqlite.Config{Conn: sqlDB}), &gorm.Config{
+				PrepareStmt:              false,
+				SkipDefaultTransaction:   true,
+				DisableNestedTransaction: true,
+				Logger:                   lg,
+			})
+			if err != nil {
+				_ = sqlDB.Close()
+				return nil, err
+			}
+			remoteDBs.Store(sqlDB, true)
+			return db, nil
 		}
-		sqlDB := sql.OpenDB(conn)
-		sqlDB.SetMaxOpenConns(8)
-		lg := logger.New(log.New(os.Stderr, "\r\n", log.LstdFlags), logger.Config{
-			SlowThreshold:             500 * time.Millisecond,
-			LogLevel:                  logger.Warn,
-			IgnoreRecordNotFoundError: true,
-		})
-		db, err := gorm.Open(sqlite.New(sqlite.Config{Conn: sqlDB}), &gorm.Config{
-			PrepareStmt:              false,
-			SkipDefaultTransaction:   true,
-			DisableNestedTransaction: true,
-			Logger:                   lg,
-		})
-		if err != nil {
-			_ = sqlDB.Close()
-			return nil, err
-		}
-		remoteDBs.Store(sqlDB, true)
-		return db, nil
+		return OpenDB(cfg.Server.DBPath)
 	}
-	return OpenDB(cfg.Server.DBPath)
+	return OpenDB("")
 }
 
 // OpenDB opens SQLite with WAL, busy_timeout, prepared statements, and tuned PRAGMAs.
@@ -288,12 +290,20 @@ type schemaProbeResult struct {
 
 func probeSchemaState(db *gorm.DB) (schemaProbeResult, bool) {
 	var res schemaProbeResult
-	tx := db.Session(&gorm.Session{Logger: logger.Discard, PrepareStmt: false}).Raw(
-		`SELECT
+	query := `SELECT
 			(SELECT value FROM server_keys WHERE name = ?) AS fp,
 			EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'object_cleanups') AS has_cleanups,
 			EXISTS(SELECT 1 FROM apps) AS has_apps,
-			EXISTS(SELECT 1 FROM system_settings WHERE id = 'default') AS has_settings`,
+			EXISTS(SELECT 1 FROM system_settings WHERE id = 'default') AS has_settings`
+	if IsPostgresDB(db) {
+		query = `SELECT
+			(SELECT value FROM server_keys WHERE name = ?) AS fp,
+			CASE WHEN EXISTS(SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'object_cleanups') THEN 1 ELSE 0 END AS has_cleanups,
+			CASE WHEN EXISTS(SELECT 1 FROM apps) THEN 1 ELSE 0 END AS has_apps,
+			CASE WHEN EXISTS(SELECT 1 FROM system_settings WHERE id = 'default') THEN 1 ELSE 0 END AS has_settings`
+	}
+	tx := db.Session(&gorm.Session{Logger: logger.Discard, PrepareStmt: false}).Raw(
+		query,
 		schemaFingerprintKey,
 	).Scan(&res)
 	if tx.Error != nil || tx.RowsAffected == 0 {
@@ -303,7 +313,22 @@ func probeSchemaState(db *gorm.DB) (schemaProbeResult, bool) {
 }
 
 func AutoMigrate(db *gorm.DB) error {
-	wantFP, err := currentSchemaFingerprint()
+	if IsPostgresDB(db) {
+		return withPostgresMigrationLock(db, autoMigrateUnlocked)
+	}
+	return autoMigrateUnlocked(db)
+}
+
+func autoMigrateUnlocked(db *gorm.DB) error {
+	var (
+		wantFP string
+		err    error
+	)
+	if IsPostgresDB(db) {
+		wantFP, err = currentPostgresSchemaFingerprint()
+	} else {
+		wantFP, err = currentSchemaFingerprint()
+	}
 	if err != nil {
 		return err
 	}
@@ -397,11 +422,41 @@ var customSchemaIndexes = []customSchemaIndex{
 }
 
 // reconcileSchemaIndexes drops legacy poisoned/superseded/redundant indexes on
-// upgraded databases and creates SQLite expression/partial indexes. It queries
-// sqlite_master once so warm restarts execute zero DDL write statements, and
+// upgraded databases and creates expression/partial indexes. It queries the
+// dialect catalog once so warm restarts execute zero DDL write statements, and
 // each DROP/CREATE INDEX statement invalidates walSplitPool's read statement
-// cache automatically via isSchemaDDL.
+// cache automatically via isSchemaDDL on SQLite.
 func reconcileSchemaIndexes(db *gorm.DB) error {
+	if IsPostgresDB(db) {
+		var names []string
+		if err := db.Session(&gorm.Session{PrepareStmt: false}).
+			Raw("SELECT indexname FROM pg_indexes WHERE schemaname = current_schema()").
+			Scan(&names).Error; err != nil {
+			return err
+		}
+		existing := make(map[string]struct{}, len(names))
+		for _, n := range names {
+			existing[n] = struct{}{}
+		}
+		for _, idx := range legacyDroppedIndexes {
+			if _, ok := existing[idx]; !ok {
+				continue
+			}
+			if err := db.Exec(`DROP INDEX IF EXISTS "` + idx + `"`).Error; err != nil {
+				return fmt.Errorf("drop legacy index %s: %w", idx, err)
+			}
+		}
+		for _, idx := range postgresCustomSchemaIndexes {
+			if _, ok := existing[idx.name]; ok {
+				continue
+			}
+			if err := db.Exec(idx.ddl).Error; err != nil {
+				return fmt.Errorf("create index %s: %w", idx.name, err)
+			}
+		}
+		return nil
+	}
+
 	var names []string
 	if err := db.Session(&gorm.Session{PrepareStmt: false}).
 		Raw("SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_autoindex_%'").
@@ -506,15 +561,27 @@ func importObjectCleanups(db *gorm.DB) error {
 	// Migrator.HasColumn reports an error as "no column", which here would
 	// move #43's targeted tasks, so read the columns directly.
 	var targetColumns int64
-	if err := db.Raw("SELECT COUNT(*) FROM pragma_table_info('object_cleanups') WHERE name IN ('s3_endpoint', 's3_bucket')").Scan(&targetColumns).Error; err != nil {
-		return err
+	if IsPostgresDB(db) {
+		if err := db.Raw(
+			"SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'object_cleanups' AND column_name IN ('s3_endpoint', 's3_bucket')",
+		).Scan(&targetColumns).Error; err != nil {
+			return err
+		}
+	} else {
+		if err := db.Raw("SELECT COUNT(*) FROM pragma_table_info('object_cleanups') WHERE name IN ('s3_endpoint', 's3_bucket')").Scan(&targetColumns).Error; err != nil {
+			return err
+		}
 	}
 	untargeted := "1 = 1"
 	if targetColumns > 0 {
 		untargeted = "COALESCE(s3_endpoint, '') = '' AND COALESCE(s3_bucket, '') = ''"
 	}
+	insertSQL := "INSERT OR IGNORE INTO object_cleanup_tasks (object_key, s3_endpoint, s3_bucket, created_at) SELECT object_key, '', '', created_at FROM object_cleanups WHERE " + untargeted
+	if IsPostgresDB(db) {
+		insertSQL = "INSERT INTO object_cleanup_tasks (object_key, s3_endpoint, s3_bucket, created_at) SELECT object_key, '', '', created_at FROM object_cleanups WHERE " + untargeted + " ON CONFLICT DO NOTHING"
+	}
 	err := db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Exec("INSERT OR IGNORE INTO object_cleanup_tasks (object_key, s3_endpoint, s3_bucket, created_at) SELECT object_key, '', '', created_at FROM object_cleanups WHERE " + untargeted).Error; err != nil {
+		if err := tx.Exec(insertSQL).Error; err != nil {
 			return err
 		}
 		return tx.Exec("DELETE FROM object_cleanups WHERE " + untargeted).Error
@@ -542,14 +609,14 @@ type legacyMigrationNeeds struct {
 func probeLegacyMigrationNeeds(db *gorm.DB) (legacyMigrationNeeds, error) {
 	var needs legacyMigrationNeeds
 	err := db.Session(&gorm.Session{PrepareStmt: false}).Raw(`SELECT
-		(EXISTS(SELECT 1 FROM apps a WHERE NOT EXISTS(SELECT 1 FROM products p WHERE p.legacy_app_id = a.id AND p.slug <> ''))
-		 OR EXISTS(SELECT 1 FROM apps a WHERE NOT EXISTS(SELECT 1 FROM variants v WHERE v.legacy_app_id = a.id))) AS needs_entities,
-		(EXISTS(SELECT 1 FROM releases r WHERE r.variant_id = '' AND r.app_id <> '' AND EXISTS(SELECT 1 FROM apps a WHERE a.id = r.app_id))
-		 OR EXISTS(SELECT 1 FROM releases r WHERE r.variant_id IS NULL AND r.app_id <> '' AND EXISTS(SELECT 1 FROM apps a WHERE a.id = r.app_id))) AS needs_releases,
-		(EXISTS(SELECT 1 FROM device_app_bindings b WHERE b.variant_id = '' AND b.app_id <> '' AND EXISTS(SELECT 1 FROM apps a WHERE a.id = b.app_id))
-		 OR EXISTS(SELECT 1 FROM device_app_bindings b WHERE b.variant_id IS NULL AND b.app_id <> '' AND EXISTS(SELECT 1 FROM apps a WHERE a.id = b.app_id))) AS needs_bindings,
-		(EXISTS(SELECT 1 FROM ud_id_nonces n WHERE n.variant_id = '' AND n.app_id <> '' AND EXISTS(SELECT 1 FROM apps a WHERE a.id = n.app_id))
-		 OR EXISTS(SELECT 1 FROM ud_id_nonces n WHERE n.variant_id IS NULL AND n.app_id <> '' AND EXISTS(SELECT 1 FROM apps a WHERE a.id = n.app_id))) AS needs_nonces`).Scan(&needs).Error
+		CASE WHEN (EXISTS(SELECT 1 FROM apps a WHERE NOT EXISTS(SELECT 1 FROM products p WHERE p.legacy_app_id = a.id AND p.slug <> ''))
+		 OR EXISTS(SELECT 1 FROM apps a WHERE NOT EXISTS(SELECT 1 FROM variants v WHERE v.legacy_app_id = a.id))) THEN 1 ELSE 0 END AS needs_entities,
+		CASE WHEN (EXISTS(SELECT 1 FROM releases r WHERE r.variant_id = '' AND r.app_id <> '' AND EXISTS(SELECT 1 FROM apps a WHERE a.id = r.app_id))
+		 OR EXISTS(SELECT 1 FROM releases r WHERE r.variant_id IS NULL AND r.app_id <> '' AND EXISTS(SELECT 1 FROM apps a WHERE a.id = r.app_id))) THEN 1 ELSE 0 END AS needs_releases,
+		CASE WHEN (EXISTS(SELECT 1 FROM device_app_bindings b WHERE b.variant_id = '' AND b.app_id <> '' AND EXISTS(SELECT 1 FROM apps a WHERE a.id = b.app_id))
+		 OR EXISTS(SELECT 1 FROM device_app_bindings b WHERE b.variant_id IS NULL AND b.app_id <> '' AND EXISTS(SELECT 1 FROM apps a WHERE a.id = b.app_id))) THEN 1 ELSE 0 END AS needs_bindings,
+		CASE WHEN (EXISTS(SELECT 1 FROM ud_id_nonces n WHERE n.variant_id = '' AND n.app_id <> '' AND EXISTS(SELECT 1 FROM apps a WHERE a.id = n.app_id))
+		 OR EXISTS(SELECT 1 FROM ud_id_nonces n WHERE n.variant_id IS NULL AND n.app_id <> '' AND EXISTS(SELECT 1 FROM apps a WHERE a.id = n.app_id))) THEN 1 ELSE 0 END AS needs_nonces`).Scan(&needs).Error
 	if err != nil {
 		return legacyMigrationNeeds{}, err
 	}
@@ -570,7 +637,7 @@ func migrateLegacyApps(db *gorm.DB) error {
 	productBatchSize := 50
 	variantBatchSize := 50
 	inChunkSize := 500
-	if IsRemoteDB(db) {
+	if IsD1DB(db) {
 		productBatchSize = 6
 		variantBatchSize = 7
 		inChunkSize = 90

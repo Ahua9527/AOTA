@@ -161,8 +161,7 @@ func SparkleAppcast(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 				variantByID[variant.ID] = variant
 			}
 
-			// Unary + disqualifies idx_releases_lan_only so SQLite indexes by variant_id.
-			releasesQuery := db.Where("variant_id IN ? AND (+lan_only = 0)", variantIDs)
+			releasesQuery := db.Where("variant_id IN ? AND lan_only = ?", variantIDs, false)
 			if channel != "" {
 				releasesQuery = releasesQuery.Where("channel = ?", channel)
 			}
