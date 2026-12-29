@@ -135,3 +135,149 @@ func TestSharedLANCacheDownloadKeepsAuthorizationAndFallsBackToS3(t *testing.T) 
 		}
 	}
 }
+
+func TestLANCacheReleasesPresignCacheIsolationAndEviction(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db := openProductsAPITestDB(t)
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte("cached-ipa")))
+	p := store.Product{ID: "prd_lc_cache", Name: "CacheApp", Slug: "cache-app", Published: true}
+	v := store.Variant{ID: "var_lc_cache", ProductID: p.ID, Published: true, Platform: "ios", Identifier: "com.example.cache"}
+	r := store.Release{ID: "rel_lc_cache", VariantID: v.ID, FileExt: ".ipa", StoragePath: "s3://uploads/var_lc_cache/v1.ipa", SHA256: digest, SizeBytes: 1234}
+	for _, item := range []any{&p, &v, &r} {
+		if err := db.Create(item).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	updateSettings := func(ep, bucket, ak, sk string) {
+		t.Helper()
+		if err := db.Model(&store.SystemSettings{}).Where("id = 'default'").Updates(map[string]any{
+			"storage_type": "s3", "s3_endpoint": ep, "s3_bucket": bucket, "s3_access_key": ak, "s3_secret_key": sk,
+		}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	updateSettings("https://s3-a.example", "releases-a", "ak-1", "sk-1")
+
+	g := gin.New()
+	g.GET(lancache.FeedPath, LANCacheReleases(db))
+	fetchURL := func() string {
+		t.Helper()
+		rr := httptest.NewRecorder()
+		g.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, lancache.FeedPath, nil))
+		if rr.Code != http.StatusOK {
+			t.Fatalf("LANCacheReleases status = %d", rr.Code)
+		}
+		var out struct {
+			Data struct {
+				Files []lancache.File `json:"files"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(rr.Body.Bytes(), &out); err != nil || len(out.Data.Files) != 1 {
+			t.Fatalf("unexpected feed body: %s (err=%v)", rr.Body.String(), err)
+		}
+		return out.Data.Files[0].URL
+	}
+
+	u1 := fetchURL()
+	u2 := fetchURL()
+	if u1 == "" || u1 != u2 {
+		t.Fatalf("expected identical cached presigned URL on repeat call: u1=%q u2=%q", u1, u2)
+	}
+
+	// Rotating credentials must immediately miss the presign cache.
+	updateSettings("https://s3-a.example", "releases-a", "ak-1", "sk-2")
+	uCred := fetchURL()
+	if uCred == u1 {
+		t.Fatal("secret key change must invalidate cached presigned URL")
+	}
+
+	// Changing bucket or endpoint must immediately miss and point to the new target.
+	updateSettings("https://s3-b.example", "releases-b", "ak-1", "sk-2")
+	uTarget := fetchURL()
+	parsed, err := url.Parse(uTarget)
+	if err != nil || parsed.Host != "s3-b.example" || !strings.HasPrefix(parsed.Path, "/releases-b/") {
+		t.Fatalf("expected presigned URL for new target s3-b.example/releases-b, got %q", uTarget)
+	}
+
+	// Changing a release's storage_path (e.g. after re-signing) must immediately miss.
+	if err := db.Model(&r).Update("storage_path", "s3://uploads/var_lc_cache/v2.ipa").Error; err != nil {
+		t.Fatal(err)
+	}
+	uPath := fetchURL()
+	if !strings.Contains(uPath, "/v2.ipa") {
+		t.Fatalf("expected presigned URL for v2.ipa, got %q", uPath)
+	}
+
+	// Verify bounded eviction on a small cache instance.
+	small := newLANPresignURLCache(8)
+	now := time.Now()
+	items := make([]lanPresignStoreItem, 20)
+	for i := range items {
+		items[i] = lanPresignStoreItem{storagePath: fmt.Sprintf("s3://k/%d", i), url: fmt.Sprintf("https://u/%d", i)}
+	}
+	small.putBatch("ck1", items, now.Add(time.Minute), now)
+	if len(small.entries) > 8 {
+		t.Fatalf("bounded cache exceeded maxSize: len=%d", len(small.entries))
+	}
+}
+
+func BenchmarkLANCacheReleases500(b *testing.B) {
+	gin.SetMode(gin.ReleaseMode)
+	db := openBenchDB(b)
+	p := store.Product{ID: "prd_lan", Slug: "lan-app", Name: "LAN App", Published: true}
+	v := store.Variant{ID: "var_lan", ProductID: p.ID, Platform: "ios", Identifier: "com.example.lan", Published: true}
+	if err := db.Create(&p).Error; err != nil {
+		b.Fatal(err)
+	}
+	if err := db.Create(&v).Error; err != nil {
+		b.Fatal(err)
+	}
+	if err := db.Model(&store.SystemSettings{}).Where("id = 'default'").Updates(map[string]any{
+		"storage_type":  "s3",
+		"s3_endpoint":   "https://s3.example.com",
+		"s3_bucket":     "releases",
+		"s3_access_key": "ak-bench",
+		"s3_secret_key": "sk-bench",
+	}).Error; err != nil {
+		b.Fatal(err)
+	}
+	base := time.Now().Add(-6000 * time.Minute)
+	rels := make([]store.Release, 6000)
+	for i := range rels {
+		h := sha256.Sum256([]byte(fmt.Sprintf("rel-%d", i)))
+		rels[i] = store.Release{
+			ID:          fmt.Sprintf("rel_lc_%05d", i),
+			VariantID:   v.ID,
+			Version:     fmt.Sprintf("1.0.%d", i),
+			Build:       int64(i + 1),
+			SizeBytes:   10 << 20,
+			SHA256:      fmt.Sprintf("%x", h),
+			StoragePath: fmt.Sprintf("s3://uploads/prd_lan/var_lan/rel_lc_%05d/app.ipa", i),
+			FileExt:     ".ipa",
+			CreatedAt:   base.Add(time.Duration(i) * time.Minute),
+		}
+	}
+	if err := db.CreateInBatches(rels, 500).Error; err != nil {
+		b.Fatal(err)
+	}
+
+	r := gin.New()
+	r.GET(lancache.FeedPath, LANCacheReleases(db))
+
+	// Warm DB read cache and presigned URL cache once (steady-state polling).
+	rr0 := httptest.NewRecorder()
+	r.ServeHTTP(rr0, httptest.NewRequest(http.MethodGet, lancache.FeedPath+"?limit=500", nil))
+	if rr0.Code != http.StatusOK {
+		b.Fatalf("warmup status = %d", rr0.Code)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		rr := httptest.NewRecorder()
+		r.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, lancache.FeedPath+"?limit=500", nil))
+		if rr.Code != http.StatusOK {
+			b.Fatalf("status = %d", rr.Code)
+		}
+	}
+}

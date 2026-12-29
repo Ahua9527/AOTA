@@ -633,13 +633,25 @@ func TestDirectUploadLegacySessionWithoutRecordedTarget(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Drain any leftover wake signal from earlier tests before completing.
+	select {
+	case <-directUploadWake:
+	default:
+	}
+
 	// Legacy complete + process succeeds on current S3.
 	rr := postCompleteDirectUpload(t, db, cfg, legacy.ID, []gin.H{{"number": 1, "etag": `"e1"`}})
 	if rr.Code != http.StatusAccepted {
 		t.Fatalf("legacy CompleteDirectUpload = %d %s, want 202", rr.Code, rr.Body)
 	}
-	if queuedID := <-directUploadQueue; queuedID != legacy.ID {
-		t.Fatalf("queued upload ID = %s, want %s", queuedID, legacy.ID)
+	select {
+	case <-directUploadWake:
+	case <-time.After(time.Second):
+		t.Fatal("expected directUploadWake signal after CompleteDirectUpload")
+	}
+	var queued store.UploadSession
+	if err := db.First(&queued, "id = ?", legacy.ID).Error; err != nil || queued.Status != directProcessing {
+		t.Fatalf("queued session = %+v (err=%v), want status=%s", queued, err, directProcessing)
 	}
 	processDirectUpload(db, cfg, legacy.ID)
 
