@@ -1,18 +1,23 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { flushSync } from 'react-dom'
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { AccessGate } from './components/AccessGate'
-import { DesktopPage, mobilePlatformFromQuery } from './components/DesktopPage'
 import { BrandMark, Icon } from './components/Icon'
 import { LanguageToggle } from './components/LanguageToggle'
-import { MobilePage } from './components/MobilePage'
 import { ThemeToggle } from './components/ThemeToggle'
 import { useClientInfo, useMediaQuery } from './hooks'
 import { AccessRequiredError, ApiError, fetchProduct, isTransientLoadError, unlockProduct } from './lib/api'
+import { buildRouteUrl, readRouteQuery, type RouteQuery } from './lib/navigation.ts'
 import { pickVariant, type ClientInfo } from './lib/platform'
-import { hasAvailableRelease } from './lib/releaseState'
+import { hasActiveUploadingRelease, hasAvailableRelease } from './lib/releaseState.ts'
 import { trackTelemetry } from './lib/telemetry'
 import type { Platform, ProductPayload, VariantItem } from './types'
+
+const loadAccessGate = () => import('./components/AccessGate')
+const loadDesktopPage = () => import('./components/DesktopPage')
+const loadMobilePage = () => import('./components/MobilePage')
+
+const AccessGate = lazy(() => loadAccessGate().then((m) => ({ default: m.AccessGate })))
+const DesktopPage = lazy(() => loadDesktopPage().then((m) => ({ default: m.DesktopPage })))
+const MobilePage = lazy(() => loadMobilePage().then((m) => ({ default: m.MobilePage })))
 
 function productKeyFromPath(): string {
   const p = window.location.pathname.split('/').filter(Boolean)
@@ -23,6 +28,51 @@ function chooseMobileVariant(vs: VariantItem[], client: ClientInfo, req: Platfor
   if (req === 'ios' || req === 'android') return pickVariant(vs, req, client.arch)
   if (client.platform === 'ios' || client.platform === 'android') return pickVariant(vs, client.platform, client.arch)
   return pickVariant(vs, 'ios', client.arch) || pickVariant(vs, 'android', client.arch)
+}
+
+function LoadingShell({ label }: { label: string }) {
+  return (
+    <div className="state-shell">
+      <header className="m-top gate-top">
+        <span className="brand-lockup">
+          <BrandMark size={20} />
+          <span className="wordmark">AOTA</span>
+        </span>
+        <div className="m-top-right" aria-hidden="true">
+          <span className="skel skel-top-btn" />
+          <span className="skel skel-top-lang" />
+        </div>
+      </header>
+      <main className="state-shell-main">
+        <div className="loading-stage" role="status" aria-live="polite">
+          <div className="skel skel-icon" aria-hidden="true" />
+          <div className="skel skel-title" aria-hidden="true" />
+          <div className="skel skel-desc" aria-hidden="true" />
+          <div className="skel skel-cta-mobile" aria-hidden="true" />
+          <div className="loading-status">
+            <span className="spinner" aria-hidden="true" />
+            <span>{label}</span>
+          </div>
+          <div className="loading-cards-desktop" aria-hidden="true">
+            <div className="loading-card">
+              <div className="skel skel-card-head" />
+              <div className="skel skel-card-row" />
+            </div>
+            <div className="loading-card">
+              <div className="skel skel-card-head" />
+              <div className="skel skel-card-row" />
+            </div>
+          </div>
+          <div className="loading-notes-mobile" aria-hidden="true">
+            <div className="skel skel-line skel-line--short" />
+            <div className="skel skel-line" />
+            <div className="skel skel-line skel-line--mid" />
+            <div className="skel skel-line skel-line--narrow" />
+          </div>
+        </div>
+      </main>
+    </div>
+  )
 }
 
 function ErrorShell({ tone, icon, title, desc }: { tone: 'danger' | 'muted'; icon: 'alert' | 'package'; title: string; desc: string }) {
@@ -62,12 +112,33 @@ export function App() {
   const [unlocks, setUnlocks] = useState(0)
   const client = useClientInfo()
   const desktopLayout = useMediaQuery('(min-width: 768px)')
-  const params = useMemo(() => new URLSearchParams(window.location.search), [])
-  const releaseParam = params.get('r') || ''
-  const shareToken = params.get('s') || ''
-  const reqPlatform = mobilePlatformFromQuery(params.get('platform'))
+  const [routeQuery, setRouteQuery] = useState<RouteQuery>(() => readRouteQuery())
+  const { releaseParam, reqPlatform, shareToken } = routeQuery
   const key = productKeyFromPath()
   const trackedBlocked = useRef('')
+
+  useEffect(() => {
+    const onPopState = () => setRouteQuery(readRouteQuery())
+    window.addEventListener('popstate', onPopState)
+    return () => window.removeEventListener('popstate', onPopState)
+  }, [])
+
+  const onNavigate = useCallback((overrides: Record<string, string | null>) => {
+    const nextUrl = buildRouteUrl(overrides)
+    window.history.pushState(null, '', nextUrl)
+    setRouteQuery(readRouteQuery(window.location.search))
+  }, [])
+
+  // Preload only the layout chunk matching this viewport/client while product API is in flight.
+  useEffect(() => {
+    if (!key) return
+    const isDesktopReq = reqPlatform === 'macos' || reqPlatform === 'windows' || reqPlatform === 'linux'
+    if ((!(client.ios || client.android) && desktopLayout) || isDesktopReq) {
+      void loadDesktopPage()
+    } else {
+      void loadMobilePage()
+    }
+  }, [key, client.ios, client.android, desktopLayout, reqPlatform])
 
   useEffect(() => {
     if (loading) return
@@ -173,7 +244,7 @@ export function App() {
     return () => ac.abort()
   }, [key, shareToken, unlocks, i18n])
 
-  const uploading = Boolean(data?.variants.some((v) => v.releases.some((r) => r.uploading)))
+  const uploading = Boolean(data && hasActiveUploadingRelease(data.variants, releaseParam))
   useEffect(() => {
     if (!uploading) return
     const ac = new AbortController()
@@ -185,7 +256,7 @@ export function App() {
       busy = true
       let next: ProductPayload | null = null
       try { next = await fetchProduct(key, ac.signal) } catch { /* keep current view */ }
-      if (next) flushSync(() => setData(next))
+      if (next && !ac.signal.aborted) setData(next)
       busy = false
       if (!ac.signal.aborted) later()
     }
@@ -195,59 +266,22 @@ export function App() {
     return () => { ac.abort(); window.clearTimeout(timer); document.removeEventListener('visibilitychange', onVisible) }
   }, [key, uploading])
 
+  const fallback = <LoadingShell label={t('common.openingPage')} />
+
   if (loading) {
-    return (
-      <div className="state-shell">
-        <header className="m-top gate-top">
-          <span className="brand-lockup">
-            <BrandMark size={20} />
-            <span className="wordmark">AOTA</span>
-          </span>
-          <div className="m-top-right" aria-hidden="true">
-            <span className="skel skel-top-btn" />
-            <span className="skel skel-top-lang" />
-          </div>
-        </header>
-        <main className="state-shell-main">
-          <div className="loading-stage" role="status" aria-live="polite">
-            <div className="skel skel-icon" aria-hidden="true" />
-            <div className="skel skel-title" aria-hidden="true" />
-            <div className="skel skel-desc" aria-hidden="true" />
-            <div className="skel skel-cta-mobile" aria-hidden="true" />
-            <div className="loading-status">
-              <span className="spinner" aria-hidden="true" />
-              <span>{t('common.openingPage')}</span>
-            </div>
-            <div className="loading-cards-desktop" aria-hidden="true">
-              <div className="loading-card">
-                <div className="skel skel-card-head" />
-                <div className="skel skel-card-row" />
-              </div>
-              <div className="loading-card">
-                <div className="skel skel-card-head" />
-                <div className="skel skel-card-row" />
-              </div>
-            </div>
-            <div className="loading-notes-mobile" aria-hidden="true">
-              <div className="skel skel-line skel-line--short" />
-              <div className="skel skel-line" />
-              <div className="skel skel-line skel-line--mid" />
-              <div className="skel skel-line skel-line--narrow" />
-            </div>
-          </div>
-        </main>
-      </div>
-    )
+    return fallback
   }
   if (gate) {
     return (
-      <AccessGate
-        productKey={key}
-        product={gate.product}
-        mode={gate.mode}
-        shareInvalid={shareInvalid}
-        onUnlocked={() => setUnlocks((n) => n + 1)}
-      />
+      <Suspense fallback={fallback}>
+        <AccessGate
+          productKey={key}
+          product={gate.product}
+          mode={gate.mode}
+          shareInvalid={shareInvalid}
+          onUnlocked={() => setUnlocks((n) => n + 1)}
+        />
+      </Suspense>
     )
   }
   if (error || !data) {
@@ -275,7 +309,11 @@ export function App() {
   const reqDesktop = reqPlatform === 'macos' || reqPlatform === 'windows' || reqPlatform === 'linux'
   const mobileVariant = chooseMobileVariant(data.variants, client, reqPlatform)
   if ((!(client.ios || client.android) && desktopLayout) || reqDesktop || !mobileVariant) {
-    return <DesktopPage data={data} client={client} releaseParam={releaseParam} />
+    return (
+      <Suspense fallback={fallback}>
+        <DesktopPage data={data} client={client} releaseParam={releaseParam} onNavigate={onNavigate} />
+      </Suspense>
+    )
   }
 
   const latest = mobileVariant.latest_release || mobileVariant.releases[0] || null
@@ -292,5 +330,17 @@ export function App() {
   }
 
   const pinned = Boolean(releaseParam && releaseParam === release.id && latest && release.id !== latest.id)
-  return <MobilePage data={data} variant={mobileVariant} release={release} latest={latest} pinned={pinned} client={client} />
+  return (
+    <Suspense fallback={fallback}>
+      <MobilePage
+        data={data}
+        variant={mobileVariant}
+        release={release}
+        latest={latest}
+        pinned={pinned}
+        client={client}
+        onNavigate={onNavigate}
+      />
+    </Suspense>
+  )
 }
