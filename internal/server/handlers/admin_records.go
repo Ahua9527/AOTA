@@ -1,6 +1,9 @@
 package handlers
 
 import (
+	"bufio"
+	"context"
+	"database/sql"
 	"encoding/csv"
 	"encoding/json"
 	"net/http"
@@ -16,6 +19,11 @@ import (
 	"github.com/Ahua9527/AOTA/internal/apple"
 	"github.com/Ahua9527/AOTA/internal/server/middleware"
 	"github.com/Ahua9527/AOTA/internal/store"
+)
+
+const (
+	csvExportBatchSize = 2000
+	csvExportBufSize   = 64 * 1024
 )
 
 func PostEvent(db *gorm.DB) gin.HandlerFunc {
@@ -49,10 +57,25 @@ func PostEvent(db *gorm.DB) gin.HandlerFunc {
 				productID = strings.TrimSpace(pid)
 			}
 		}
+		qdb := db.WithContext(c.Request.Context())
+		var variantPlatform string
+		if in.VariantID != "" || in.ReleaseID != "" {
+			vid := strings.TrimSpace(in.VariantID)
+			if vid == "" && in.ReleaseID != "" {
+				vid = resolveReleaseVariantID(qdb, strings.TrimSpace(in.ReleaseID))
+			}
+			if vid != "" {
+				meta := resolveVariantMeta(qdb, vid)
+				if productID == "" && meta.productID != "" {
+					productID = meta.productID
+				}
+				variantPlatform = meta.platform
+			}
+		}
 		sid := sessionIDFromContext(c, in.SessionID)
-		devID := resolveBoundDeviceID(db, c)
-		if devID == "" && sid != "" {
-			devID = resolveDeviceIDBySession(db, sid)
+		devID := resolveBoundDeviceID(qdb, c)
+		if devID == "" && sid != "" && (variantPlatform == "" || variantPlatform == "ios") {
+			devID = resolveDeviceIDBySession(qdb, sid)
 		}
 		extraJSON := ""
 		if len(in.Extra) > 0 {
@@ -60,7 +83,7 @@ func PostEvent(db *gorm.DB) gin.HandlerFunc {
 				extraJSON = string(b)
 			}
 		}
-		recordTelemetryEvent(db, store.Event{
+		recordTelemetryEvent(qdb, store.Event{
 			Type:       evType,
 			ProductID:  productID,
 			AppID:      in.AppID,
@@ -289,85 +312,352 @@ func listVariantsWithProduct(db *gorm.DB, iosOnly bool) gin.HandlerFunc {
 func AdminListVariants(db *gorm.DB) gin.HandlerFunc    { return listVariantsWithProduct(db, false) }
 func AdminListIOSVariants(db *gorm.DB) gin.HandlerFunc { return listVariantsWithProduct(db, true) }
 
-func streamCSV(c *gin.Context, filename string, header []string, emit func(write func(...string))) {
+type csvStreamWriter struct {
+	ctx     context.Context
+	bw      *bufio.Writer
+	w       *csv.Writer
+	rowBuf  []string
+	aborted bool
+}
+
+func newCSVStreamWriter(c *gin.Context, filename string, header []string) *csvStreamWriter {
 	c.Header("Content-Type", "text/csv; charset=utf-8")
 	c.Header("Content-Disposition", safeContentDisposition(filename))
-	w := csv.NewWriter(c.Writer)
-	_ = w.Write(header)
-	emit(func(cols ...string) {
-		for i, s := range cols {
-			cols[i] = safeCSVCell(s)
-		}
-		_ = w.Write(cols)
-	})
-	w.Flush()
+	bw := bufio.NewWriterSize(c.Writer, csvExportBufSize)
+	w := csv.NewWriter(bw)
+	sw := &csvStreamWriter{
+		ctx:    c.Request.Context(),
+		bw:     bw,
+		w:      w,
+		rowBuf: make([]string, len(header)),
+	}
+	if err := w.Write(header); err != nil {
+		sw.aborted = true
+	}
+	return sw
+}
+
+func (sw *csvStreamWriter) writeRowBuf() bool {
+	if sw.aborted {
+		return false
+	}
+	for i, s := range sw.rowBuf {
+		sw.rowBuf[i] = safeCSVCell(s)
+	}
+	if err := sw.w.Write(sw.rowBuf); err != nil {
+		sw.aborted = true
+		return false
+	}
+	return true
+}
+
+func (sw *csvStreamWriter) flushBatch() bool {
+	if sw.aborted {
+		return false
+	}
+	sw.w.Flush()
+	if err := sw.w.Error(); err != nil {
+		sw.aborted = true
+		return false
+	}
+	if err := sw.bw.Flush(); err != nil {
+		sw.aborted = true
+		return false
+	}
+	if sw.ctx.Err() != nil {
+		sw.aborted = true
+		return false
+	}
+	return true
 }
 
 func ExportReleases(db *gorm.DB) gin.HandlerFunc {
+	type releaseCSVRow struct {
+		appID         string
+		variantID     string
+		id            string
+		version       string
+		build         int64
+		createdAt     time.Time
+		sizeBytes     int64
+		sha256        string
+		downloadCount int64
+		channel       string
+	}
 	return func(c *gin.Context) {
-		streamCSV(c, "releases.csv", []string{"app_id", "variant_id", "release_id", "version", "build", "created_at", "size_bytes", "sha256", "download_count", "channel"}, func(write func(...string)) {
-			q := applyDateRange(db.Model(&store.Release{}), "created_at", c.Query("from"), c.Query("to"))
-			for _, col := range []string{"app_id", "variant_id"} {
-				if v := c.Query(col); v != "" {
-					q = q.Where(col+" = ?", v)
+		sw := newCSVStreamWriter(c, "releases.csv", []string{"app_id", "variant_id", "release_id", "version", "build", "created_at", "size_bytes", "sha256", "download_count", "channel"})
+		from, to := c.Query("from"), c.Query("to")
+		appID, variantID := c.Query("app_id"), c.Query("variant_id")
+
+		batch := make([]releaseCSVRow, 0, csvExportBatchSize)
+		var (
+			hasCursor     bool
+			lastBuild     int64
+			lastCreatedAt time.Time
+			lastID        string
+		)
+		for !sw.aborted && sw.ctx.Err() == nil {
+			q := applyDateRange(db.WithContext(sw.ctx).Model(&store.Release{}), "created_at", from, to).
+				Select("app_id, variant_id, id, version, build, created_at, size_bytes, sha256, download_count, channel")
+			if appID != "" {
+				q = q.Where("app_id = ?", appID)
+			}
+			if variantID != "" {
+				q = q.Where("variant_id = ?", variantID)
+			}
+			if hasCursor {
+				q = q.Where("build <= ? AND (build < ? OR created_at < ? OR (created_at = ? AND id > ?))",
+					lastBuild, lastBuild, lastCreatedAt, lastCreatedAt, lastID)
+			}
+			rows, err := q.Order("build desc, created_at desc, id asc").Limit(csvExportBatchSize).Rows()
+			if err != nil {
+				break
+			}
+			batch = batch[:0]
+			var (
+				sApp, sVar, sID, sVer, sSHA, sChan sql.NullString
+				sBuild, sSize, sDL                 sql.NullInt64
+				sCreated                           scanTime
+			)
+			for rows.Next() {
+				if rows.Scan(&sApp, &sVar, &sID, &sVer, &sBuild, &sCreated, &sSize, &sSHA, &sDL, &sChan) == nil {
+					batch = append(batch, releaseCSVRow{
+						appID:         sApp.String,
+						variantID:     sVar.String,
+						id:            sID.String,
+						version:       sVer.String,
+						build:         sBuild.Int64,
+						createdAt:     sCreated.Time,
+						sizeBytes:     sSize.Int64,
+						sha256:        sSHA.String,
+						downloadCount: sDL.Int64,
+						channel:       sChan.String,
+					})
 				}
 			}
-			if rows, err := q.Order("build desc, created_at desc").Rows(); err == nil {
-				defer rows.Close()
-				for rows.Next() {
-					var r store.Release
-					if db.ScanRows(rows, &r) == nil {
-						write(r.AppID, r.VariantID, r.ID, r.Version, strconv.FormatInt(r.Build, 10), r.CreatedAt.Format("2006-01-02 15:04:05"), strconv.FormatInt(r.SizeBytes, 10), r.SHA256, strconv.FormatInt(r.DownloadCount, 10), r.Channel)
-					}
+			_ = rows.Close() // Release SQLite connection before writing to the network.
+
+			if len(batch) == 0 {
+				break
+			}
+			for i := range batch {
+				r := &batch[i]
+				sw.rowBuf[0] = r.appID
+				sw.rowBuf[1] = r.variantID
+				sw.rowBuf[2] = r.id
+				sw.rowBuf[3] = r.version
+				sw.rowBuf[4] = strconv.FormatInt(r.build, 10)
+				sw.rowBuf[5] = r.createdAt.Format("2006-01-02 15:04:05")
+				sw.rowBuf[6] = strconv.FormatInt(r.sizeBytes, 10)
+				sw.rowBuf[7] = r.sha256
+				sw.rowBuf[8] = strconv.FormatInt(r.downloadCount, 10)
+				sw.rowBuf[9] = r.channel
+				if !sw.writeRowBuf() {
+					break
 				}
 			}
-		})
+			if !sw.flushBatch() || len(batch) < csvExportBatchSize {
+				break
+			}
+			last := &batch[len(batch)-1]
+			hasCursor = true
+			lastBuild = last.build
+			lastCreatedAt = last.createdAt
+			lastID = last.id
+		}
+		sw.flushBatch()
 	}
 }
 
 func ExportEvents(db *gorm.DB) gin.HandlerFunc {
+	type eventCSVRow struct {
+		id         uint
+		ts         time.Time
+		typ        string
+		appID      string
+		variantID  string
+		releaseID  string
+		ip         string
+		ua         string
+		extra      string
+		productID  string
+		sessionID  string
+		deviceID   string
+		status     string
+		errorCode  string
+		durationMs int64
+	}
 	return func(c *gin.Context) {
-		streamCSV(c, "events.csv", []string{"ts", "type", "app_id", "variant_id", "release_id", "ip", "ua", "extra", "product_id", "session_id", "device_id", "status", "error_code", "duration_ms"}, func(write func(...string)) {
-			if rows, err := eventFilterQuery(db, eventFilterFromQuery(c)).Order("ts desc").Rows(); err == nil {
-				defer rows.Close()
-				for rows.Next() {
-					var e store.Event
-					if db.ScanRows(rows, &e) == nil {
-						write(e.Ts.Format("2006-01-02 15:04:05"), e.Type, e.AppID, e.VariantID, e.ReleaseID, e.IP, e.UA, e.Extra, e.ProductID, e.SessionID, e.DeviceID, e.Status, e.ErrorCode, strconv.FormatInt(e.DurationMs, 10))
-					}
+		sw := newCSVStreamWriter(c, "events.csv", []string{"ts", "type", "app_id", "variant_id", "release_id", "ip", "ua", "extra", "product_id", "session_id", "device_id", "status", "error_code", "duration_ms"})
+		f := eventFilterFromQuery(c)
+
+		batch := make([]eventCSVRow, 0, csvExportBatchSize)
+		var (
+			hasCursor bool
+			lastTs    time.Time
+			lastID    uint
+		)
+		for !sw.aborted && sw.ctx.Err() == nil {
+			q := eventFilterQuery(db.WithContext(sw.ctx), f).
+				Select("id, ts, type, app_id, variant_id, release_id, ip, ua, extra, product_id, session_id, device_id, status, error_code, duration_ms")
+			if hasCursor {
+				q = q.Where("ts <= ? AND (ts < ? OR id > ?)", lastTs, lastTs, lastID)
+			}
+			rows, err := q.Order("ts desc, id asc").Limit(csvExportBatchSize).Rows()
+			if err != nil {
+				break
+			}
+			batch = batch[:0]
+			var (
+				scanID                                                                       uint
+				sTs                                                                          scanTime
+				sType, sApp, sVar, sRel, sIP, sUA, sExtra, sProd, sSess, sDev, sStat, sErrCd sql.NullString
+				sDur                                                                         sql.NullInt64
+			)
+			for rows.Next() {
+				if rows.Scan(&scanID, &sTs, &sType, &sApp, &sVar, &sRel, &sIP, &sUA, &sExtra, &sProd, &sSess, &sDev, &sStat, &sErrCd, &sDur) == nil {
+					batch = append(batch, eventCSVRow{
+						id:         scanID,
+						ts:         sTs.Time,
+						typ:        sType.String,
+						appID:      sApp.String,
+						variantID:  sVar.String,
+						releaseID:  sRel.String,
+						ip:         sIP.String,
+						ua:         sUA.String,
+						extra:      sExtra.String,
+						productID:  sProd.String,
+						sessionID:  sSess.String,
+						deviceID:   sDev.String,
+						status:     sStat.String,
+						errorCode:  sErrCd.String,
+						durationMs: sDur.Int64,
+					})
 				}
 			}
-		})
+			_ = rows.Close() // Release SQLite connection before writing to the network.
+
+			if len(batch) == 0 {
+				break
+			}
+			for i := range batch {
+				e := &batch[i]
+				sw.rowBuf[0] = e.ts.Format("2006-01-02 15:04:05")
+				sw.rowBuf[1] = e.typ
+				sw.rowBuf[2] = e.appID
+				sw.rowBuf[3] = e.variantID
+				sw.rowBuf[4] = e.releaseID
+				sw.rowBuf[5] = e.ip
+				sw.rowBuf[6] = e.ua
+				sw.rowBuf[7] = e.extra
+				sw.rowBuf[8] = e.productID
+				sw.rowBuf[9] = e.sessionID
+				sw.rowBuf[10] = e.deviceID
+				sw.rowBuf[11] = e.status
+				sw.rowBuf[12] = e.errorCode
+				sw.rowBuf[13] = strconv.FormatInt(e.durationMs, 10)
+				if !sw.writeRowBuf() {
+					break
+				}
+			}
+			if !sw.flushBatch() || len(batch) < csvExportBatchSize {
+				break
+			}
+			last := &batch[len(batch)-1]
+			hasCursor = true
+			lastTs = last.ts
+			lastID = last.id
+		}
+		sw.flushBatch()
 	}
 }
 
 func ExportIOSDevices(db *gorm.DB) gin.HandlerFunc {
+	type deviceCSVRow struct {
+		id         string
+		udid       string
+		deviceName string
+		model      string
+		osVersion  string
+		createdAt  time.Time
+		verifiedAt scanTime
+	}
 	return func(c *gin.Context) {
-		streamCSV(c, "ios_devices.csv", []string{"udid", "device_name", "model", "os_version", "created_at", "verified_at"}, func(write func(...string)) {
-			q := db.Model(&store.IOSDevice{})
-			if appID, vid := c.Query("app_id"), c.Query("variant_id"); appID != "" || vid != "" {
-				q = q.Joins("INNER JOIN device_app_bindings ON device_app_bindings.ud_id = ios_devices.ud_id")
-				if appID != "" {
-					q = q.Where("device_app_bindings.app_id = ?", appID)
-				}
-				if vid != "" {
-					q = q.Where("device_app_bindings.variant_id = ?", vid)
-				}
-				q = q.Distinct("ios_devices.*")
+		sw := newCSVStreamWriter(c, "ios_devices.csv", []string{"udid", "device_name", "model", "os_version", "created_at", "verified_at"})
+		appID, vid := c.Query("app_id"), c.Query("variant_id")
+		from, to := c.Query("from"), c.Query("to")
+
+		batch := make([]deviceCSVRow, 0, csvExportBatchSize)
+		var (
+			hasCursor     bool
+			lastCreatedAt time.Time
+			lastID        string
+		)
+		for !sw.aborted && sw.ctx.Err() == nil {
+			q := applyDateRange(db.WithContext(sw.ctx).Model(&store.IOSDevice{}), "ios_devices.created_at", from, to).
+				Select("ios_devices.id, ios_devices.ud_id, ios_devices.device_name, ios_devices.model, ios_devices.os_version, ios_devices.created_at, ios_devices.verified_at")
+			if appID != "" && vid != "" {
+				q = q.Where("EXISTS (SELECT 1 FROM device_app_bindings WHERE device_app_bindings.ud_id = ios_devices.ud_id AND device_app_bindings.app_id = ? AND device_app_bindings.variant_id = ?)", appID, vid)
+			} else if appID != "" {
+				q = q.Where("EXISTS (SELECT 1 FROM device_app_bindings WHERE device_app_bindings.ud_id = ios_devices.ud_id AND device_app_bindings.app_id = ?)", appID)
+			} else if vid != "" {
+				q = q.Where("EXISTS (SELECT 1 FROM device_app_bindings WHERE device_app_bindings.ud_id = ios_devices.ud_id AND device_app_bindings.variant_id = ?)", vid)
 			}
-			if rows, err := applyDateRange(q, "ios_devices.created_at", c.Query("from"), c.Query("to")).Order("ios_devices.created_at desc").Rows(); err == nil {
-				defer rows.Close()
-				for rows.Next() {
-					var d store.IOSDevice
-					if db.ScanRows(rows, &d) == nil {
-						ver := ""
-						if d.VerifiedAt != nil {
-							ver = d.VerifiedAt.Format("2006-01-02 15:04:05")
-						}
-						write(d.UDID, d.DeviceName, d.Model, d.OSVersion, d.CreatedAt.Format("2006-01-02 15:04:05"), ver)
-					}
+			if hasCursor {
+				q = q.Where("ios_devices.created_at <= ? AND (ios_devices.created_at < ? OR ios_devices.id < ?)",
+					lastCreatedAt, lastCreatedAt, lastID)
+			}
+			rows, err := q.Order("ios_devices.created_at desc, ios_devices.id desc").Limit(csvExportBatchSize).Rows()
+			if err != nil {
+				break
+			}
+			batch = batch[:0]
+			var (
+				sID, sUDID, sName, sModel, sOS sql.NullString
+				sCreated, sVerified            scanTime
+			)
+			for rows.Next() {
+				if rows.Scan(&sID, &sUDID, &sName, &sModel, &sOS, &sCreated, &sVerified) == nil {
+					batch = append(batch, deviceCSVRow{
+						id:         sID.String,
+						udid:       sUDID.String,
+						deviceName: sName.String,
+						model:      sModel.String,
+						osVersion:  sOS.String,
+						createdAt:  sCreated.Time,
+						verifiedAt: sVerified,
+					})
 				}
 			}
-		})
+			_ = rows.Close() // Release SQLite connection before writing to the network.
+
+			if len(batch) == 0 {
+				break
+			}
+			for i := range batch {
+				d := &batch[i]
+				ver := ""
+				if d.verifiedAt.Valid {
+					ver = d.verifiedAt.Time.Format("2006-01-02 15:04:05")
+				}
+				sw.rowBuf[0] = d.udid
+				sw.rowBuf[1] = d.deviceName
+				sw.rowBuf[2] = d.model
+				sw.rowBuf[3] = d.osVersion
+				sw.rowBuf[4] = d.createdAt.Format("2006-01-02 15:04:05")
+				sw.rowBuf[5] = ver
+				if !sw.writeRowBuf() {
+					break
+				}
+			}
+			if !sw.flushBatch() || len(batch) < csvExportBatchSize {
+				break
+			}
+			last := &batch[len(batch)-1]
+			hasCursor = true
+			lastCreatedAt = last.createdAt
+			lastID = last.id
+		}
+		sw.flushBatch()
 	}
 }
