@@ -104,20 +104,19 @@ const (
 type cacheDomain uint8
 
 const (
-	cacheDomainCatalog    cacheDomain = iota // prod:, baseProd:, latest:, app:, appcast:, mmeta:, mxml:, dlmeta:
-	cacheDomainAdmin                         // aprod:
-	cacheDomainSettings                      // settings, dom:
-	cacheDomainIcons                         // icon:
-	cacheDomainElig                          // elig:
-	cacheDomainKeys                          // key:
-	cacheDomainTelemetry                     // telemetryDBCache generation
-	cacheDomainUploadSync                    // sync_failed_uploads:
+	cacheDomainCatalog  cacheDomain = iota // prod:, latest:, app:, appcast:, mmeta:, mxml:
+	cacheDomainAdmin                       // aprod:
+	cacheDomainSettings                    // settings, dom:
+	cacheDomainIcons                       // icon:
+	cacheDomainElig                        // elig:
+	cacheDomainKeys                        // key:
+	cacheDomainIssues                      // sync_failed_uploads:
 	cacheDomainCount
 )
 
-const cacheDomainAllMask uint16 = (1 << cacheDomainCount) - 1
+const cacheDomainAllMask uint8 = (1 << cacheDomainCount) - 1
 
-func domainBit(d cacheDomain) uint16 { return 1 << d }
+func domainBit(d cacheDomain) uint8 { return 1 << d }
 
 func domainForKey(key string) cacheDomain {
 	switch {
@@ -132,7 +131,7 @@ func domainForKey(key string) cacheDomain {
 	case strings.HasPrefix(key, "aprod:"):
 		return cacheDomainAdmin
 	case strings.HasPrefix(key, "sync_failed_uploads:"):
-		return cacheDomainUploadSync
+		return cacheDomainIssues
 	default:
 		return cacheDomainCatalog
 	}
@@ -143,18 +142,16 @@ func domainForKey(key string) cacheDomain {
 // tables (events, UDID nonces, device sessions, upload/resign jobs, webhooks,
 // etc.) return 0 so they never flush public read caches. Empty or unknown table
 // names fail safe by invalidating every domain.
-func invalidationMaskForTable(table string) uint16 {
+func invalidationMaskForTable(table string) uint8 {
 	table = strings.Trim(strings.ToLower(strings.TrimSpace(table)), "\"` ")
 	switch table {
-	case "events", "device_app_bindings",
+	case "events", "ud_id_nonces", "device_sessions", "ios_devices", "device_app_bindings",
 		"upload_receipts", "resign_jobs",
 		"object_cleanup_tasks", "object_cleanups", "product_webhooks", "admin_webhooks",
 		"auth_tokens", "signing_policies", "signing_secrets":
 		return 0
-	case "ud_id_nonces", "device_sessions", "ios_devices":
-		return domainBit(cacheDomainTelemetry)
 	case "upload_sessions", "detected_issues":
-		return domainBit(cacheDomainUploadSync)
+		return domainBit(cacheDomainIssues)
 	case "system_settings":
 		return domainBit(cacheDomainSettings)
 	case "server_keys":
@@ -162,9 +159,9 @@ func invalidationMaskForTable(table string) uint16 {
 	case "access_tokens", "access_token_products":
 		return domainBit(cacheDomainAdmin)
 	case "products":
-		return domainBit(cacheDomainCatalog) | domainBit(cacheDomainAdmin) | domainBit(cacheDomainIcons) | domainBit(cacheDomainElig) | domainBit(cacheDomainTelemetry)
+		return domainBit(cacheDomainCatalog) | domainBit(cacheDomainAdmin) | domainBit(cacheDomainIcons) | domainBit(cacheDomainElig)
 	case "variants", "releases":
-		return domainBit(cacheDomainCatalog) | domainBit(cacheDomainAdmin) | domainBit(cacheDomainElig) | domainBit(cacheDomainTelemetry)
+		return domainBit(cacheDomainCatalog) | domainBit(cacheDomainAdmin) | domainBit(cacheDomainElig)
 	case "provisioning_profiles":
 		return domainBit(cacheDomainCatalog) | domainBit(cacheDomainElig)
 	case "apps":
@@ -196,6 +193,7 @@ type dbReadCache struct {
 	mu      sync.RWMutex
 	writeMu sync.Mutex
 	domains [cacheDomainCount]cacheDomainBucket
+	gen     uint64 // monotonic non-event mutation generation (used by telemetryDBCache)
 	ttl     time.Duration
 	sf      singleflight.Group
 }
@@ -221,8 +219,11 @@ func cacheFor(db *gorm.DB) *dbReadCache {
 					table = tx.Statement.Schema.Table
 				}
 			}
-			if mask := invalidationMaskForTable(table); mask != 0 {
-				c.invalidateMask(mask)
+			norm := strings.Trim(strings.ToLower(strings.TrimSpace(table)), "\"` ")
+			mask := invalidationMaskForTable(norm)
+			bumpGen := norm != "events"
+			if mask != 0 || bumpGen {
+				c.invalidateMaskAndGen(mask, bumpGen)
 			}
 		}
 		_ = db.Callback().Create().After("gorm:create").Register("aota:cache_inv_create", inv)
@@ -243,6 +244,7 @@ func ConfigureDBReadCache(db *gorm.DB, ttl time.Duration) {
 	oldTTL := dc.ttl
 	dc.ttl = ttl
 	if ttl <= 0 || ttl != oldTTL {
+		dc.gen++
 		for i := range dc.domains {
 			dc.domains[i].entries = nil
 			dc.domains[i].gen++
@@ -259,11 +261,18 @@ func (c *dbReadCache) enabled() bool {
 }
 
 func (c *dbReadCache) invalidate() {
-	c.invalidateMask(cacheDomainAllMask)
+	c.invalidateMaskAndGen(cacheDomainAllMask, true)
 }
 
-func (c *dbReadCache) invalidateMask(mask uint16) {
+func (c *dbReadCache) invalidateMask(mask uint8) {
+	c.invalidateMaskAndGen(mask, mask != 0)
+}
+
+func (c *dbReadCache) invalidateMaskAndGen(mask uint8, bumpGen bool) {
 	c.mu.Lock()
+	if bumpGen {
+		c.gen++
+	}
 	for d := cacheDomain(0); d < cacheDomainCount; d++ {
 		if mask&domainBit(d) != 0 {
 			c.domains[d].entries = nil
