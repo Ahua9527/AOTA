@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"archive/zip"
+	"bufio"
 	"bytes"
 	"compress/flate"
 	"compress/gzip"
@@ -15,15 +16,14 @@ import (
 	"hash/crc32"
 	"image"
 	"image/color"
-	"image/draw"
 	_ "image/jpeg"
 	"image/png"
 	"io"
 	"math"
 	"net/http"
-	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -31,10 +31,9 @@ import (
 	"github.com/avast/apkparser"
 	lzfse "github.com/blacktop/lzfse-cgo"
 	"github.com/gin-gonic/gin"
-	"github.com/iineva/bom/pkg/asset"
-	"github.com/iineva/bom/pkg/bom"
 	"github.com/srwiley/oksvg"
 	"github.com/srwiley/rasterx"
+	"golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
 	"howett.net/plist"
 )
@@ -65,18 +64,13 @@ func ParseAppInfo() gin.HandlerFunc {
 		case ".apk":
 			if src, e := file.Open(); e != nil {
 				err = e
-			} else if tmp, e := os.CreateTemp("", "upload-*.apk"); e != nil {
-				src.Close()
-				err = e
 			} else {
-				path := tmp.Name()
-				_, err = io.Copy(tmp, src)
-				src.Close()
-				tmp.Close()
-				if err == nil {
-					result, err = parseAPKFromPath(path, file.Filename, file.Size)
+				defer src.Close()
+				if zr, ze := zip.NewReader(src, file.Size); ze != nil {
+					err = fmt.Errorf("failed to open APK: %w", ze)
+				} else {
+					result, err = parseAPKFromZip(zr, file.Filename, file.Size)
 				}
-				_ = os.Remove(path)
 			}
 		case ".ipa":
 			if src, e := file.Open(); e != nil {
@@ -110,6 +104,25 @@ func readZipLimited(f *zip.File, maxSize int64) []byte {
 		return nil
 	}
 	defer rc.Close()
+	if f.UncompressedSize64 > 0 {
+		n := int(f.UncompressedSize64)
+		buf := make([]byte, n+1)
+		readN, err := io.ReadFull(rc, buf)
+		if err == io.ErrUnexpectedEOF || err == io.EOF {
+			if int64(readN) <= maxSize {
+				return buf[:readN]
+			}
+			return nil
+		}
+		if err != nil || int64(readN) > maxSize {
+			return nil
+		}
+		rest, err := io.ReadAll(io.LimitReader(rc, maxSize-int64(readN)+1))
+		if err != nil || int64(readN)+int64(len(rest)) > maxSize {
+			return nil
+		}
+		return append(buf[:readN], rest...)
+	}
 	data, err := io.ReadAll(io.LimitReader(rc, maxSize+1))
 	if err != nil || int64(len(data)) > maxSize {
 		return nil
@@ -137,14 +150,89 @@ func normResBase(ref string) string {
 }
 
 func parseAPKFromPath(path, origFilename string, fileSize int64) (gin.H, error) {
+	zr, err := zip.OpenReader(path)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open APK: %w", err)
+	}
+	defer zr.Close()
+	return parseAPKFromZip(&zr.Reader, origFilename, fileSize)
+}
+
+func parseAPKResourceTable(f *zip.File) (table *apkparser.ResourceTable) {
+	if f == nil || f.UncompressedSize64 > maxArchiveMemberBytes {
+		return nil
+	}
+	rc, err := f.Open()
+	if err != nil {
+		return nil
+	}
+	defer rc.Close()
+	defer func() {
+		if recover() != nil {
+			table = nil
+		}
+	}()
+	br := bufio.NewReaderSize(io.LimitReader(rc, maxArchiveMemberBytes), 32<<10)
+	t, err := apkparser.ParseResourceTable(br)
+	if err != nil {
+		return nil
+	}
+	return t
+}
+
+func parseAPKManifestXML(f *zip.File, table *apkparser.ResourceTable) (xmlBytes []byte, err error) {
+	if f == nil || f.UncompressedSize64 > maxArchiveMemberBytes {
+		return nil, fmt.Errorf("AndroidManifest.xml not found or too large")
+	}
+	rc, err := f.Open()
+	if err != nil {
+		return nil, err
+	}
+	defer rc.Close()
+	defer func() {
+		if r := recover(); r != nil {
+			xmlBytes = nil
+			err = fmt.Errorf("manifest panic: %v", r)
+		}
+	}()
 	var buf bytes.Buffer
 	enc := xml.NewEncoder(&buf)
-	if zipErr, _, manErr := apkparser.ParseApk(path, enc); zipErr != nil {
-		return nil, fmt.Errorf("failed to open APK: %w", zipErr)
-	} else if manErr != nil {
+	br := bufio.NewReaderSize(io.LimitReader(rc, maxArchiveMemberBytes), 16<<10)
+	if err := apkparser.ParseXml(br, enc, table); err != nil {
+		return nil, err
+	}
+	if err := enc.Flush(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func parseAPKFromZip(zr *zip.Reader, origFilename string, fileSize int64) (gin.H, error) {
+	idx := indexZipFiles(zr.File)
+	table := parseAPKResourceTable(idx["resources.arsc"])
+
+	var manifestBytes []byte
+	var manErr error
+	if mf := idx["AndroidManifest.xml"]; mf != nil {
+		manifestBytes, manErr = parseAPKManifestXML(mf, table)
+	} else {
+		manErr = fmt.Errorf("AndroidManifest.xml not found")
+	}
+	if manErr != nil {
+		// Handle APKs with duplicate AndroidManifest.xml entries (matching apkparser).
+		for _, f := range zr.File {
+			if f.Name != "AndroidManifest.xml" || f == idx["AndroidManifest.xml"] {
+				continue
+			}
+			if b, err := parseAPKManifestXML(f, table); err == nil {
+				manifestBytes, manErr = b, nil
+				break
+			}
+		}
+	}
+	if manErr != nil {
 		return nil, fmt.Errorf("failed to parse AndroidManifest.xml: %w", manErr)
 	}
-	_ = enc.Flush()
 
 	var man struct {
 		Package     string `xml:"package,attr"`
@@ -160,7 +248,7 @@ func parseAPKFromPath(path, origFilename string, fileSize int64) (gin.H, error) 
 			RoundIcon string `xml:"roundIcon,attr"`
 		} `xml:"application"`
 	}
-	if err := xml.Unmarshal(buf.Bytes(), &man); err != nil {
+	if err := xml.Unmarshal(manifestBytes, &man); err != nil {
 		return nil, err
 	}
 	appLabel := man.Application.Label
@@ -177,17 +265,13 @@ func parseAPKFromPath(path, origFilename string, fileSize int64) (gin.H, error) 
 	if man.UsesSDK.TargetSDK != "" {
 		res["target_sdk"] = "Android " + man.UsesSDK.TargetSDK
 	}
-	if zr, err := zip.OpenReader(path); err == nil {
-		defer zr.Close()
-		idx := indexZipFiles(zr.File)
-		var table *apkparser.ResourceTable
-		if t, err := apkparser.ParseResourceTable(bytes.NewReader(readZipLimited(idx["resources.arsc"], maxArchiveMemberBytes))); err == nil {
-			table = t
-		}
-		iconRef := coalesceFirstNonEmpty(man.Application.Icon, man.Application.RoundIcon)
-		if icon := coalesceFirstNonEmpty(extractAPKIconByRef(&zr.Reader, idx, table, iconRef), extractAPKIconHeuristicFromReader(&zr.Reader, idx, table)); icon != "" {
-			res["icon_base64"] = icon
-		}
+	iconRef := coalesceFirstNonEmpty(man.Application.Icon, man.Application.RoundIcon)
+	icon := extractAPKIconByRef(zr, idx, table, iconRef)
+	if icon == "" {
+		icon = extractAPKIconHeuristicFromReader(zr, idx, table)
+	}
+	if icon != "" {
+		res["icon_base64"] = icon
 	}
 	return res, nil
 }
@@ -217,7 +301,7 @@ func extractAPKIconByRef(zr *zip.Reader, idx map[string]*zip.File, table *apkpar
 			if s := imageToBase64(readZipLimited(f, maxArchiveMemberBytes)); s != "" {
 				return s
 			}
-		} else if img := loadDrawableImage(zr, table, iconRef, 512, 0); img != nil {
+		} else if img := loadDrawableImage(zr, idx, table, iconRef, maxProductIconDim, 0); img != nil {
 			return encodePNGDataURL(img)
 		}
 	}
@@ -256,26 +340,123 @@ func extractAPKIconHeuristic(apkPath string) string {
 	return extractAPKIconHeuristicFromReader(&zr.Reader, indexZipFiles(zr.File), nil)
 }
 
+// peekPNGDims parses width and height from the first 64 bytes of a standard
+// PNG or Apple CgBI PNG without reading or decompressing the image payload.
+func peekPNGDims(hdr []byte) (int, int, bool) {
+	if len(hdr) < 24 || string(hdr[:8]) != pngSignature {
+		return 0, 0, false
+	}
+	for p := 8; p+12 <= len(hdr); {
+		clen := int(binary.BigEndian.Uint32(hdr[p : p+4]))
+		typ := string(hdr[p+4 : p+8])
+		switch typ {
+		case "IHDR":
+			if clen < 8 || p+16 > len(hdr) {
+				return 0, 0, false
+			}
+			w := int(binary.BigEndian.Uint32(hdr[p+8 : p+12]))
+			h := int(binary.BigEndian.Uint32(hdr[p+12 : p+16]))
+			if w <= 0 || h <= 0 || w > maxIconDim || h > maxIconDim {
+				return 0, 0, false
+			}
+			return w, h, true
+		case "CgBI":
+			if clen < 0 || clen > 40 {
+				return 0, 0, false
+			}
+			p += 12 + clen
+		default:
+			return 0, 0, false
+		}
+	}
+	return 0, 0, false
+}
+
+func peekZipImageDims(f *zip.File) (int, int, bool) {
+	if f == nil || f.UncompressedSize64 < 24 || f.UncompressedSize64 > maxArchiveMemberBytes {
+		return 0, 0, false
+	}
+	rc, err := f.Open()
+	if err != nil {
+		return 0, 0, false
+	}
+	defer rc.Close()
+
+	var hdr [64]byte
+	n, err := io.ReadFull(rc, hdr[:])
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return 0, 0, false
+	}
+	if w, h, ok := peekPNGDims(hdr[:n]); ok {
+		return w, h, true
+	}
+	// If it already has PNG magic but invalid/truncated header, don't retry DecodeConfig.
+	if n >= 8 && string(hdr[:8]) == pngSignature {
+		return 0, 0, false
+	}
+	mr := io.MultiReader(bytes.NewReader(hdr[:n]), io.LimitReader(rc, (64<<10)-int64(n)))
+	cfg, _, err := image.DecodeConfig(mr)
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > maxIconDim || cfg.Height > maxIconDim {
+		return 0, 0, false
+	}
+	return cfg.Width, cfg.Height, true
+}
+
+func peekZipPNGDims(f *zip.File) (int, int, bool) {
+	if f == nil || f.UncompressedSize64 < 24 || f.UncompressedSize64 > maxArchiveMemberBytes {
+		return 0, 0, false
+	}
+	rc, err := f.Open()
+	if err != nil {
+		return 0, 0, false
+	}
+	defer rc.Close()
+	var hdr [64]byte
+	n, err := io.ReadFull(rc, hdr[:])
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return 0, 0, false
+	}
+	return peekPNGDims(hdr[:n])
+}
+
 func bestSquareIconCandidate(files []*zip.File, re *regexp.Regexp, skipNinePatch bool) *zip.File {
-	bestScore := -1.0
-	var best *zip.File
+	const maxSquareIconProbes = 64
+	var cands []*zip.File
 	for _, f := range files {
 		name := strings.ToLower(f.Name)
-		if !re.MatchString(name) || (skipNinePatch && strings.HasSuffix(name, ".9.png")) || f.UncompressedSize64 > maxArchiveMemberBytes {
+		if !re.MatchString(name) || (skipNinePatch && strings.HasSuffix(name, ".9.png")) || f.UncompressedSize64 < 24 || f.UncompressedSize64 > maxArchiveMemberBytes {
 			continue
 		}
-		rc, err := f.Open()
-		if err != nil {
+		cands = append(cands, f)
+	}
+	if len(cands) == 0 {
+		return nil
+	}
+	// Largest files first so modern aapt2 --shorten-resource-paths APKs with
+	// 500-2,000 tiny res/*.png assets find the launcher icon in the top few probes.
+	slices.SortStableFunc(cands, func(a, b *zip.File) int {
+		if b.UncompressedSize64 > a.UncompressedSize64 {
+			return 1
+		}
+		if b.UncompressedSize64 < a.UncompressedSize64 {
+			return -1
+		}
+		return 0
+	})
+	limit := min(len(cands), maxSquareIconProbes)
+	bestScore := -1.0
+	var best *zip.File
+	for _, f := range cands[:limit] {
+		w, h, ok := peekZipImageDims(f)
+		if !ok || w < 96 || h < 96 {
 			continue
 		}
-		cfg, _, err := image.DecodeConfig(io.LimitReader(rc, 64<<10))
-		rc.Close()
-		if err != nil || cfg.Width < 96 || cfg.Height < 96 || cfg.Width > maxIconDim || cfg.Height > maxIconDim {
-			continue
-		}
-		score := float64(min(cfg.Width, cfg.Height))/float64(max(cfg.Width, cfg.Height))*0.7 + (1.0-math.Min(1.0, math.Abs(float64(max(cfg.Width, cfg.Height)-512))/512.0))*0.3
+		score := float64(min(w, h))/float64(max(w, h))*0.7 + (1.0-math.Min(1.0, math.Abs(float64(max(w, h)-512))/512.0))*0.3
 		if score > bestScore {
 			bestScore, best = score, f
+			if bestScore >= 0.99 {
+				break
+			}
 		}
 	}
 	return best
@@ -306,7 +487,7 @@ func extractAPKIconHeuristicFromReader(zr *zip.Reader, idx map[string]*zip.File,
 		}
 		if reAPKLauncherVec.MatchString(low) {
 			if data := apkXML(f, table); bytes.Contains(data, []byte("<vector")) {
-				if img := renderVectorDrawableToImage(data, 512); img != nil {
+				if img := renderVectorDrawableToImage(data, maxProductIconDim); img != nil {
 					return encodePNGDataURL(img)
 				}
 			}
@@ -375,7 +556,11 @@ func parseIPAFromZip(zr *zip.Reader, origFilename string, fileSize int64) (gin.H
 		"app_name": coalesceFirstNonEmpty(info.DisplayName, info.Name), "min_os": "iOS " + info.MinOS,
 		"file_size": fileSize, "file_name": origFilename,
 	}
-	if icon := coalesceFirstNonEmpty(extractIPAIconFromAssetsCar(idx, appDir, info), extractIPAIcon(zr, idx, appDir, info)); icon != "" {
+	icon := extractIPAIconFromAssetsCar(idx, appDir, info)
+	if icon == "" {
+		icon = extractIPAIcon(zr, idx, appDir, info)
+	}
+	if icon != "" {
 		res["icon_base64"] = icon
 	}
 	if prof := parseMobileProvisionRaw(readZipLimited(idx[appDir+"/embedded.mobileprovision"], maxArchiveMemberBytes)); prof != nil {
@@ -393,7 +578,7 @@ func extractAPKIconFromAdaptiveXML(zr *zip.Reader, idx map[string]*zip.File, tab
 			break
 		}
 	}
-	if img := adaptiveIconImage(zr, table, xmlData, 512, 0); img != nil {
+	if img := adaptiveIconImage(zr, idx, table, xmlData, maxProductIconDim, 0); img != nil {
 		return encodePNGDataURL(img)
 	}
 	return ""
@@ -401,7 +586,7 @@ func extractAPKIconFromAdaptiveXML(zr *zip.Reader, idx map[string]*zip.File, tab
 
 // adaptiveIconImage composites an <adaptive-icon>'s background and foreground
 // and crops to the 72x72dp middle of the 108x108dp layers that launchers show.
-func adaptiveIconImage(zr *zip.Reader, table *apkparser.ResourceTable, xmlData []byte, outSize, depth int) image.Image {
+func adaptiveIconImage(zr *zip.Reader, idx map[string]*zip.File, table *apkparser.ResourceTable, xmlData []byte, outSize, depth int) image.Image {
 	var ai struct {
 		Background struct {
 			Drawable string `xml:"drawable,attr"`
@@ -424,7 +609,7 @@ func adaptiveIconImage(zr *zip.Reader, table *apkparser.ResourceTable, xmlData [
 		bgFill = &image.Uniform{C: color.NRGBA{R: uint8(r), G: uint8(g), B: uint8(b), A: uint8(a*255 + 0.5)}}
 	}
 	full := outSize * 3 / 2
-	bgImg, fgImg := loadDrawableImage(zr, table, bgRef, full, depth), loadDrawableImage(zr, table, ai.Foreground.Drawable, full, depth)
+	bgImg, fgImg := loadDrawableImage(zr, idx, table, bgRef, full, depth), loadDrawableImage(zr, idx, table, ai.Foreground.Drawable, full, depth)
 	if fgImg == nil && bgImg == nil && bgFill == nil {
 		return nil
 	}
@@ -443,17 +628,25 @@ func adaptiveIconImage(zr *zip.Reader, table *apkparser.ResourceTable, xmlData [
 
 // loadDrawableImage loads a drawable by reference (@mipmap/name) or by the
 // res/ path compiled XML resolves it to.
-func loadDrawableImage(zr *zip.Reader, table *apkparser.ResourceTable, ref string, size, depth int) image.Image {
+func loadDrawableImage(zr *zip.Reader, idx map[string]*zip.File, table *apkparser.ResourceTable, ref string, size, depth int) image.Image {
 	base := normResBase(ref)
 	if depth > 2 || base == "" {
 		return nil
 	}
 	var xmls []*zip.File
 	if strings.HasPrefix(ref, "res/") {
-		for _, f := range zr.File {
-			if f.Name != ref {
-				continue
+		var f *zip.File
+		if idx != nil {
+			f = idx[ref]
+		} else {
+			for _, cand := range zr.File {
+				if cand.Name == ref {
+					f = cand
+					break
+				}
 			}
+		}
+		if f != nil {
 			if !strings.HasSuffix(strings.ToLower(ref), ".xml") {
 				return decodeDrawable(readZipLimited(f, maxArchiveMemberBytes), size)
 			}
@@ -472,7 +665,7 @@ func loadDrawableImage(zr *zip.Reader, table *apkparser.ResourceTable, ref strin
 	for _, f := range xmls {
 		data := apkXML(f, table)
 		if bytes.Contains(data, []byte("<adaptive-icon")) {
-			if img := adaptiveIconImage(zr, table, data, size, depth+1); img != nil {
+			if img := adaptiveIconImage(zr, idx, table, data, size, depth+1); img != nil {
 				return img
 			}
 		}
@@ -489,7 +682,7 @@ func loadDrawableImage(zr *zip.Reader, table *apkparser.ResourceTable, ref strin
 			if t, ok := tok.(xml.StartElement); ok {
 				for _, a := range t.Attr {
 					if (a.Name.Local == "src" || a.Name.Local == "drawable") && (strings.HasPrefix(a.Value, "@") || strings.HasPrefix(a.Value, "res/")) {
-						if img := loadDrawableImage(zr, table, a.Value, size, depth+1); img != nil {
+						if img := loadDrawableImage(zr, idx, table, a.Value, size, depth+1); img != nil {
 							return img
 						}
 					}
@@ -525,30 +718,39 @@ func renderVectorDrawableToImage(xmlData []byte, size int) image.Image {
 }
 
 func encodePNGDataURL(img image.Image) string {
+	if img == nil {
+		return ""
+	}
+	img, _, _, _ = downscaleImageToFit(img, maxProductIconDim)
 	var out bytes.Buffer
-	if png.Encode(&out, img) != nil {
+	enc := png.Encoder{CompressionLevel: png.DefaultCompression}
+	if enc.Encode(&out, img) != nil {
 		return ""
 	}
 	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(out.Bytes())
 }
 
-func scaleImageToFit(src image.Image, size int) *image.RGBA {
-	dst := image.NewRGBA(image.Rect(0, 0, size, size))
+func scaleImageToFit(src image.Image, size int) image.Image {
 	if src == nil || size <= 0 {
-		return dst
+		return image.NewRGBA(image.Rect(0, 0, max(0, size), max(0, size)))
 	}
 	sb := src.Bounds()
 	sw, sh := sb.Dx(), sb.Dy()
 	if sw == 0 || sh == 0 {
-		return dst
+		return image.NewRGBA(image.Rect(0, 0, size, size))
 	}
+	if sw == size && sh == size && sb.Min.X == 0 && sb.Min.Y == 0 {
+		return src
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, size, size))
 	s := min(float64(size)/float64(sw), float64(size)/float64(sh))
 	nw, nh := max(1, int(float64(sw)*s+0.5)), max(1, int(float64(sh)*s+0.5))
 	offX, offY := (size-nw)/2, (size-nh)/2
-	for y := 0; y < nh; y++ {
-		for x := 0; x < nw; x++ {
-			dst.Set(offX+x, offY+y, src.At(sb.Min.X+x*sw/nw, sb.Min.Y+y*sh/nh))
-		}
+	dstRect := image.Rect(offX, offY, offX+nw, offY+nh)
+	if sw <= nw*2 && sh <= nh*2 {
+		draw.ApproxBiLinear.Scale(dst, dstRect, src, sb, draw.Src, nil)
+	} else {
+		draw.BiLinear.Scale(dst, dstRect, src, sb, draw.Src, nil)
 	}
 	return dst
 }
@@ -701,18 +903,31 @@ func extractIPAIcon(zr *zip.Reader, idx map[string]*zip.File, appDir string, inf
 		}
 	}
 
-	bestURL, bestArea := "", 0
+	type ipaIconCand struct {
+		f    *zip.File
+		area int
+	}
+	ranked := make([]ipaIconCand, 0, len(cands))
 	for _, f := range cands {
-		raw := readZipLimited(f, maxArchiveMemberBytes)
+		area := 0
+		if w, h, ok := peekZipPNGDims(f); ok {
+			area = w * h
+		}
+		ranked = append(ranked, ipaIconCand{f: f, area: area})
+	}
+	slices.SortStableFunc(ranked, func(a, b ipaIconCand) int {
+		return b.area - a.area
+	})
+	for _, c := range ranked {
+		raw := readZipLimited(c.f, maxArchiveMemberBytes)
 		if len(raw) == 0 {
 			continue
 		}
-		url, area := decodeIconDataURLWithArea(raw)
-		if url != "" && area > bestArea {
-			bestURL, bestArea = url, area
+		if url, _ := decodeIconDataURLWithArea(raw); url != "" {
+			return url
 		}
 	}
-	return bestURL
+	return ""
 }
 
 func decodeIconDataURLWithArea(b []byte) (string, int) {
@@ -739,7 +954,7 @@ func decodeIconDataURLWithArea(b []byte) (string, int) {
 		return "", 0
 	}
 	area := cfg.Width * cfg.Height
-	if format == "png" {
+	if format == "png" && cfg.Width <= maxProductIconDim && cfg.Height <= maxProductIconDim {
 		return "data:image/png;base64," + base64.StdEncoding.EncodeToString(b), area
 	}
 	return encodePNGDataURL(img), area
@@ -776,143 +991,469 @@ func extractIPAIconFromAssetsCar(idx map[string]*zip.File, appDir string, info i
 	}
 	names := ipaIconCandidateNames(info)
 	if img := decodeAssetsCarHighResIcon(data, names); img != nil {
-		if s := encodePNGDataURL(img); s != "" {
-			return s
-		}
-	}
-	ac, err := asset.NewWithReadSeeker(bytes.NewReader(data))
-	if err != nil {
-		return ""
-	}
-	for _, name := range names {
-		if img, err := ac.Image(name); err == nil && img != nil {
-			if s := encodePNGDataURL(img); s != "" {
-				return s
-			}
-		}
+		return encodePNGDataURL(img)
 	}
 	return ""
 }
 
-// decodeAssetsCarHighResIcon parses Assets.car RENDITIONS directly so modern
-// Xcode 1024x1024 CBCK/LZFSE chunks (whose chunk byte length exceeds uint16)
-// decode cleanly, picking the highest-resolution matching icon rendition.
+// bomArchive is a zero-copy reader over an Apple BOMStore (Assets.car).
+// It resolves block indices directly against the backing slice and follows
+// leaf tree.Forward links across all B-Tree leaves with cycle guards.
+type bomArchive struct {
+	data          []byte
+	indexOffset   uint32
+	numBlocks     uint32
+	keyFormatIdx  uint32
+	facetKeysIdx  uint32
+	renditionsIdx uint32
+}
+
+func parseBOMArchive(data []byte) (bomArchive, bool) {
+	if len(data) < 512 || string(data[0:8]) != "BOMStore" {
+		return bomArchive{}, false
+	}
+	indexOffset := binary.BigEndian.Uint32(data[16:20])
+	varsOffset := binary.BigEndian.Uint32(data[24:28])
+	if uint64(indexOffset)+4 > uint64(len(data)) || uint64(varsOffset)+4 > uint64(len(data)) {
+		return bomArchive{}, false
+	}
+	numBlocks := binary.BigEndian.Uint32(data[indexOffset : indexOffset+4])
+	if numBlocks == 0 || uint64(indexOffset)+4+uint64(numBlocks)*8 > uint64(len(data)) {
+		return bomArchive{}, false
+	}
+	// Block 0 must be null (address=0, length=0).
+	if binary.BigEndian.Uint32(data[indexOffset+4:indexOffset+8]) != 0 ||
+		binary.BigEndian.Uint32(data[indexOffset+8:indexOffset+12]) != 0 {
+		return bomArchive{}, false
+	}
+
+	arc := bomArchive{
+		data:        data,
+		indexOffset: indexOffset,
+		numBlocks:   numBlocks,
+	}
+
+	varsCount := binary.BigEndian.Uint32(data[varsOffset : varsOffset+4])
+	pos := int(varsOffset) + 4
+	for i := uint32(0); i < varsCount; i++ {
+		if pos+5 > len(data) {
+			return bomArchive{}, false
+		}
+		blkIdx := binary.BigEndian.Uint32(data[pos : pos+4])
+		nameLen := int(data[pos+4])
+		pos += 5
+		if pos+nameLen > len(data) {
+			return bomArchive{}, false
+		}
+		switch string(data[pos : pos+nameLen]) {
+		case "KEYFORMAT":
+			arc.keyFormatIdx = blkIdx
+		case "FACETKEYS":
+			arc.facetKeysIdx = blkIdx
+		case "RENDITIONS":
+			arc.renditionsIdx = blkIdx
+		}
+		pos += nameLen
+	}
+	return arc, true
+}
+
+func (b *bomArchive) block(index uint32) ([]byte, bool) {
+	if index >= b.numBlocks {
+		return nil, false
+	}
+	off := int(b.indexOffset) + 4 + int(index)*8
+	addr := binary.BigEndian.Uint32(b.data[off : off+4])
+	length := binary.BigEndian.Uint32(b.data[off+4 : off+8])
+	if uint64(addr)+uint64(length) > uint64(len(b.data)) {
+		return nil, false
+	}
+	return b.data[addr : addr+length], true
+}
+
+func (b *bomArchive) walkTree(treeIdx uint32, fn func(key, val []byte) bool) bool {
+	entry, ok := b.block(treeIdx)
+	if !ok || len(entry) < 21 || string(entry[0:4]) != "tree" {
+		return false
+	}
+	nodeIdx := binary.BigEndian.Uint32(entry[8:12])
+
+	// Descend internal branch nodes to the leftmost leaf with cycle guard.
+	const maxTreeDepth = 64
+	var visitedBranch [maxTreeDepth]uint32
+	depth := 0
+	for {
+		node, ok := b.block(nodeIdx)
+		if !ok || len(node) < 12 {
+			return false
+		}
+		isLeaf := binary.BigEndian.Uint16(node[0:2])
+		count := int(binary.BigEndian.Uint16(node[2:4]))
+		if isLeaf != 0 {
+			break
+		}
+		if count == 0 || len(node) < 20 || depth >= maxTreeDepth {
+			return false
+		}
+		for i := 0; i < depth; i++ {
+			if visitedBranch[i] == nodeIdx {
+				return false
+			}
+		}
+		visitedBranch[depth] = nodeIdx
+		depth++
+		nodeIdx = binary.BigEndian.Uint32(node[12:16])
+	}
+
+	// Follow tree.Forward across all leaves with cycle guard.
+	var smallVisited [32]uint32
+	smallLen := 0
+	var largeVisited map[uint32]struct{}
+	maxLeaves := int(b.numBlocks)
+	for steps := 0; nodeIdx != 0 && steps < maxLeaves; steps++ {
+		if largeVisited != nil {
+			if _, seen := largeVisited[nodeIdx]; seen {
+				break
+			}
+			largeVisited[nodeIdx] = struct{}{}
+		} else {
+			dup := false
+			for i := 0; i < smallLen; i++ {
+				if smallVisited[i] == nodeIdx {
+					dup = true
+					break
+				}
+			}
+			if dup {
+				break
+			}
+			if smallLen < len(smallVisited) {
+				smallVisited[smallLen] = nodeIdx
+				smallLen++
+			} else {
+				largeVisited = make(map[uint32]struct{}, 64)
+				for _, id := range smallVisited {
+					largeVisited[id] = struct{}{}
+				}
+				largeVisited[nodeIdx] = struct{}{}
+			}
+		}
+
+		node, ok := b.block(nodeIdx)
+		if !ok || len(node) < 12 {
+			break
+		}
+		isLeaf := binary.BigEndian.Uint16(node[0:2])
+		count := int(binary.BigEndian.Uint16(node[2:4]))
+		forward := binary.BigEndian.Uint32(node[4:8])
+		if isLeaf == 0 || 12+count*8 > len(node) {
+			break
+		}
+		for i := 0; i < count; i++ {
+			off := 12 + i*8
+			valIdx := binary.BigEndian.Uint32(node[off : off+4])
+			keyIdx := binary.BigEndian.Uint32(node[off+4 : off+8])
+			kBytes, okK := b.block(keyIdx)
+			vBytes, okV := b.block(valIdx)
+			if !okK || !okV {
+				continue
+			}
+			if !fn(kBytes, vBytes) {
+				return true
+			}
+		}
+		nodeIdx = forward
+	}
+	return true
+}
+
+func matchASCIIStem(rawName []byte, candidates []string) bool {
+	// Trim trailing NULs without allocating.
+	end := len(rawName)
+	for end > 0 && rawName[end-1] == 0 {
+		end--
+	}
+	rawName = rawName[:end]
+	// Strip extension (last '.' after any '/').
+	for i := len(rawName) - 1; i >= 0; i-- {
+		if rawName[i] == '/' || rawName[i] == '\\' {
+			break
+		}
+		if rawName[i] == '.' {
+			rawName = rawName[:i]
+			break
+		}
+	}
+	if len(rawName) == 0 {
+		return false
+	}
+	for _, c := range candidates {
+		if len(c) != len(rawName) {
+			continue
+		}
+		eq := true
+		for i := 0; i < len(rawName); i++ {
+			a, b := rawName[i], c[i]
+			if a >= 'A' && a <= 'Z' {
+				a += 'a' - 'A'
+			}
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if a != b {
+				eq = false
+				break
+			}
+		}
+		if eq {
+			return true
+		}
+	}
+	return false
+}
+
+// decodeAssetsCarHighResIcon parses Assets.car RENDITIONS directly with a
+// zero-copy BOM/B-Tree scanner (following tree.Forward across all leaves),
+// peeking only the 184-byte CSI header during the scan and running CELM/LZFSE
+// decoding once on only the winning highest-resolution rendition.
 func decodeAssetsCarHighResIcon(data []byte, candidateNames []string) image.Image {
-	bp := bom.New(bytes.NewReader(data))
-	if err := bp.Parse(); err != nil {
+	arc, ok := parseBOMArchive(data)
+	if !ok || arc.keyFormatIdx == 0 || arc.facetKeysIdx == 0 || arc.renditionsIdx == 0 {
 		return nil
 	}
-	ac := asset.New(bp)
-	facetKeys, err := ac.FacetKeys()
-	if err != nil {
+	kf, ok := arc.block(arc.keyFormatIdx)
+	if !ok || len(kf) < 12 {
 		return nil
 	}
-	kf, err := ac.KeyFormat()
-	if err != nil {
+	tokenCount := int(binary.LittleEndian.Uint32(kf[8:12]))
+	if tokenCount < 0 || 12+tokenCount*4 > len(kf) {
 		return nil
 	}
-	const attrIdentifier = asset.RenditionAttributeType(17)
-	wantIDs := map[uint16]struct{}{}
-	wantNames := map[string]struct{}{}
-	for _, name := range candidateNames {
-		wantNames[strings.ToLower(name)] = struct{}{}
-		if attrs, ok := facetKeys[name]; ok {
-			if id, ok := attrs[attrIdentifier]; ok {
-				wantIDs[uint16(id)] = struct{}{}
-			}
+	const attrIdentifier = uint32(17)
+	identIdx := -1
+	for i := 0; i < tokenCount; i++ {
+		if binary.LittleEndian.Uint32(kf[12+i*4:16+i*4]) == attrIdentifier {
+			identIdx = i
+			break
 		}
 	}
 
-	var bestImg image.Image
-	bestArea := 0
-	_ = bp.ReadTree("RENDITIONS", func(k io.Reader, d io.Reader) error {
-		var ident uint16
-		for _, tok := range kf.RenditionKeyTokens {
-			var v uint16
-			if binary.Read(k, binary.LittleEndian, &v) != nil {
-				return nil
-			}
-			if tok == attrIdentifier {
-				ident = v
+	var wantIDsBuf [8]uint16
+	wantIDs := wantIDsBuf[:0]
+	addWantID := func(id uint16) {
+		for _, v := range wantIDs {
+			if v == id {
+				return
 			}
 		}
-		all, err := io.ReadAll(io.LimitReader(d, 32<<20))
-		if err != nil || len(all) < 184 || string(all[0:4]) != "ISTC" {
-			return nil
+		wantIDs = append(wantIDs, id)
+	}
+	hasWantID := func(id uint16) bool {
+		for _, v := range wantIDs {
+			if v == id {
+				return true
+			}
 		}
-		if string(all[24:28]) != "BGRA" {
-			return nil
+		return false
+	}
+
+	arc.walkTree(arc.facetKeysIdx, func(k, v []byte) bool {
+		matched := false
+		for _, name := range candidateNames {
+			if len(k) == len(name) && string(k) == name {
+				matched = true
+				break
+			}
 		}
-		w := int(binary.LittleEndian.Uint32(all[12:16]))
-		h := int(binary.LittleEndian.Uint32(all[16:20]))
-		if w <= 0 || h <= 0 || w > maxIconDim || h > maxIconDim || w != h || w*h <= bestArea {
-			return nil
+		if !matched || len(v) < 6 {
+			return true
 		}
-		rendName := strings.TrimRight(string(all[40:168]), "\x00")
-		rendStem := strings.ToLower(strings.TrimSuffix(rendName, filepath.Ext(rendName)))
-		_, idMatch := wantIDs[ident]
-		_, nameMatch := wantNames[rendStem]
-		if !idMatch && !nameMatch {
-			return nil
+		numAttrs := int(binary.LittleEndian.Uint16(v[4:6]))
+		if 6+numAttrs*4 > len(v) {
+			return true
 		}
-		tvlLen := int(binary.LittleEndian.Uint32(all[168:172]))
+		for i := 0; i < numAttrs; i++ {
+			off := 6 + i*4
+			if binary.LittleEndian.Uint16(v[off:off+2]) == uint16(attrIdentifier) {
+				addWantID(binary.LittleEndian.Uint16(v[off+2 : off+4]))
+			}
+		}
+		return true
+	})
+
+	type carIconCand struct {
+		val    []byte
+		w, h   int
+		area   int
+		square bool
+		isBGRA bool
+	}
+	var candsBuf [16]carIconCand
+	cands := candsBuf[:0]
+
+	arc.walkTree(arc.renditionsIdx, func(k, v []byte) bool {
+		if len(k) < tokenCount*2 || len(v) < 184 || string(v[0:4]) != "ISTC" {
+			return true
+		}
+		pixFmt := string(v[24:28])
+		isBGRA := pixFmt == "BGRA"
+		if !isBGRA && pixFmt != " 8AG" {
+			return true
+		}
+		w := int(binary.LittleEndian.Uint32(v[12:16]))
+		h := int(binary.LittleEndian.Uint32(v[16:20]))
+		if w <= 0 || h <= 0 || w > maxIconDim || h > maxIconDim {
+			return true
+		}
+		idMatch := false
+		if identIdx >= 0 {
+			ident := binary.LittleEndian.Uint16(k[identIdx*2 : identIdx*2+2])
+			idMatch = hasWantID(ident)
+		}
+		if !idMatch && !matchASCIIStem(v[40:168], candidateNames) {
+			return true
+		}
+		square := w == h
+		if !square && !idMatch {
+			return true
+		}
+		tvlLen := int(binary.LittleEndian.Uint32(v[168:172]))
 		celmOff := 184 + tvlLen
-		if celmOff < 184 || celmOff+16 > len(all) || string(all[celmOff:celmOff+4]) != "MLEC" {
-			return nil
+		if celmOff < 184 || celmOff+16 > len(v) || string(v[celmOff:celmOff+4]) != "MLEC" {
+			return true
 		}
-		ver := binary.LittleEndian.Uint32(all[celmOff+4 : celmOff+8])
-		comp := binary.LittleEndian.Uint32(all[celmOff+8 : celmOff+12])
-		rawLen := binary.LittleEndian.Uint32(all[celmOff+12 : celmOff+16])
-		payload := all[celmOff+16:]
+		ver := binary.LittleEndian.Uint32(v[celmOff+4 : celmOff+8])
+		comp := binary.LittleEndian.Uint32(v[celmOff+8 : celmOff+12])
+		if ver > 3 || (comp != 0 && comp != 2 && comp != 4) {
+			return true
+		}
+		cands = append(cands, carIconCand{
+			val:    v,
+			w:      w,
+			h:      h,
+			area:   w * h,
+			square: square,
+			isBGRA: isBGRA,
+		})
+		return true
+	})
 
-		pix := decodeCELMPixels(ver, comp, rawLen, payload, w, h)
-		if len(pix) < w*h*4 {
+	if len(cands) == 0 {
+		return nil
+	}
+	slices.SortStableFunc(cands, func(a, b carIconCand) int {
+		if a.square != b.square {
+			if a.square {
+				return -1
+			}
+			return 1
+		}
+		if a.isBGRA != b.isBGRA {
+			if a.isBGRA {
+				return -1
+			}
+			return 1
+		}
+		return b.area - a.area
+	})
+	for _, c := range cands {
+		if img := decodeAssetsCarRendition(c.val, c.w, c.h, c.isBGRA); img != nil {
+			return img
+		}
+	}
+	return nil
+}
+
+func decodeAssetsCarRendition(all []byte, w, h int, isBGRA bool) image.Image {
+	tvlLen := int(binary.LittleEndian.Uint32(all[168:172]))
+	celmOff := 184 + tvlLen
+	if celmOff < 184 || celmOff+16 > len(all) || string(all[celmOff:celmOff+4]) != "MLEC" {
+		return nil
+	}
+	ver := binary.LittleEndian.Uint32(all[celmOff+4 : celmOff+8])
+	comp := binary.LittleEndian.Uint32(all[celmOff+8 : celmOff+12])
+	rawLen := binary.LittleEndian.Uint32(all[celmOff+12 : celmOff+16])
+	payload := all[celmOff+16:]
+
+	pix := decodeCELMPixels(ver, comp, rawLen, payload, w, h)
+	opaque := (binary.LittleEndian.Uint32(all[8:12]) & (1 << 3)) != 0
+	if !isBGRA {
+		if len(pix) < w*h*2 {
 			return nil
 		}
-		stride := w * 4
-		if extra := len(pix) - w*h*4; extra > 0 && extra%h == 0 && (extra/h)%4 == 0 {
-			stride = w*4 + extra/h
+		stride := w * 2
+		if extra := len(pix) - w*h*2; extra > 0 && extra%h == 0 && (extra/h)%2 == 0 {
+			stride = w*2 + extra/h
 		}
-		opaque := (binary.LittleEndian.Uint32(all[8:12]) & (1 << 3)) != 0
 		img := image.NewNRGBA(image.Rect(0, 0, w, h))
 		for y := 0; y < h; y++ {
-			srcRow := pix[y*stride : y*stride+w*4]
+			srcRow := pix[y*stride : y*stride+w*2]
 			dstRow := img.Pix[y*img.Stride : y*img.Stride+w*4]
-			for x := 0; x < w*4; x += 4 {
-				b, g, r, a := srcRow[x], srcRow[x+1], srcRow[x+2], srcRow[x+3]
+			for sx, dx := 0, 0; sx < w*2; sx, dx = sx+2, dx+4 {
+				g, a := srcRow[sx], srcRow[sx+1]
 				if opaque {
 					a = 255
 				} else if a > 0 && a < 255 {
-					r = uint8(min(255, int(r)*255/int(a)))
 					g = uint8(min(255, int(g)*255/int(a)))
-					b = uint8(min(255, int(b)*255/int(a)))
 				}
-				dstRow[x], dstRow[x+1], dstRow[x+2], dstRow[x+3] = r, g, b, a
+				dstRow[dx], dstRow[dx+1], dstRow[dx+2], dstRow[dx+3] = g, g, g, a
 			}
 		}
-		bestImg, bestArea = img, w*h
+		return img
+	}
+
+	if len(pix) < w*h*4 {
 		return nil
-	})
-	return bestImg
+	}
+	stride := w * 4
+	if extra := len(pix) - w*h*4; extra > 0 && extra%h == 0 && (extra/h)%4 == 0 {
+		stride = w*4 + extra/h
+	}
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		srcRow := pix[y*stride : y*stride+w*4]
+		dstRow := img.Pix[y*img.Stride : y*img.Stride+w*4]
+		for x := 0; x < w*4; x += 4 {
+			b, g, r, a := srcRow[x], srcRow[x+1], srcRow[x+2], srcRow[x+3]
+			if opaque {
+				a = 255
+			} else if a > 0 && a < 255 {
+				r = uint8(min(255, int(r)*255/int(a)))
+				g = uint8(min(255, int(g)*255/int(a)))
+				b = uint8(min(255, int(b)*255/int(a)))
+			}
+			dstRow[x], dstRow[x+1], dstRow[x+2], dstRow[x+3] = r, g, b, a
+		}
+	}
+	return img
 }
 
-func decodeCELMChunk(comp uint32, src []byte) ([]byte, bool) {
+func appendCELMChunk(dst *bytes.Buffer, comp uint32, src []byte, maxBytes int64) bool {
 	switch comp {
 	case 0: // uncompressed
-		return src, true
+		if int64(dst.Len())+int64(len(src)) > maxBytes {
+			return false
+		}
+		dst.Write(src)
+		return true
 	case 2: // gzip
 		zr, err := gzip.NewReader(bytes.NewReader(src))
 		if err != nil {
-			return nil, false
+			return false
 		}
 		defer zr.Close()
-		out, err := io.ReadAll(io.LimitReader(zr, 32<<20))
-		return out, err == nil
+		remain := maxBytes - int64(dst.Len())
+		n, err := io.Copy(dst, io.LimitReader(zr, remain+1))
+		return err == nil && n <= remain
 	case 4: // lzfse
 		out := lzfse.DecodeBuffer(src)
-		return out, len(out) > 0
+		if len(out) == 0 || int64(dst.Len())+int64(len(out)) > maxBytes {
+			return false
+		}
+		dst.Write(out)
+		return true
 	default:
-		return nil, false
+		return false
 	}
 }
 
@@ -923,11 +1464,22 @@ func decodeCELMPixels(ver, comp, rawLen uint32, payload []byte, w, h int) []byte
 		if int(rawLen) <= 0 || int(rawLen) > len(payload) {
 			return nil
 		}
-		out, ok := decodeCELMChunk(comp, payload[:rawLen])
-		if !ok {
+		if comp == 0 {
+			return payload[:rawLen]
+		}
+		if comp == 4 {
+			out := lzfse.DecodeBuffer(payload[:rawLen])
+			if len(out) == 0 {
+				return nil
+			}
+			return out
+		}
+		var out bytes.Buffer
+		out.Grow(w * h * 4)
+		if !appendCELMChunk(&out, comp, payload[:rawLen], maxRaw) {
 			return nil
 		}
-		return out
+		return out.Bytes()
 	case 1, 3:
 		if rawLen == 0 || rawLen > uint32(h) {
 			return nil
@@ -944,11 +1496,9 @@ func decodeCELMPixels(ver, comp, rawLen uint32, payload []byte, w, h int) []byte
 			if chunkLen <= 0 || off+chunkLen > len(payload) {
 				return nil
 			}
-			dec, ok := decodeCELMChunk(comp, payload[off:off+chunkLen])
-			if !ok || out.Len()+len(dec) > maxRaw {
+			if !appendCELMChunk(&out, comp, payload[off:off+chunkLen], maxRaw) {
 				return nil
 			}
-			out.Write(dec)
 			off += chunkLen
 		}
 		return out.Bytes()
@@ -978,7 +1528,7 @@ func imageToBase64(b []byte) string {
 	if err != nil {
 		return ""
 	}
-	if format == "png" {
+	if format == "png" && cfg.Width <= maxProductIconDim && cfg.Height <= maxProductIconDim {
 		return "data:image/png;base64," + base64.StdEncoding.EncodeToString(b)
 	}
 	return encodePNGDataURL(img)
@@ -991,11 +1541,208 @@ func isCgBI(b []byte) bool {
 	return len(b) > 16 && string(b[:8]) == pngSignature && string(b[12:16]) == "CgBI"
 }
 
-// decodeCgBI decodes an Xcode-optimized PNG: image data compressed as raw
-// deflate without a zlib header, and pixels stored as premultiplied BGRA. It
-// rewrites the file as a standard PNG, decodes it, and swaps the channels back.
+// sliceChunksReader implements io.Reader and io.ByteReader over a slice of
+// byte slices without concatenating them or causing flate.NewReader to
+// allocate a bufio.Reader wrapper.
+type sliceChunksReader struct {
+	chunks [][]byte
+	idx    int
+	off    int
+}
+
+func (r *sliceChunksReader) Read(p []byte) (int, error) {
+	for r.idx < len(r.chunks) {
+		c := r.chunks[r.idx]
+		if r.off >= len(c) {
+			r.idx++
+			r.off = 0
+			continue
+		}
+		n := copy(p, c[r.off:])
+		r.off += n
+		return n, nil
+	}
+	return 0, io.EOF
+}
+
+func (r *sliceChunksReader) ReadByte() (byte, error) {
+	for r.idx < len(r.chunks) {
+		c := r.chunks[r.idx]
+		if r.off >= len(c) {
+			r.idx++
+			r.off = 0
+			continue
+		}
+		b := c[r.off]
+		r.off++
+		return b, nil
+	}
+	return 0, io.EOF
+}
+
+func paethPredictor(a, b, c uint8) uint8 {
+	pc := int(c)
+	pa := int(b) - pc
+	pb := int(a) - pc
+	p := pa + pb
+	if p < 0 {
+		p = -p
+	}
+	if pa < 0 {
+		pa = -pa
+	}
+	if pb < 0 {
+		pb = -pb
+	}
+	if pa <= pb && pa <= p {
+		return a
+	}
+	if pb <= p {
+		return b
+	}
+	return c
+}
+
+// decodeCgBI decodes an Xcode-optimized PNG: raw deflate IDAT without a zlib
+// header, with pixels stored as premultiplied BGRA (color type 6) or opaque
+// BGR (color type 2). Standard 8-bit non-interlaced RGBA/RGB images are
+// inflated, unfiltered, and channel-swapped directly in a single streaming
+// pass; exotic bit depths, color types, or interlaced PNGs fall back to
+// png.Decode with zlib.NoCompression.
 func decodeCgBI(b []byte) image.Image {
-	var out, idat bytes.Buffer
+	if len(b) <= len(pngSignature) || string(b[:8]) != pngSignature {
+		return nil
+	}
+	var ihdr []byte
+	var w, h int
+	var hasTRNS bool
+	var idatBuf [8][]byte
+	idatChunks := idatBuf[:0]
+
+	for p := len(pngSignature); p+12 <= len(b); {
+		n := int(binary.BigEndian.Uint32(b[p:]))
+		if n < 0 || n > len(b)-p-12 {
+			return nil
+		}
+		typ, data := string(b[p+4:p+8]), b[p+8:p+8+n]
+		p += 12 + n
+		switch typ {
+		case "CgBI":
+		case "IHDR":
+			if n < 13 {
+				return nil
+			}
+			w = int(binary.BigEndian.Uint32(data[0:4]))
+			h = int(binary.BigEndian.Uint32(data[4:8]))
+			if w <= 0 || h <= 0 || w > maxIconDim || h > maxIconDim {
+				return nil
+			}
+			ihdr = data
+		case "tRNS":
+			hasTRNS = true
+		case "IDAT":
+			idatChunks = append(idatChunks, data)
+		case "IEND":
+			if len(ihdr) < 13 || len(idatChunks) == 0 {
+				return nil
+			}
+			bitDepth, colorType, compMethod, filterMethod, interlace := ihdr[8], ihdr[9], ihdr[10], ihdr[11], ihdr[12]
+			if bitDepth == 8 && (colorType == 6 || colorType == 2) && compMethod == 0 && filterMethod == 0 && interlace == 0 && !hasTRNS {
+				return decodeCgBIDirect(w, h, colorType, idatChunks)
+			}
+			return decodeCgBIFallback(b, w, h, idatChunks)
+		}
+	}
+	return nil
+}
+
+func decodeCgBIDirect(w, h int, colorType byte, idatChunks [][]byte) image.Image {
+	bpp := 4
+	if colorType == 2 {
+		bpp = 3
+	}
+	rowLen := w * bpp
+
+	var src io.Reader
+	if len(idatChunks) == 1 {
+		src = bytes.NewReader(idatChunks[0])
+	} else {
+		src = &sliceChunksReader{chunks: idatChunks}
+	}
+	fr := flate.NewReader(src)
+	defer fr.Close()
+
+	rgba := image.NewRGBA(image.Rect(0, 0, w, h))
+	prevBuf := make([]byte, 1+rowLen)
+	curBuf := make([]byte, 1+rowLen)
+
+	for y := 0; y < h; y++ {
+		if _, err := io.ReadFull(fr, curBuf); err != nil {
+			return nil
+		}
+		filter := curBuf[0]
+		row := curBuf[1 : 1+rowLen]
+		prev := prevBuf[1 : 1+rowLen]
+		_ = row[rowLen-1]
+		_ = prev[rowLen-1]
+
+		switch filter {
+		case 0: // None
+		case 1: // Sub
+			for i := bpp; i < rowLen; i++ {
+				row[i] += row[i-bpp]
+			}
+		case 2: // Up
+			for i := 0; i < rowLen; i++ {
+				row[i] += prev[i]
+			}
+		case 3: // Average
+			for i := 0; i < bpp; i++ {
+				row[i] += prev[i] >> 1
+			}
+			for i := bpp; i < rowLen; i++ {
+				row[i] += uint8((int(row[i-bpp]) + int(prev[i])) >> 1)
+			}
+		case 4: // Paeth
+			for i := 0; i < bpp; i++ {
+				row[i] += prev[i]
+			}
+			for i := bpp; i < rowLen; i++ {
+				row[i] += paethPredictor(row[i-bpp], prev[i], prev[i-bpp])
+			}
+		default:
+			return nil
+		}
+
+		dst := rgba.Pix[y*rgba.Stride : y*rgba.Stride+w*4]
+		_ = dst[w*4-1]
+		if colorType == 6 {
+			for i := 0; i < rowLen; i += 4 {
+				dst[i] = row[i+2]
+				dst[i+1] = row[i+1]
+				dst[i+2] = row[i]
+				dst[i+3] = row[i+3]
+			}
+		} else {
+			for sx, dx := 0, 0; sx < rowLen; sx, dx = sx+3, dx+4 {
+				dst[dx] = row[sx+2]
+				dst[dx+1] = row[sx+1]
+				dst[dx+2] = row[sx]
+				dst[dx+3] = 255
+			}
+		}
+		prevBuf, curBuf = curBuf, prevBuf
+	}
+
+	var extra [1]byte
+	if _, err := fr.Read(extra[:]); err != nil && err != io.EOF {
+		return nil
+	}
+	return rgba
+}
+
+func decodeCgBIFallback(b []byte, w, h int, idatChunks [][]byte) image.Image {
+	var out bytes.Buffer
 	out.WriteString(pngSignature)
 	chunk := func(typ string, data []byte) {
 		var hdr [8]byte
@@ -1008,7 +1755,7 @@ func decodeCgBI(b []byte) image.Image {
 		crc.Write(data)
 		out.Write(binary.BigEndian.AppendUint32(nil, crc.Sum32()))
 	}
-	limit := int64(0)
+	limit := (int64(w)*8 + 1) * int64(h)
 	for p := len(pngSignature); p+12 <= len(b); {
 		n := int(binary.BigEndian.Uint32(b[p:]))
 		if n < 0 || n > len(b)-p-12 {
@@ -1017,26 +1764,25 @@ func decodeCgBI(b []byte) image.Image {
 		typ, data := string(b[p+4:p+8]), b[p+8:p+8+n]
 		p += 12 + n
 		switch typ {
-		case "CgBI":
-		case "IHDR":
-			if n < 8 {
-				return nil
-			}
-			w, h := int64(binary.BigEndian.Uint32(data)), int64(binary.BigEndian.Uint32(data[4:]))
-			if w <= 0 || h <= 0 || w > maxIconDim || h > maxIconDim {
-				return nil
-			}
-			limit = (w*8 + 1) * h
-			chunk(typ, data)
-		case "IDAT":
-			idat.Write(data)
+		case "CgBI", "IDAT":
 		case "IEND":
-			raw, err := io.ReadAll(io.LimitReader(flate.NewReader(&idat), limit+1))
+			var src io.Reader
+			if len(idatChunks) == 1 {
+				src = bytes.NewReader(idatChunks[0])
+			} else {
+				src = &sliceChunksReader{chunks: idatChunks}
+			}
+			fr := flate.NewReader(src)
+			raw, err := io.ReadAll(io.LimitReader(fr, limit+1))
+			_ = fr.Close()
 			if err != nil || int64(len(raw)) > limit {
 				return nil
 			}
 			var z bytes.Buffer
-			zw := zlib.NewWriter(&z)
+			zw, err := zlib.NewWriterLevel(&z, zlib.NoCompression)
+			if err != nil {
+				return nil
+			}
 			if _, err := zw.Write(raw); err != nil || zw.Close() != nil {
 				return nil
 			}
@@ -1047,13 +1793,13 @@ func decodeCgBI(b []byte) image.Image {
 				return nil
 			}
 			switch m := img.(type) {
-			case *image.NRGBA: // premultiplied BGRA, so the result is an RGBA
+			case *image.NRGBA:
 				rgba := image.NewRGBA(m.Rect)
 				for i := 0; i+3 < len(m.Pix); i += 4 {
 					rgba.Pix[i], rgba.Pix[i+1], rgba.Pix[i+2], rgba.Pix[i+3] = m.Pix[i+2], m.Pix[i+1], m.Pix[i], m.Pix[i+3]
 				}
 				return rgba
-			case *image.RGBA: // opaque BGR
+			case *image.RGBA:
 				for i := 0; i+3 < len(m.Pix); i += 4 {
 					m.Pix[i], m.Pix[i+2] = m.Pix[i+2], m.Pix[i]
 				}

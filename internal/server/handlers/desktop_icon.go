@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"hash/crc32"
 	"image/png"
 	"io"
 	"os/exec"
@@ -35,8 +36,7 @@ func desktopPackageIcon(ctx context.Context, filename, ext string) []byte {
 	}
 }
 
-func dmgIcon(ctx context.Context, filename string) []byte {
-	listing := desktopIconCommand(ctx, nil, 4<<20, "7zz", "l", "-slt", "-ba", "-sccUTF-8", "-sns-", "--", filename)
+func parseDMGInfoPlists(listing []byte) []string {
 	var plists []string
 	for line := range strings.SplitSeq(string(listing), "\n") {
 		if m, ok := strings.CutPrefix(strings.TrimSuffix(line, "\r"), "Path = "); ok && strings.HasSuffix(strings.ToLower(m), ".app/contents/info.plist") {
@@ -44,6 +44,18 @@ func dmgIcon(ctx context.Context, filename string) []byte {
 		}
 	}
 	slices.SortStableFunc(plists, func(a, b string) int { return strings.Count(a, "/") - strings.Count(b, "/") })
+	return plists
+}
+
+func dmgIcon(ctx context.Context, filename string) []byte {
+	// Filter to Info.plist entries first so large Electron/macOS DMGs with
+	// thousands of files do not blow past the 4MB listing cap.
+	listing := desktopIconCommand(ctx, nil, 4<<20, "7zz", "l", "-slt", "-ba", "-sccUTF-8", "-sns-", "-i!*.app/Contents/Info.plist", "--", filename)
+	plists := parseDMGInfoPlists(listing)
+	if len(plists) == 0 {
+		listing = desktopIconCommand(ctx, nil, 4<<20, "7zz", "l", "-slt", "-ba", "-sccUTF-8", "-sns-", "--", filename)
+		plists = parseDMGInfoPlists(listing)
+	}
 	for _, member := range plists[:min(len(plists), 4)] {
 		var info struct {
 			IconFile string `plist:"CFBundleIconFile"`
@@ -81,22 +93,51 @@ func icnsPNG(data []byte) []byte {
 	if len(data) < 8 || string(data[:4]) != "icns" || int(binary.BigEndian.Uint32(data[4:8])) != len(data) {
 		return nil
 	}
-	var bestCand []byte
-	bestPixels := 0
+	type icnsFrame struct {
+		data   []byte
+		pixels int
+		fits   bool // w >= maxProductIconDim && h >= maxProductIconDim
+	}
+	var framesBuf [12]icnsFrame
+	frames := framesBuf[:0]
 	for data = data[8:]; len(data) >= 8; {
 		size := int(binary.BigEndian.Uint32(data[4:8]))
 		if size < 8 || size > len(data) {
 			return nil
 		}
-		if px := iconPNGPixels(data[8:size]); px > bestPixels {
-			bestCand, bestPixels = data[8:size], px
+		chunk := data[8:size]
+		if w, h, ok := iconPNGDims(chunk); ok {
+			frames = append(frames, icnsFrame{
+				data:   chunk,
+				pixels: w * h,
+				fits:   w >= maxProductIconDim && h >= maxProductIconDim,
+			})
 		}
 		data = data[size:]
 	}
-	if bestCand == nil {
+	if len(frames) == 0 {
 		return nil
 	}
-	return normalizeIconPNG(bestCand)
+	// Prefer the smallest PNG frame >= 256px (e.g. native ic08 256x256) to
+	// avoid decoding/re-encoding 1024px ic10; fall back to largest if all < 256px.
+	slices.SortStableFunc(frames, func(a, b icnsFrame) int {
+		if a.fits != b.fits {
+			if a.fits {
+				return -1
+			}
+			return 1
+		}
+		if a.fits {
+			return a.pixels - b.pixels
+		}
+		return b.pixels - a.pixels
+	})
+	for _, fr := range frames {
+		if res := normalizeIconPNG(fr.data); res != nil {
+			return res
+		}
+	}
+	return nil
 }
 
 func exeIcon(ctx context.Context, filename string) []byte {
@@ -148,24 +189,68 @@ func exeIcon(ctx context.Context, filename string) []byte {
 	return nil
 }
 
-func iconPNGPixels(data []byte) int {
+func iconPNGDims(data []byte) (int, int, bool) {
+	if len(data) < 24 || string(data[:8]) != pngSignature {
+		return 0, 0, false
+	}
 	cfg, err := png.DecodeConfig(bytes.NewReader(data))
 	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > 1024 || cfg.Height > 1024 {
-		return 0
+		return 0, 0, false
 	}
-	return cfg.Width * cfg.Height
+	return cfg.Width, cfg.Height, true
+}
+
+func isValidPNGChunks(data []byte) bool {
+	if len(data) < 33 || string(data[:8]) != pngSignature {
+		return false
+	}
+	var seenIHDR, seenIDAT, seenIEND bool
+	for p := 8; p+12 <= len(data); {
+		n := int(binary.BigEndian.Uint32(data[p : p+4]))
+		if n < 0 || n > len(data)-p-12 {
+			return false
+		}
+		typ := string(data[p+4 : p+8])
+		wantCRC := binary.BigEndian.Uint32(data[p+8+n : p+12+n])
+		if crc32.ChecksumIEEE(data[p+4:p+8+n]) != wantCRC {
+			return false
+		}
+		switch typ {
+		case "IHDR":
+			seenIHDR = true
+		case "IDAT":
+			seenIDAT = true
+		case "IEND":
+			seenIEND = true
+			return seenIHDR && seenIDAT
+		}
+		p += 12 + n
+	}
+	return seenIHDR && seenIDAT && seenIEND
 }
 
 func normalizeIconPNG(data []byte) []byte {
-	if iconPNGPixels(data) == 0 {
+	w, h, ok := iconPNGDims(data)
+	if !ok {
 		return nil
+	}
+	// Already <= 256px PNG: verify chunk framing & CRCs in ~10us and avoid
+	// decoding pixels twice (writeProductIcon's normalizeRasterIconPNG still
+	// performs full pixel decode validation before storing).
+	if w <= maxProductIconDim && h <= maxProductIconDim {
+		if !isValidPNGChunks(data) {
+			return nil
+		}
+		return bytes.Clone(data)
 	}
 	img, err := png.Decode(bytes.NewReader(data))
 	if err != nil {
 		return nil
 	}
+	img, _, _, _ = downscaleImageToFit(img, maxProductIconDim)
 	var out bytes.Buffer
-	if png.Encode(&out, img) != nil {
+	enc := png.Encoder{CompressionLevel: png.DefaultCompression}
+	if enc.Encode(&out, img) != nil {
 		return nil
 	}
 	return out.Bytes()

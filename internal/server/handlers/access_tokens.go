@@ -1,9 +1,11 @@
 package handlers
 
 import (
+	"database/sql"
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
@@ -13,6 +15,20 @@ import (
 	"github.com/Ahua9527/AOTA/internal/server/middleware"
 	"github.com/Ahua9527/AOTA/internal/store"
 )
+
+func init() {
+	middleware.RegisterDBReadCacheTTLResolver(func(sqlDB *sql.DB) (time.Duration, bool) {
+		v, ok := dbCaches.Load(sqlDB)
+		if !ok {
+			return 0, false
+		}
+		dc := v.(*dbReadCache)
+		dc.mu.RLock()
+		ttl := dc.ttl
+		dc.mu.RUnlock()
+		return ttl, true
+	})
+}
 
 // RequireProductAccess resolves the product behind the :productID, :variantID,
 // or :releaseID route parameter and answers 404 when a personal token has not
@@ -47,13 +63,20 @@ func routeProductID(db *gorm.DB, c *gin.Context) (string, string, error) {
 		err := db.Select("id, product_id").Where("id = ?", id).First(&v).Error
 		return v.ProductID, "variant", err
 	}
-	var r store.Release
-	if err := db.Select("id, variant_id").Where("id = ?", c.Param("releaseID")).First(&r).Error; err != nil {
-		return "", "release", err
+	var row struct {
+		ProductID sql.NullString `gorm:"column:product_id"`
 	}
-	var v store.Variant
-	err := db.Select("id, product_id").Where("id = ?", r.VariantID).First(&v).Error
-	return v.ProductID, "release", err
+	res := db.Raw(
+		"SELECT v.product_id FROM releases r JOIN variants v ON v.id = r.variant_id WHERE r.id = ? LIMIT 1",
+		c.Param("releaseID"),
+	).Scan(&row)
+	if res.Error != nil {
+		return "", "release", res.Error
+	}
+	if res.RowsAffected == 0 {
+		return "", "release", gorm.ErrRecordNotFound
+	}
+	return row.ProductID.String, "release", nil
 }
 
 type accessTokenInput struct {
@@ -89,34 +112,76 @@ func setTokenSecret(t *store.AccessToken, key []byte, secret string) error {
 	return err
 }
 
+const (
+	tokenProductResolveBatch = 40 // 40 * 2 (id IN + slug IN) = 80 params, safe under D1's 100-param limit.
+	tokenProductInsertBatch  = 40 // 40 * 2 (token_id, product_id) = 80 params, safe under D1's 100-param limit.
+)
+
 func tokenProducts(db *gorm.DB, tokenIDs []string) (map[string][]store.Product, error) {
+	out := make(map[string][]store.Product, len(tokenIDs))
+	if len(tokenIDs) == 0 {
+		return out, nil
+	}
 	type row struct {
 		TokenID string
 		store.Product
 	}
-	var rows []row
-	err := db.Table("access_token_products").
-		Select("access_token_products.token_id, products.*").
-		Joins("INNER JOIN products ON products.id = access_token_products.product_id").
-		Where("access_token_products.token_id IN ?", tokenIDs).Order("products.name asc").Scan(&rows).Error
-	out := make(map[string][]store.Product, len(tokenIDs))
-	for _, r := range rows {
-		out[r.TokenID] = append(out[r.TokenID], r.Product)
+	for _, chunk := range chunkStrings(tokenIDs, sqlInChunkSize) {
+		var rows []row
+		if err := db.Table("access_token_products").
+			Select("access_token_products.token_id, products.*").
+			Joins("INNER JOIN products ON products.id = access_token_products.product_id").
+			Where("access_token_products.token_id IN ?", chunk).Order("products.name asc").Scan(&rows).Error; err != nil {
+			return nil, err
+		}
+		for _, r := range rows {
+			out[r.TokenID] = append(out[r.TokenID], r.Product)
+		}
 	}
-	return out, err
+	return out, nil
 }
 
 // resolveTokenProducts maps product IDs or slugs to products, rejecting unknown keys.
 func resolveTokenProducts(db *gorm.DB, keys []string) ([]store.Product, error) {
-	seen := map[string]bool{}
-	products := make([]store.Product, 0, len(keys))
-	for _, key := range keys {
-		p, err := findAdminProduct(db, key)
-		if isMissingRecord(err) {
-			return nil, inputError("product not found: " + strings.TrimSpace(key))
+	if len(keys) == 0 {
+		return []store.Product{}, nil
+	}
+	uniqueKeys := make([]string, 0, len(keys))
+	seenKeys := make(map[string]struct{}, len(keys))
+	for _, raw := range keys {
+		k := strings.TrimSpace(raw)
+		if _, exists := seenKeys[k]; exists {
+			continue
 		}
-		if err != nil {
+		seenKeys[k] = struct{}{}
+		uniqueKeys = append(uniqueKeys, k)
+	}
+
+	byID := make(map[string]store.Product, len(uniqueKeys))
+	bySlug := make(map[string]store.Product, len(uniqueKeys))
+	for _, chunk := range chunkStrings(uniqueKeys, tokenProductResolveBatch) {
+		var batch []store.Product
+		if err := db.Where("id IN ? OR slug IN ?", chunk, chunk).Find(&batch).Error; err != nil {
 			return nil, err
+		}
+		for _, p := range batch {
+			byID[p.ID] = p
+			if p.Slug != "" {
+				bySlug[p.Slug] = p
+			}
+		}
+	}
+
+	seen := make(map[string]bool, len(keys))
+	products := make([]store.Product, 0, len(keys))
+	for _, raw := range keys {
+		k := strings.TrimSpace(raw)
+		p, ok := byID[k]
+		if !ok {
+			p, ok = bySlug[k]
+		}
+		if !ok {
+			return nil, inputError("product not found: " + k)
 		}
 		if !seen[p.ID] {
 			seen[p.ID] = true
@@ -137,16 +202,22 @@ func validTokenName(input *string) (string, error) {
 	return name, nil
 }
 
+func insertTokenProducts(tx *gorm.DB, tokenID string, products []store.Product) error {
+	if len(products) == 0 {
+		return nil
+	}
+	rows := make([]store.AccessTokenProduct, len(products))
+	for i, p := range products {
+		rows[i] = store.AccessTokenProduct{TokenID: tokenID, ProductID: p.ID}
+	}
+	return tx.CreateInBatches(rows, tokenProductInsertBatch).Error
+}
+
 func replaceTokenProducts(tx *gorm.DB, tokenID string, products []store.Product) error {
 	if err := tx.Where("token_id = ?", tokenID).Delete(&store.AccessTokenProduct{}).Error; err != nil {
 		return err
 	}
-	for _, p := range products {
-		if err := tx.Create(&store.AccessTokenProduct{TokenID: tokenID, ProductID: p.ID}).Error; err != nil {
-			return err
-		}
-	}
-	return nil
+	return insertTokenProducts(tx, tokenID, products)
 }
 
 func AdminListAccessTokens(db *gorm.DB) gin.HandlerFunc {
@@ -202,12 +273,14 @@ func AdminCreateAccessToken(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			errJSON(c, http.StatusInternalServerError, "INTERNAL", "could not store the token")
 			return
 		}
-		if err := db.Transaction(func(tx *gorm.DB) error {
+		err = db.Transaction(func(tx *gorm.DB) error {
 			if err := tx.Create(&t).Error; err != nil {
 				return err
 			}
-			return replaceTokenProducts(tx, t.ID, products)
-		}); err != nil {
+			return insertTokenProducts(tx, t.ID, products)
+		})
+		middleware.InvalidateAuthCache(db)
+		if err != nil {
 			errJSON(c, http.StatusInternalServerError, "DB", err.Error())
 			return
 		}
@@ -250,7 +323,7 @@ func AdminUpdateAccessToken(db *gorm.DB) gin.HandlerFunc {
 			}
 			t.Name = name
 		}
-		if err := db.Transaction(func(tx *gorm.DB) error {
+		err := db.Transaction(func(tx *gorm.DB) error {
 			if err := tx.Model(&t).Update("name", t.Name).Error; err != nil {
 				return err
 			}
@@ -258,7 +331,9 @@ func AdminUpdateAccessToken(db *gorm.DB) gin.HandlerFunc {
 				return nil
 			}
 			return replaceTokenProducts(tx, t.ID, products)
-		}); err != nil {
+		})
+		middleware.InvalidateAuthCache(db)
+		if err != nil {
 			errJSON(c, http.StatusInternalServerError, "DB", err.Error())
 			return
 		}
@@ -290,7 +365,9 @@ func AdminRotateAccessToken(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			errJSON(c, http.StatusInternalServerError, "INTERNAL", "could not store the token")
 			return
 		}
-		if err := db.Model(&t).Updates(map[string]any{"token_hash": t.TokenHash, "token_prefix": t.TokenPrefix, "token_ciphertext": t.TokenCiphertext}).Error; err != nil {
+		err := db.Model(&t).Updates(map[string]any{"token_hash": t.TokenHash, "token_prefix": t.TokenPrefix, "token_ciphertext": t.TokenCiphertext}).Error
+		middleware.InvalidateAuthCache(db)
+		if err != nil {
 			errJSON(c, http.StatusInternalServerError, "DB", err.Error())
 			return
 		}
@@ -347,12 +424,14 @@ func AdminDeleteAccessToken(db *gorm.DB) gin.HandlerFunc {
 			}
 			return
 		}
-		if err := db.Transaction(func(tx *gorm.DB) error {
+		err := db.Transaction(func(tx *gorm.DB) error {
 			if err := tx.Where("token_id = ?", t.ID).Delete(&store.AccessTokenProduct{}).Error; err != nil {
 				return err
 			}
 			return tx.Delete(&t).Error
-		}); err != nil {
+		})
+		middleware.InvalidateAuthCache(db)
+		if err != nil {
 			errJSON(c, http.StatusInternalServerError, "DB", err.Error())
 			return
 		}

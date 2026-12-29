@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { GRANT_KEY_CACHE_TTL_MS, clearGrantKeyCache, getOrCreateGrantKey } from '../edge_public.ts'
 import worker from '../index.ts'
 import { createMockEnv } from './mock_env.ts'
 
@@ -191,4 +192,369 @@ test('GET /api/apps/:appID serves public legacy apps and blocks locked legacy ap
   assert.equal(lockResp.status, 403)
   const lockBody = (await lockResp.json()) as { error: { code: string } }
   assert.equal(lockBody.error.code, 'ACCESS_REQUIRED')
+})
+
+test('EXPLAIN QUERY PLAN for /latest and /appcast.xml never uses idx_releases_lan_only', () => {
+  const { db } = createMockEnv()
+  const now = '2026-12-24T08:00:00.000Z'
+  db.db.exec('BEGIN')
+  for (let p = 0; p < 20; p++) {
+    db.db
+      .prepare("INSERT INTO products (id, slug, name, published, created_at, updated_at, access_mode, access_version) VALUES (?, ?, ?, 1, ?, ?, 'public', 0)")
+      .run(`prd_${p}`, `prod-${p}`, `Prod ${p}`, now, now)
+    db.db
+      .prepare("INSERT INTO variants (id, product_id, platform, arch, published, sort_order, created_at, updated_at) VALUES (?, ?, 'macos', 'arm64', 1, 0, ?, ?)")
+      .run(`var_${p}`, `prd_${p}`, now, now)
+    for (let r = 1; r <= 30; r++) {
+      db.db
+        .prepare("INSERT INTO releases (id, app_id, variant_id, version, build, lan_only, created_at) VALUES (?, '', ?, '1.0', ?, 0, ?)")
+        .run(`rel_${p}_${r}`, `var_${p}`, r, now)
+    }
+  }
+  db.db.exec('COMMIT')
+
+  const latestSQL = `WITH top_r AS (
+    SELECT v.arch AS variant_arch,
+           (SELECT r.id FROM releases r WHERE r.variant_id = v.id AND +r.lan_only = 0 ORDER BY r.build DESC, r.created_at DESC LIMIT 1) AS rel_id
+    FROM variants v
+    WHERE v.product_id = (SELECT id FROM products WHERE id = ? OR slug = ? LIMIT 1) AND v.published = 1 AND v.platform = ?
+  )
+  SELECT r.*, tr.variant_arch FROM top_r tr INNER JOIN releases r ON r.id = tr.rel_id ORDER BY r.build DESC, r.created_at DESC LIMIT 1`
+
+  const appcastSQL = `SELECT r.*, v.arch AS _v_arch, v.installer_type AS _v_installer_type
+  FROM variants v INNER JOIN releases r ON r.variant_id = v.id
+  WHERE v.product_id = (SELECT id FROM products WHERE id = ? OR slug = ? LIMIT 1) AND v.platform = 'macos' AND v.published = 1 AND +r.lan_only = 0
+  ORDER BY r.build DESC, r.created_at DESC, r.id DESC LIMIT ?`
+
+  for (const afterAnalyze of [false, true]) {
+    if (afterAnalyze) db.db.exec('ANALYZE')
+    const latestPlan = (db.db.prepare(`EXPLAIN QUERY PLAN ${latestSQL}`).all('prod-5', 'prod-5', 'macos') as Array<{ detail: string }>)
+      .map((x) => x.detail)
+      .join('\n')
+    assert.doesNotMatch(latestPlan, /idx_releases_lan_only/, `latest plan (analyze=${afterAnalyze})`)
+    assert.match(latestPlan, /idx_releases_var_build_created/, `latest plan should use idx_releases_var_build_created`)
+
+    const appcastPlan = (db.db.prepare(`EXPLAIN QUERY PLAN ${appcastSQL}`).all('prod-5', 'prod-5', 20) as Array<{ detail: string }>)
+      .map((x) => x.detail)
+      .join('\n')
+    assert.doesNotMatch(appcastPlan, /idx_releases_lan_only/, `appcast plan (analyze=${afterAnalyze})`)
+  }
+})
+
+test('GET /api/products/:slug with 150 releases stays under D1 100-param limit, computes device_count in SQL, and caches /appcast.xml via caches.default', async () => {
+  const { env, db, ctx, waitAll } = createMockEnv()
+  const now = '2026-12-24T08:00:00.000Z'
+  db.db
+    .prepare("INSERT INTO products (id, slug, name, published, created_at, updated_at, access_mode, access_version) VALUES ('prd_big', 'big-app', 'Big App', 1, ?, ?, 'public', 0)")
+    .run(now, now)
+  db.db
+    .prepare("INSERT INTO variants (id, product_id, platform, identifier, arch, installer_type, published, sort_order, created_at, updated_at) VALUES ('var_ios', 'prd_big', 'ios', 'com.big.ios', 'arm64', 'ipa', 1, 0, ?, ?)")
+    .run(now, now)
+  db.db
+    .prepare("INSERT INTO variants (id, product_id, platform, identifier, arch, installer_type, published, sort_order, created_at, updated_at) VALUES ('var_mac', 'prd_big', 'macos', 'com.big.mac', 'arm64', 'dmg', 1, 1, ?, ?)")
+    .run(now, now)
+  db.db.exec('BEGIN')
+  for (let i = 1; i <= 150; i++) {
+    db.db
+      .prepare("INSERT INTO releases (id, app_id, variant_id, version, build, size_bytes, sha256, storage_path, file_name, file_ext, mime_type, download_count, channel, lan_only, created_at) VALUES (?, '', 'var_ios', ?, ?, 1024, 'a', 's3://x.ipa', 'x.ipa', '.ipa', 'application/octet-stream', 0, 'stable', 0, ?)")
+      .run(`rel_ios_${i}`, `1.0.${i}`, i, now)
+    // Mix valid JSON array, empty string, and malformed JSON to verify SQL json_valid guard
+    const devJson = i === 150 ? '["UDID-1","UDID-2","UDID-3"]' : i === 149 ? '' : i === 148 ? '{bad' : '["UDID-1"]'
+    db.db
+      .prepare("INSERT INTO provisioning_profiles (id, release_id, uuid, name, bundle_id, platform, profile_type, provisions_all_devices, provisioned_devices, created_at) VALUES (?, ?, 'u', 'AdHoc', 'com.big.ios', 'ios', 'ad-hoc', 0, ?, ?)")
+      .run(`pp_${i}`, `rel_ios_${i}`, devJson, now)
+  }
+  // Include a lan_only=1 macOS release with higher build that must be excluded by /latest and /appcast.xml
+  db.db
+    .prepare("INSERT INTO releases (id, app_id, variant_id, version, build, size_bytes, sha256, storage_path, file_name, file_ext, mime_type, download_count, channel, lan_only, created_at) VALUES ('rel_mac_pub', '', 'var_mac', '2.0.0', 200, 1024, 'b', 's3://m.dmg', 'm.dmg', '.dmg', 'application/x-apple-diskimage', 0, 'beta', 0, ?)")
+    .run(now)
+  db.db
+    .prepare("INSERT INTO releases (id, app_id, variant_id, version, build, size_bytes, sha256, storage_path, file_name, file_ext, mime_type, download_count, channel, lan_only, created_at) VALUES ('rel_mac_lan', '', 'var_mac', '2.1.0', 210, 1024, 'c', 's3://m2.dmg', 'm2.dmg', '.dmg', 'application/x-apple-diskimage', 0, 'beta', 1, ?)")
+    .run(now)
+  db.db.exec('COMMIT')
+
+  // GET /api/products/big-app must NOT exceed D1 100-param limit and uses 2 RTTs
+  db.resetMetrics()
+  const detResp = await worker.fetch(new Request('https://ota.example.com/api/products/big-app'), env, ctx)
+  assert.equal(detResp.status, 200)
+  assert.equal(db.rttCount, 2)
+  assert.ok(db.maxBindParams <= 2)
+  const det = (await detResp.json()) as {
+    data: { variants: Array<{ id: string; releases: Array<{ id: string; provisioning_profile?: { device_count?: number } }> }> }
+  }
+  const iosVar = det.data.variants.find((v) => v.id === 'var_ios')!
+  assert.equal(iosVar.releases.length, 150)
+  assert.equal(iosVar.releases[0].provisioning_profile?.device_count, 3)
+  assert.equal(iosVar.releases[1].provisioning_profile?.device_count, undefined)
+  assert.equal(iosVar.releases[2].provisioning_profile?.device_count, undefined)
+
+  // /latest with arch + channel excludes lan_only=1 and runs in 1 D1 RTT
+  db.resetMetrics()
+  const latResp = await worker.fetch(
+    new Request('https://ota.example.com/api/products/big-app/latest?platform=macos&arch=arm64&channel=beta'),
+    env,
+    ctx,
+  )
+  assert.equal(latResp.status, 200)
+  assert.equal(db.rttCount, 1)
+  assert.equal(((await latResp.json()) as { data: { build: number } }).data.build, 200)
+
+  // POST /events with only release_id backfills variant_id & product_id in 1 D1 RTT
+  db.resetMetrics()
+  const evResp = await worker.fetch(
+    new Request('https://ota.example.com/events', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'install_start', release_id: 'rel_ios_150', status: 'ok' }),
+    }),
+    env,
+    ctx,
+  )
+  assert.equal(evResp.status, 201)
+  assert.equal(db.rttCount, 1)
+  const evRow = db.db.prepare("SELECT product_id, variant_id, release_id FROM events WHERE release_id = 'rel_ios_150'").get() as {
+    product_id: string
+    variant_id: string
+    release_id: string
+  }
+  assert.deepEqual({ ...evRow }, { product_id: 'prd_big', variant_id: 'var_ios', release_id: 'rel_ios_150' })
+
+  // Mock Cloudflare caches.default for /sparkle/:slug/appcast.xml
+  const cacheStore = new Map<string, Response>()
+  const origCaches = (globalThis as Record<string, unknown>).caches
+  ;(globalThis as Record<string, unknown>).caches = {
+    default: {
+      async match(req: Request) {
+        const hit = cacheStore.get(req.url)
+        return hit ? hit.clone() : undefined
+      },
+      async put(req: Request, resp: Response) {
+        cacheStore.set(req.url, resp.clone())
+      },
+    },
+  }
+  try {
+    db.resetMetrics()
+    const miss = await worker.fetch(new Request('https://ota.example.com/sparkle/big-app/appcast.xml?channel=beta'), env, ctx)
+    assert.equal(miss.status, 200)
+    assert.equal(db.rttCount, 1)
+    const etag = miss.headers.get('ETag') || ''
+    assert.ok(etag)
+    const xml = await miss.text()
+    assert.match(xml, /2\.0\.0/)
+    assert.doesNotMatch(xml, /2\.1\.0/)
+    await waitAll()
+
+    // Second request hits caches.default with 0 D1 RTTs
+    db.resetMetrics()
+    const hit = await worker.fetch(new Request('https://ota.example.com/sparkle/big-app/appcast.xml?channel=beta'), env, ctx)
+    assert.equal(hit.status, 200)
+    assert.equal(db.rttCount, 0)
+    assert.equal(await hit.text(), xml)
+
+    // Conditional If-None-Match hits cache and returns 304 with 0 D1 RTTs
+    db.resetMetrics()
+    const hit304 = await worker.fetch(
+      new Request('https://ota.example.com/sparkle/big-app/appcast.xml?channel=beta', { headers: { 'If-None-Match': etag } }),
+      env,
+      ctx,
+    )
+    assert.equal(hit304.status, 304)
+    assert.equal(db.rttCount, 0)
+  } finally {
+    if (origCaches === undefined) delete (globalThis as Record<string, unknown>).caches
+    else (globalThis as Record<string, unknown>).caches = origCaches
+  }
+})
+
+test('private iOS manifest.plist deduplicates server_keys lookup via isolate cache and GET /icon streams without arrayBuffer copy', async () => {
+  const { env, db, bucket, ctx, waitAll } = createMockEnv()
+  const now = '2026-12-24T08:00:00.000Z'
+  const auth = { 'X-Auth-Token': 'admin-token-secret', 'Content-Type': 'application/json' }
+
+  // Create password-protected product + iOS variant + release + icon
+  const prodResp = await worker.fetch(
+    new Request('https://ota.example.com/admin/api/products', {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ name: 'Locked iOS', slug: 'locked-ios', published: true }),
+    }),
+    env,
+    ctx,
+  )
+  const prodID = ((await prodResp.json()) as { data: { product: { id: string } } }).data.product.id
+  await worker.fetch(
+    new Request(`https://ota.example.com/admin/api/products/${prodID}`, {
+      method: 'PUT',
+      headers: auth,
+      body: JSON.stringify({ access_mode: 'password', password: 'pw123' }),
+    }),
+    env,
+    ctx,
+  )
+  db.db
+    .prepare("INSERT INTO variants (id, product_id, platform, identifier, published, sort_order, created_at, updated_at) VALUES ('var_lock_ios', ?, 'ios', 'com.lock.ios', 1, 0, ?, ?)")
+    .run(prodID, now, now)
+  db.db
+    .prepare("INSERT INTO releases (id, app_id, variant_id, version, build, size_bytes, sha256, storage_path, file_name, file_ext, mime_type, download_count, channel, lan_only, created_at) VALUES ('rel_lock_ios', '', 'var_lock_ios', '1.0.0', 1, 1024, 'a', 's3://lock.ipa', 'lock.ipa', '.ipa', 'application/octet-stream', 0, 'stable', 0, ?)")
+    .run(now)
+  await bucket.put(`uploads/${prodID}/icon.png`, new Uint8Array([137, 80, 78, 71]), { httpMetadata: { contentType: 'image/png' } })
+  db.db.prepare('UPDATE products SET icon_path = ? WHERE id = ?').run(`s3://uploads/${prodID}/icon.png`, prodID)
+
+  // Unlock -> warms grant key cache
+  const unlock = await worker.fetch(
+    new Request('https://ota.example.com/api/products/locked-ios/unlock', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: 'pw123' }),
+    }),
+    env,
+    ctx,
+  )
+  assert.equal(unlock.status, 200)
+  const cookie = (unlock.headers.get('Set-Cookie') || '').split(';')[0]
+
+  // manifest.plist on private product runs in 1 foreground D1 RTT (2 batched stmts) + 1 waitUntil event RTT (1 stmt),
+  // with ZERO server_keys queries because access-grant key is isolate-cached.
+  db.resetMetrics()
+  const manifest = await worker.fetch(
+    new Request('https://ota.example.com/ios/rel_lock_ios/manifest.plist', {
+      headers: { 'User-Agent': 'iPhone appstored/1.0', Cookie: cookie },
+    }),
+    env,
+    ctx,
+  )
+  assert.equal(manifest.status, 200)
+  assert.match(await manifest.text(), /com\.lock\.ios/)
+  await waitAll()
+  assert.equal(db.rttCount, 2)
+  assert.equal(db.statementCount, 3)
+
+  // GET /icon must stream body directly without calling obj.arrayBuffer()
+  const origGet = bucket.get.bind(bucket)
+  let arrayBufferCalled = false
+  bucket.get = async (key, opts) => {
+    const obj = await origGet(key, opts)
+    if (!obj) return null
+    return {
+      ...obj,
+      async arrayBuffer() {
+        arrayBufferCalled = true
+        return obj.arrayBuffer()
+      },
+    }
+  }
+  const iconResp = await worker.fetch(new Request(`https://ota.example.com/icon/products/${prodID}`), env, ctx)
+  assert.equal(iconResp.status, 200)
+  const etag = iconResp.headers.get('ETag') || ''
+  assert.ok(etag)
+  assert.equal(arrayBufferCalled, false)
+  assert.equal((await iconResp.arrayBuffer()).byteLength, 4)
+
+  // Conditional 304 via onlyIf.etagDoesNotMatch
+  const icon304 = await worker.fetch(
+    new Request(`https://ota.example.com/icon/products/${prodID}`, { headers: { 'If-None-Match': etag } }),
+    env,
+    ctx,
+  )
+  assert.equal(icon304.status, 304)
+  assert.equal(arrayBufferCalled, false)
+})
+
+test('access-grant WeakMap cache isolates distinct D1 instances and picks up key rotation/deletion after TTL or invalidation', async () => {
+  const a = createMockEnv()
+  const b = createMockEnv()
+  const auth = { 'X-Auth-Token': 'admin-token-secret', 'Content-Type': 'application/json' }
+
+  const setupLocked = async (m: ReturnType<typeof createMockEnv>) => {
+    const now = '2026-12-24T08:00:00.000Z'
+    m.db.db
+      .prepare("INSERT INTO products (id, slug, name, published, created_at, updated_at, access_mode, access_version) VALUES ('prd_iso', 'iso-app', 'Iso App', 1, ?, ?, 'public', 0)")
+      .run(now, now)
+    await worker.fetch(
+      new Request('https://ota.example.com/admin/api/products/prd_iso', {
+        method: 'PUT',
+        headers: auth,
+        body: JSON.stringify({ access_mode: 'password', password: 'same-password' }),
+      }),
+      m.env,
+      m.ctx,
+    )
+  }
+
+  await setupLocked(a)
+  await setupLocked(b)
+
+  // Unlock on DB A -> generates key A; DB B must have an independent key B
+  const unlockA = await worker.fetch(
+    new Request('https://ota.example.com/api/products/iso-app/unlock', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: 'same-password' }),
+    }),
+    a.env,
+    a.ctx,
+  )
+  assert.equal(unlockA.status, 200)
+  const cookieA = (unlockA.headers.get('Set-Cookie') || '').split(';')[0]
+
+  const keyA = await getOrCreateGrantKey(a.env)
+  const keyB = await getOrCreateGrantKey(b.env)
+  assert.notDeepEqual(Array.from(keyA), Array.from(keyB))
+
+  // Cookie signed by DB A works on DB A, MUST be rejected on DB B (zero cross-DB leak)
+  const okOnA = await worker.fetch(
+    new Request('https://ota.example.com/api/products/iso-app', { headers: { Cookie: cookieA } }),
+    a.env,
+    a.ctx,
+  )
+  assert.equal(okOnA.status, 200)
+  const deniedOnB = await worker.fetch(
+    new Request('https://ota.example.com/api/products/iso-app', { headers: { Cookie: cookieA } }),
+    b.env,
+    b.ctx,
+  )
+  assert.equal(deniedOnB.status, 403)
+
+  // Rotate server_keys['access-grant'] in DB A -> after TTL expiry, new key is loaded and old cookie rejected
+  const rotatedKey = new Uint8Array(32).fill(42)
+  a.db.db.prepare("UPDATE server_keys SET value = ? WHERE name = 'access-grant'").run(rotatedKey)
+  const loadedAfterTTL = await getOrCreateGrantKey(a.env, Date.now() + GRANT_KEY_CACHE_TTL_MS + 1)
+  assert.deepEqual(Array.from(loadedAfterTTL), Array.from(rotatedKey))
+
+  clearGrantKeyCache(a.db)
+  const deniedAfterRotate = await worker.fetch(
+    new Request('https://ota.example.com/api/products/iso-app', { headers: { Cookie: cookieA } }),
+    a.env,
+    a.ctx,
+  )
+  assert.equal(deniedAfterRotate.status, 403)
+
+  // Re-unlock with rotated key works
+  const unlockRotated = await worker.fetch(
+    new Request('https://ota.example.com/api/products/iso-app/unlock', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: 'same-password' }),
+    }),
+    a.env,
+    a.ctx,
+  )
+  assert.equal(unlockRotated.status, 200)
+  const cookieRotated = (unlockRotated.headers.get('Set-Cookie') || '').split(';')[0]
+  assert.equal(
+    (await worker.fetch(new Request('https://ota.example.com/api/products/iso-app', { headers: { Cookie: cookieRotated } }), a.env, a.ctx)).status,
+    200,
+  )
+
+  // Delete server_keys['access-grant'] -> after TTL/invalidation a fresh 32-byte key is generated and old cookies rejected
+  a.db.db.prepare("DELETE FROM server_keys WHERE name = 'access-grant'").run()
+  clearGrantKeyCache(a.db)
+  const regenerated = await getOrCreateGrantKey(a.env)
+  assert.equal(regenerated.length, 32)
+  assert.notDeepEqual(Array.from(regenerated), Array.from(rotatedKey))
+  assert.equal(
+    (await worker.fetch(new Request('https://ota.example.com/api/products/iso-app', { headers: { Cookie: cookieRotated } }), a.env, a.ctx)).status,
+    403,
+  )
 })

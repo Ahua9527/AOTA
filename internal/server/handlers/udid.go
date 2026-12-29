@@ -74,6 +74,8 @@ func saveDeviceSession(db *gorm.DB, tokenHash, deviceID string, createdAt, expir
 	return db.Clauses(clause.OnConflict{DoNothing: true}).Create(&sess).Error
 }
 
+var errUDIDNonceAlreadyUsed = errors.New("udid nonce already used")
+
 // ConsumeUDIDClaim exchanges the single-use udid_claim parameter from the iOS
 // Profile Service 301 redirect for a site-wide persistent aota_udid_device
 // cookie on a top-level browser navigation, then redirects to the clean URL
@@ -91,14 +93,23 @@ func ConsumeUDIDClaim(db *gorm.DB) gin.HandlerFunc {
 			now, qdb := time.Now(), db.WithContext(c.Request.Context())
 			var sessionToken string
 			var claimed store.UDIDNonce
+			var claimedProductID string
 			err := qdb.Transaction(func(tx *gorm.DB) error {
-				var reg store.UDIDNonce
-				err := tx.Where("claim_token_hash = ? AND used = ? AND claim_used = ? AND claim_expires_at > ?", deviceTokenHash(claim), true, false, now).
-					Where("device_id IN (?)", tx.Model(&store.IOSDevice{}).Select("id")).
-					Take(&reg).Error
+				var regRow struct {
+					store.UDIDNonce
+					ProductID string `gorm:"column:product_id"`
+				}
+				err := tx.Table("ud_id_nonces").
+					Select("ud_id_nonces.*, COALESCE(variants.product_id, '') AS product_id").
+					Joins("JOIN ios_devices ON ios_devices.id = ud_id_nonces.device_id").
+					Joins("LEFT JOIN variants ON variants.id = ud_id_nonces.variant_id").
+					Where("ud_id_nonces.claim_token_hash = ? AND ud_id_nonces.used = ? AND ud_id_nonces.claim_used = ? AND ud_id_nonces.claim_expires_at > ?",
+						deviceTokenHash(claim), true, false, now).
+					Take(&regRow).Error
 				if err != nil {
 					return err
 				}
+				reg := regRow.UDIDNonce
 				res := tx.Model(&store.UDIDNonce{}).
 					Where("nonce = ? AND claim_used = ?", reg.Nonce, false).
 					Update("claim_used", true)
@@ -111,6 +122,7 @@ func ConsumeUDIDClaim(db *gorm.DB) gin.HandlerFunc {
 				}
 				sessionToken = tok
 				claimed = reg
+				claimedProductID = regRow.ProductID
 				return nil
 			})
 			if err == nil && sessionToken != "" {
@@ -119,6 +131,7 @@ func ConsumeUDIDClaim(db *gorm.DB) gin.HandlerFunc {
 				sid := sessionIDFromContext(c, claimed.SessionID)
 				recordTelemetryEvent(qdb, store.Event{
 					Type:       "udid.claim_ok",
+					ProductID:  claimedProductID,
 					AppID:      claimed.AppID,
 					VariantID:  claimed.VariantID,
 					ReleaseID:  claimed.ReleaseID,
@@ -183,19 +196,26 @@ func UDIDStatus(db *gorm.DB) gin.HandlerFunc {
 		c.Header("Cache-Control", "no-store")
 		qdb := db.WithContext(c.Request.Context())
 		variantID, appID := c.Query("variant"), c.Query("app")
-		deviceID, bound, now := "", false, time.Now()
+		deviceID, deviceUDID, bound, now := "", "", false, time.Now()
 
 		if token, _ := c.Cookie(pendingDeviceCookie); len(token) == 64 {
-			var reg store.UDIDNonce
-			err := qdb.Where("browser_token_hash = ? AND used = ? AND created_at > ? AND expires_at > ?", deviceTokenHash(token), true, now.Add(-deviceRegistrationTTL), now).
-				Where("device_id IN (?)", qdb.Model(&store.IOSDevice{}).Select("id")).
+			var reg struct {
+				DeviceID  string    `gorm:"column:device_id"`
+				CreatedAt time.Time `gorm:"column:created_at"`
+				UDID      string    `gorm:"column:ud_id"`
+			}
+			err := qdb.Table("ud_id_nonces").
+				Select("ud_id_nonces.device_id, ud_id_nonces.created_at, ios_devices.ud_id").
+				Joins("JOIN ios_devices ON ios_devices.id = ud_id_nonces.device_id").
+				Where("ud_id_nonces.browser_token_hash = ? AND ud_id_nonces.used = ? AND ud_id_nonces.created_at > ? AND ud_id_nonces.expires_at > ?",
+					deviceTokenHash(token), true, now.Add(-deviceRegistrationTTL), now).
 				Take(&reg).Error
 			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 				errJSON(c, http.StatusInternalServerError, "DB", "device lookup failed")
 				return
 			}
 			if err == nil {
-				bound, deviceID = true, reg.DeviceID
+				bound, deviceID, deviceUDID = true, reg.DeviceID, reg.UDID
 				exp := reg.CreatedAt.Add(deviceRegistrationTTL)
 				if err := saveDeviceSession(qdb, deviceTokenHash(token), reg.DeviceID, reg.CreatedAt, exp); err != nil {
 					errJSON(c, http.StatusInternalServerError, "DB", "device session save failed")
@@ -209,16 +229,22 @@ func UDIDStatus(db *gorm.DB) gin.HandlerFunc {
 		if !bound {
 			if token, _ := c.Cookie(registeredDeviceCookie); len(token) == 64 {
 				hash := deviceTokenHash(token)
-				var sess store.DeviceSession
-				err := qdb.Where("token_hash = ? AND expires_at > ?", hash, now).
-					Where("device_id IN (?)", qdb.Model(&store.IOSDevice{}).Select("id")).
+				var sess struct {
+					DeviceID  string    `gorm:"column:device_id"`
+					ExpiresAt time.Time `gorm:"column:expires_at"`
+					UDID      string    `gorm:"column:ud_id"`
+				}
+				err := qdb.Table("device_sessions").
+					Select("device_sessions.device_id, device_sessions.expires_at, ios_devices.ud_id").
+					Joins("JOIN ios_devices ON ios_devices.id = device_sessions.device_id").
+					Where("device_sessions.token_hash = ? AND device_sessions.expires_at > ?", hash, now).
 					Take(&sess).Error
 				if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 					errJSON(c, http.StatusInternalServerError, "DB", "device lookup failed")
 					return
 				}
 				if err == nil {
-					bound, deviceID = true, sess.DeviceID
+					bound, deviceID, deviceUDID = true, sess.DeviceID, sess.UDID
 					if sess.ExpiresAt.Before(now.Add(deviceRegistrationTTL - deviceSessionRefreshAfter)) {
 						nextExp := now.Add(deviceRegistrationTTL)
 						if qdb.Model(&store.DeviceSession{}).Where("token_hash = ?", hash).Update("expires_at", nextExp).Error == nil {
@@ -228,16 +254,23 @@ func UDIDStatus(db *gorm.DB) gin.HandlerFunc {
 				} else {
 					// Backfill persistent cookies created before DeviceSession existed so
 					// they survive future deletions of the original product or variant.
-					var reg store.UDIDNonce
-					err := qdb.Where("browser_token_hash = ? AND used = ? AND created_at > ?", hash, true, now.Add(-deviceRegistrationTTL)).
-						Where("device_id IN (?)", qdb.Model(&store.IOSDevice{}).Select("id")).
+					var reg struct {
+						DeviceID  string    `gorm:"column:device_id"`
+						CreatedAt time.Time `gorm:"column:created_at"`
+						UDID      string    `gorm:"column:ud_id"`
+					}
+					err := qdb.Table("ud_id_nonces").
+						Select("ud_id_nonces.device_id, ud_id_nonces.created_at, ios_devices.ud_id").
+						Joins("JOIN ios_devices ON ios_devices.id = ud_id_nonces.device_id").
+						Where("ud_id_nonces.browser_token_hash = ? AND ud_id_nonces.used = ? AND ud_id_nonces.created_at > ?",
+							hash, true, now.Add(-deviceRegistrationTTL)).
 						Take(&reg).Error
 					if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 						errJSON(c, http.StatusInternalServerError, "DB", "device lookup failed")
 						return
 					}
 					if err == nil {
-						bound, deviceID = true, reg.DeviceID
+						bound, deviceID, deviceUDID = true, reg.DeviceID, reg.UDID
 						exp := reg.CreatedAt.Add(deviceRegistrationTTL)
 						if exp.Before(now.Add(deviceRegistrationTTL - deviceSessionRefreshAfter)) {
 							exp = now.Add(deviceRegistrationTTL)
@@ -250,17 +283,26 @@ func UDIDStatus(db *gorm.DB) gin.HandlerFunc {
 		}
 
 		if nonce := c.Query("nonce"); !bound && nonce != "" {
-			var reg store.UDIDNonce
-			err := qdb.Where("nonce = ? AND used = ? AND expires_at > ? AND (browser_token_hash = '' OR browser_token_hash IS NULL)", nonce, true, now).Take(&reg).Error
+			var reg struct {
+				DeviceID  string `gorm:"column:device_id"`
+				VariantID string `gorm:"column:variant_id"`
+				AppID     string `gorm:"column:app_id"`
+				UDID      string `gorm:"column:ud_id"`
+			}
+			err := qdb.Table("ud_id_nonces").
+				Select("ud_id_nonces.device_id, ud_id_nonces.variant_id, ud_id_nonces.app_id, COALESCE(ios_devices.ud_id, '') AS ud_id").
+				Joins("LEFT JOIN ios_devices ON ios_devices.id = ud_id_nonces.device_id").
+				Where("ud_id_nonces.nonce = ? AND ud_id_nonces.used = ? AND ud_id_nonces.expires_at > ? AND (ud_id_nonces.browser_token_hash = '' OR ud_id_nonces.browser_token_hash IS NULL)", nonce, true, now).
+				Take(&reg).Error
 			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 				errJSON(c, http.StatusInternalServerError, "DB", "device lookup failed")
 				return
 			}
 			if err == nil && (variantID == "" || reg.VariantID == variantID) && (appID == "" || reg.AppID == appID) {
-				bound, deviceID = true, reg.DeviceID
+				bound, deviceID, deviceUDID = true, reg.DeviceID, reg.UDID
 			}
 		}
-		elig, err := releaseEligibility(qdb, variantID, c.Query("release"), deviceID)
+		elig, err := releaseEligibilityWithUDID(qdb, variantID, c.Query("release"), deviceID, deviceUDID)
 		if err != nil {
 			errJSON(c, http.StatusInternalServerError, "DB", "eligibility lookup failed")
 			return
@@ -288,22 +330,30 @@ func loadCachedElig(db *gorm.DB, variantID, releaseID string) (cachedElig, error
 		return cachedElig{}, err
 	}
 	ce = cachedElig{
-		found: true, allDevices: p.ProvisionsAllDevices, udids: make(map[string]struct{}),
+		found: true, allDevices: p.ProvisionsAllDevices,
 		expiresAt: p.ExpirationDate, storeOnly: p.ProfileType == "app-store" && p.ProvisionedDevices == "",
 	}
 	if p.ProvisionedDevices != "" {
 		var devs []string
 		if json.Unmarshal([]byte(p.ProvisionedDevices), &devs) == nil {
+			ce.udids = make(map[string]struct{}, len(devs))
 			for _, u := range devs {
 				ce.udids[strings.ToLower(u)] = struct{}{}
 			}
 		}
+	}
+	if ce.udids == nil {
+		ce.udids = make(map[string]struct{})
 	}
 	cachePut(db, key, gen, ce)
 	return ce, nil
 }
 
 func releaseEligibility(db *gorm.DB, variantID, releaseID, deviceID string) (string, error) {
+	return releaseEligibilityWithUDID(db, variantID, releaseID, deviceID, "")
+}
+
+func releaseEligibilityWithUDID(db *gorm.DB, variantID, releaseID, deviceID, deviceUDID string) (string, error) {
 	if variantID == "" || releaseID == "" {
 		return "unknown", nil
 	}
@@ -317,20 +367,65 @@ func releaseEligibility(db *gorm.DB, variantID, releaseID, deviceID string) (str
 	if ce.allDevices {
 		return "eligible", nil
 	}
-	if deviceID == "" {
-		return "unknown", nil
-	}
-	var dev store.IOSDevice
-	if err := db.Select("ud_id").Where("id = ?", deviceID).First(&dev).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
+	if deviceUDID == "" {
+		if deviceID == "" {
 			return "unknown", nil
 		}
-		return "", err
+		var dev store.IOSDevice
+		if err := db.Select("ud_id").Where("id = ?", deviceID).First(&dev).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return "unknown", nil
+			}
+			return "", err
+		}
+		deviceUDID = dev.UDID
 	}
-	if _, ok := ce.udids[strings.ToLower(dev.UDID)]; ok {
+	if _, ok := ce.udids[strings.ToLower(deviceUDID)]; ok {
 		return "eligible", nil
 	}
 	return "unavailable", nil
+}
+
+func loadUDIDVariantProduct(db *gorm.DB, whereCol, val string) (releaseVariantContext, error) {
+	var row struct {
+		VID         string  `gorm:"column:v_id"`
+		VProductID  string  `gorm:"column:v_product_id"`
+		VPlatform   string  `gorm:"column:v_platform"`
+		VPublished  bool    `gorm:"column:v_published"`
+		VLegacyApp  *string `gorm:"column:v_legacy_app_id"`
+		PID         string  `gorm:"column:p_id"`
+		PSlug       string  `gorm:"column:p_slug"`
+		PPublished  bool    `gorm:"column:p_published"`
+		PAccessMode string  `gorm:"column:p_access_mode"`
+		PAccessVer  int64   `gorm:"column:p_access_version"`
+	}
+	err := db.Table("variants").
+		Select(`variants.id AS v_id, variants.product_id AS v_product_id, variants.platform AS v_platform,
+			variants.published AS v_published, variants.legacy_app_id AS v_legacy_app_id,
+			products.id AS p_id, products.slug AS p_slug, products.published AS p_published,
+			products.access_mode AS p_access_mode, products.access_version AS p_access_version`).
+		Joins("JOIN products ON products.id = variants.product_id").
+		Where("variants."+whereCol+" = ?", val).
+		Take(&row).Error
+	if err != nil {
+		return releaseVariantContext{}, err
+	}
+	return releaseVariantContext{
+		Variant: store.Variant{
+			ID:          row.VID,
+			ProductID:   row.VProductID,
+			Platform:    row.VPlatform,
+			Published:   row.VPublished,
+			LegacyAppID: row.VLegacyApp,
+		},
+		Product: store.Product{
+			ID:            row.PID,
+			Slug:          row.PSlug,
+			Published:     row.PPublished,
+			AccessMode:    row.PAccessMode,
+			AccessVersion: row.PAccessVer,
+		},
+	}, nil
 }
 
 func UDIDProfile(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
@@ -342,20 +437,33 @@ func UDIDProfile(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			org = s.Organization
 		}
 		appID, variantID := c.Query("app"), c.Query("variant")
+		productID := ""
+		var (
+			ctx    releaseVariantContext
+			hasCtx bool
+		)
 		if variantID == "" && appID != "" {
-			if ctx, err := loadVariantContextByLegacyAppID(db, appID); err == nil {
-				variantID = ctx.Variant.ID
+			if loaded, err := loadUDIDVariantProduct(db, "legacy_app_id", appID); err == nil {
+				ctx, hasCtx, variantID = loaded, true, loaded.Variant.ID
 			}
 		}
 		if variantID != "" {
-			ctx, err := loadVariantProductContext(db, variantID)
-			if err != nil || ctx.Variant.Platform != "ios" || !ctx.Variant.Published || !ctx.Product.Published {
+			if !hasCtx {
+				loaded, err := loadUDIDVariantProduct(db, "id", variantID)
+				if err != nil {
+					c.String(http.StatusNotFound, "iOS variant not found")
+					return
+				}
+				ctx = loaded
+			}
+			if ctx.Variant.Platform != "ios" || !ctx.Variant.Published || !ctx.Product.Published {
 				c.String(http.StatusNotFound, "iOS variant not found")
 				return
 			}
-			if !requireFileAccess(c, db, ctx.Product) {
+			if !requireFileAccessReadFirst(c, db, ctx.Product) {
 				return
 			}
+			productID = ctx.Product.ID
 			appID = ""
 			if ctx.Variant.LegacyAppID != nil {
 				appID = *ctx.Variant.LegacyAppID
@@ -383,6 +491,7 @@ func UDIDProfile(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 		}
 		recordTelemetryEvent(db.WithContext(c.Request.Context()), store.Event{
 			Type:      "udid.profile_served",
+			ProductID: productID,
 			AppID:     appID,
 			VariantID: variantID,
 			ReleaseID: rec.ReleaseID,
@@ -427,8 +536,23 @@ func UDIDCallback(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		c.Header("Cache-Control", "no-store")
 		nonce, now, qdb := c.Query("nonce"), time.Now(), db.WithContext(c.Request.Context())
-		var reg store.UDIDNonce
-		err := qdb.Where("nonce = ? AND expires_at > ?", nonce, now).Take(&reg).Error
+		var regRow struct {
+			store.UDIDNonce
+			VariantProductID string `gorm:"column:variant_product_id"`
+			ProductID        string `gorm:"column:product_id"`
+			ProductSlug      string `gorm:"column:product_slug"`
+		}
+		var err error
+		if nonce == "" {
+			err = gorm.ErrRecordNotFound
+		} else {
+			err = qdb.Table("ud_id_nonces").
+				Select("ud_id_nonces.*, COALESCE(variants.product_id, '') AS variant_product_id, COALESCE(products.id, '') AS product_id, COALESCE(products.slug, '') AS product_slug").
+				Joins("LEFT JOIN variants ON variants.id = ud_id_nonces.variant_id").
+				Joins("LEFT JOIN products ON products.id = variants.product_id").
+				Where("ud_id_nonces.nonce = ? AND ud_id_nonces.expires_at > ?", nonce, now).
+				Take(&regRow).Error
+		}
 		if nonce == "" || errors.Is(err, gorm.ErrRecordNotFound) {
 			recordTelemetryEvent(qdb, store.Event{
 				Type:      "udid.callback_failed",
@@ -447,12 +571,18 @@ func UDIDCallback(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			c.String(http.StatusInternalServerError, "registration lookup failed")
 			return
 		}
+		reg := regRow.UDIDNonce
+		productID := coalesceFirstNonEmpty(regRow.ProductID, regRow.VariantProductID)
+		redirectProductKey := coalesceFirstNonEmpty(regRow.ProductSlug, regRow.ProductID)
+		// Resolve public domain before the write transaction invalidates dbReadCache.
+		primary := resolvePublicDomains(c, qdb, cfg).Primary
 		var claimToken string
 		if !reg.Used {
 			body, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, 64<<10))
 			if err != nil {
 				recordTelemetryEvent(qdb, store.Event{
 					Type:      "udid.callback_failed",
+					ProductID: productID,
 					AppID:     reg.AppID,
 					VariantID: reg.VariantID,
 					ReleaseID: reg.ReleaseID,
@@ -470,6 +600,7 @@ func UDIDCallback(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			if info.UDID == "" {
 				recordTelemetryEvent(qdb, store.Event{
 					Type:      "udid.callback_failed",
+					ProductID: productID,
 					AppID:     reg.AppID,
 					VariantID: reg.VariantID,
 					ReleaseID: reg.ReleaseID,
@@ -486,6 +617,7 @@ func UDIDCallback(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			if info.Challenge != "" && info.Challenge != nonce {
 				recordTelemetryEvent(qdb, store.Event{
 					Type:      "udid.callback_failed",
+					ProductID: productID,
 					AppID:     reg.AppID,
 					VariantID: reg.VariantID,
 					ReleaseID: reg.ReleaseID,
@@ -502,14 +634,12 @@ func UDIDCallback(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			if reg.DeviceName != "" {
 				info.DeviceName = reg.DeviceName // the name typed on the install page wins over what iOS sends
 			}
+			if productID == "" && reg.ReleaseID != "" {
+				productID = resolveProductIDForEvent(qdb, "", reg.VariantID, reg.ReleaseID)
+			}
 			var pending *store.IOSDevice // set when an admin should register the device with Apple
 			var savedDev store.IOSDevice
-			productID := resolveProductIDForEvent(qdb, "", reg.VariantID, reg.ReleaseID)
 			err = qdb.Transaction(func(tx *gorm.DB) error {
-				res := tx.Model(&store.UDIDNonce{}).Where("nonce = ? AND used = ?", nonce, false).Update("used", true)
-				if res.Error != nil || res.RowsAffected == 0 {
-					return res.Error
-				}
 				var dev store.IOSDevice
 				err := tx.Where("LOWER(ud_id) = LOWER(?)", info.UDID).Take(&dev).Error
 				if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -543,7 +673,24 @@ func UDIDCallback(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 						dev.OSVersion = info.Version
 					}
 				}
-				savedDev = dev
+				// Atomically claim the nonce and persist device_id + claim token in ONE UPDATE.
+				tok := randHexN(32)
+				claimExp := now.Add(deviceClaimTTL)
+				res := tx.Model(&store.UDIDNonce{}).
+					Where("nonce = ? AND used = ?", nonce, false).
+					Updates(map[string]any{
+						"used":             true,
+						"device_id":        dev.ID,
+						"claim_token_hash": deviceTokenHash(tok),
+						"claim_expires_at": claimExp,
+						"claim_used":       false,
+					})
+				if res.Error != nil {
+					return res.Error
+				}
+				if res.RowsAffected == 0 {
+					return errUDIDNonceAlreadyUsed
+				}
 				if reg.VariantID != "" || reg.AppID != "" {
 					q := tx.Where("LOWER(ud_id) = LOWER(?)", info.UDID)
 					if reg.VariantID != "" {
@@ -552,11 +699,11 @@ func UDIDCallback(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 						q = q.Where("app_id = ?", reg.AppID)
 					}
 					var b store.DeviceAppBinding
-					res := q.Attrs(store.DeviceAppBinding{ID: "bind_" + randHexN(8), UDID: dev.UDID, DeviceID: dev.ID, AppID: reg.AppID, VariantID: reg.VariantID}).FirstOrCreate(&b)
-					if res.Error != nil {
-						return res.Error
+					bindRes := q.Attrs(store.DeviceAppBinding{ID: "bind_" + randHexN(8), UDID: dev.UDID, DeviceID: dev.ID, AppID: reg.AppID, VariantID: reg.VariantID}).FirstOrCreate(&b)
+					if bindRes.Error != nil {
+						return bindRes.Error
 					}
-					if res.RowsAffected > 0 && reg.VariantID != "" && !dev.AppleRegistered {
+					if bindRes.RowsAffected > 0 && reg.VariantID != "" && !dev.AppleRegistered {
 						pending = &dev
 						payload, _ := json.Marshal(map[string]any{"device_id": dev.ID, "udid": dev.UDID, "device_name": dev.DeviceName, "model": dev.Model, "os_version": dev.OSVersion})
 						if err := tx.Create(&store.Event{
@@ -568,19 +715,13 @@ func UDIDCallback(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 						}
 					}
 				}
-				tok := randHexN(32)
-				claimExp := now.Add(deviceClaimTTL)
-				if err := tx.Model(&reg).Updates(map[string]any{
-					"device_id":        dev.ID,
-					"claim_token_hash": deviceTokenHash(tok),
-					"claim_expires_at": claimExp,
-					"claim_used":       false,
-				}).Error; err != nil {
-					return err
-				}
+				savedDev = dev
 				claimToken = tok
 				return nil
 			})
+			if errors.Is(err, errUDIDNonceAlreadyUsed) {
+				err = nil
+			}
 			if err != nil {
 				recordTelemetryEvent(qdb, store.Event{
 					Type:      "udid.callback_failed",
@@ -628,8 +769,7 @@ func UDIDCallback(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 				}
 			}
 		}
-		primary := resolvePublicDomains(c, qdb, cfg).Primary
-		c.Header("Location", buildUDIDRedirectURL(qdb, primary, reg.VariantID, reg.AppID, reg.ReleaseID, claimToken))
+		c.Header("Location", buildUDIDRedirectURLWithProduct(primary, redirectProductKey, reg.VariantID, reg.AppID, reg.ReleaseID, claimToken))
 		c.Status(http.StatusMovedPermanently)
 		c.Writer.WriteHeaderNow()
 	}
@@ -653,17 +793,25 @@ func loadVariantContextByLegacyAppID(db *gorm.DB, appID string) (releaseVariantC
 }
 
 func buildUDIDRedirectURL(db *gorm.DB, primary, variantID, appID, releaseID, claimToken string) string {
+	productKey := ""
 	if variantID != "" {
-		if ctx, err := loadVariantProductContext(db, variantID); err == nil {
-			q := url.Values{"udid_bound": {"1"}, "variant": {variantID}}
-			if releaseID != "" {
-				q.Set("r", releaseID)
-			}
-			if claimToken != "" {
-				q.Set(udidClaimParam, claimToken)
-			}
-			return primary + "/products/" + productPathKey(ctx.Product) + "?" + q.Encode()
+		if ctx, err := loadUDIDVariantProduct(db, "id", variantID); err == nil {
+			productKey = productPathKey(ctx.Product)
 		}
+	}
+	return buildUDIDRedirectURLWithProduct(primary, productKey, variantID, appID, releaseID, claimToken)
+}
+
+func buildUDIDRedirectURLWithProduct(primary, productKey, variantID, appID, releaseID, claimToken string) string {
+	if variantID != "" && productKey != "" {
+		q := url.Values{"udid_bound": {"1"}, "variant": {variantID}}
+		if releaseID != "" {
+			q.Set("r", releaseID)
+		}
+		if claimToken != "" {
+			q.Set(udidClaimParam, claimToken)
+		}
+		return primary + "/products/" + productKey + "?" + q.Encode()
 	}
 	if appID != "" {
 		q := url.Values{"udid_bound": {"1"}}

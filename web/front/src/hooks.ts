@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useState } from 'react'
-import QRCode from 'qrcode'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { fetchUdidStatus, readNonceCookie } from './lib/api'
 import { detectClient, refineClientArch, type ClientInfo } from './lib/platform'
+import { UDID_REQUEST_TIMEOUT_MS } from './lib/udidPoller.ts'
 import type { UdidStatus } from './types'
 
 const PROFILE_TTL = 15 * 60 * 1000
@@ -32,16 +32,32 @@ export function useMediaQuery(query: string): boolean {
   return matches
 }
 
-export function useQrCode(value: string, size: number): string {
+let qrModulePromise: Promise<typeof import('qrcode')> | null = null
+function loadQrCode() {
+  if (!qrModulePromise) qrModulePromise = import('qrcode')
+  return qrModulePromise
+}
+
+export function useQrCode(value: string, size: number, enabled = true): string {
   const [dataUrl, setDataUrl] = useState('')
   useEffect(() => {
     let off = false
-    if (!value) { setDataUrl(''); return }
-    QRCode.toDataURL(value, { width: size, margin: 1, errorCorrectionLevel: 'M', color: { dark: '#111318', light: '#ffffff' } })
-      .then((u) => { if (!off) setDataUrl(u) }).catch(() => { if (!off) setDataUrl('') })
+    if (!enabled || !value) { setDataUrl(''); return }
+    loadQrCode()
+      .then((mod) => {
+        const toDataURL = (mod as { default?: typeof mod }).default?.toDataURL ?? mod.toDataURL
+        return toDataURL(value, { width: size, margin: 1, errorCorrectionLevel: 'M', color: { dark: '#111318', light: '#ffffff' } })
+      })
+      .then((u) => { if (!off) setDataUrl(u) })
+      .catch(() => { if (!off) setDataUrl('') })
     return () => { off = true }
-  }, [value, size])
-  return dataUrl
+  }, [value, size, enabled])
+  return enabled && value ? dataUrl : ''
+}
+
+export interface UdidRefreshOptions {
+  silent?: boolean
+  signal?: AbortSignal
 }
 
 export function useUdidStatus(variantID: string, releaseID: string) {
@@ -52,16 +68,68 @@ export function useUdidStatus(variantID: string, releaseID: string) {
   const build = `${variantID}:${releaseID}`
   const [stored, setState] = useState<Status>(() => fresh(build))
   const state = stored.build === build ? stored : fresh(build)
-  const refresh = useCallback(async () => {
+  const inFlightRef = useRef<{ build: string; promise: Promise<void>; controller: AbortController } | null>(null)
+
+  const refresh = useCallback(async (opts?: UdidRefreshOptions) => {
     if (!variantID) return
-    const build = `${variantID}:${releaseID}`
-    setState((s) => ({ ...(s.build === build ? s : fresh(build)), checking: true }))
-    try {
-      const st = await fetchUdidStatus(variantID, releaseID, readNonceCookie())
-      if (st.bound) { try { sessionStorage.removeItem(PROFILE_KEY) } catch {} }
-      setState((s) => (s.build === build ? { build, bound: st.bound, eligibility: st.eligibility, checking: false } : s))
-    } catch { setState((s) => (s.build === build ? { ...s, checking: false } : s)) }
+    const targetBuild = `${variantID}:${releaseID}`
+    const silent = Boolean(opts?.silent)
+
+    if (!silent) {
+      setState((s) => {
+        const base = s.build === targetBuild ? s : fresh(targetBuild)
+        return base.checking ? base : { ...base, checking: true }
+      })
+    }
+
+    const existing = inFlightRef.current
+    if (existing && existing.build === targetBuild) {
+      await existing.promise
+      return
+    }
+
+    const controller = new AbortController()
+    const onExternalAbort = () => controller.abort()
+    if (opts?.signal) {
+      if (opts.signal.aborted) {
+        controller.abort()
+      } else {
+        opts.signal.addEventListener('abort', onExternalAbort, { once: true })
+      }
+    }
+    const timeoutId = window.setTimeout(() => controller.abort(), UDID_REQUEST_TIMEOUT_MS)
+
+    const task = (async () => {
+      try {
+        const st = await fetchUdidStatus(variantID, releaseID, readNonceCookie(), controller.signal)
+        if (controller.signal.aborted) {
+          setState((s) => (s.build === targetBuild && s.checking ? { ...s, checking: false } : s))
+          return
+        }
+        if (st.bound) { try { sessionStorage.removeItem(PROFILE_KEY) } catch {} }
+        setState((s) => {
+          if (s.build !== targetBuild) return s
+          if (s.bound === st.bound && s.eligibility === st.eligibility && !s.checking) return s
+          return { build: targetBuild, bound: st.bound, eligibility: st.eligibility, checking: false }
+        })
+      } catch {
+        setState((s) => {
+          if (s.build !== targetBuild) return s
+          return s.checking ? { ...s, checking: false } : s
+        })
+      } finally {
+        window.clearTimeout(timeoutId)
+        opts?.signal?.removeEventListener('abort', onExternalAbort)
+        if (inFlightRef.current?.controller === controller) {
+          inFlightRef.current = null
+        }
+      }
+    })()
+
+    inFlightRef.current = { build: targetBuild, promise: task, controller }
+    await task
   }, [variantID, releaseID])
+
   useEffect(() => {
     if (variantID) {
       const url = new URL(window.location.href)
@@ -70,7 +138,12 @@ export function useUdidStatus(variantID: string, releaseID: string) {
         window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`)
       }
     }
-    void refresh()
+    void refresh({ silent: false })
+    return () => {
+      inFlightRef.current?.controller.abort()
+      inFlightRef.current = null
+    }
   }, [refresh, variantID])
+
   return { bound: state.bound, eligibility: state.eligibility, checking: state.checking, refresh }
 }

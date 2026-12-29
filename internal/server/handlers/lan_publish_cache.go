@@ -9,15 +9,28 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"mime/multipart"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
 
 	"github.com/Ahua9527/AOTA/internal/lancache"
+)
+
+const (
+	maxLANPublishFormFieldBytes = 16 << 20
+	maxLANPublishTotalFormBytes = 32 << 20
+)
+
+// lanPublishUploadConfigTTL and lanPublishNow are variables so tests can verify
+// upload-config caching and expiration deterministically.
+var (
+	lanPublishUploadConfigTTL = 5 * time.Minute
+	lanPublishNow             = time.Now
 )
 
 // LANPublishHandler runs on the office cache. It takes the same /upload and
@@ -26,7 +39,17 @@ import (
 // as a LAN-only release; the upload to S3 follows in the background (wake).
 // Other requests go to files.
 func LANPublishHandler(dir, origin string, key []byte, wake chan<- struct{}, files http.Handler) http.Handler {
-	pub := &lanPublisher{dir: dir, origin: origin, key: key, wake: wake, hc: &http.Client{Timeout: 2 * time.Minute}}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.MaxIdleConns = 16
+	tr.MaxIdleConnsPerHost = 8
+	tr.IdleConnTimeout = 90 * time.Second
+	pub := &lanPublisher{
+		dir:    dir,
+		origin: origin,
+		key:    key,
+		wake:   wake,
+		hc:     &http.Client{Timeout: 2 * time.Minute, Transport: tr},
+	}
 	r := gin.New()
 	r.Use(gin.Recovery(), func(c *gin.Context) {
 		// Answers the uploader's probe (HEAD /) too: this cache passes on
@@ -44,6 +67,11 @@ type lanPublisher struct {
 	key         []byte
 	wake        chan<- struct{}
 	hc          *http.Client
+
+	cfgMu             sync.RWMutex
+	cfgCached         bool
+	cfgUploadReceipts bool
+	cfgExpiresAt      time.Time
 }
 
 // cacheRequeueStatus is a variable so tests can exercise all three states.
@@ -73,6 +101,161 @@ func (p *lanPublisher) call(c *gin.Context, path string, body, out any, failStat
 	return false
 }
 
+type streamedMultipartUpload struct {
+	work         string
+	path         string
+	origFilename string
+	ext          string
+	name         string
+	size         int64
+	sha256       string
+	fields       map[string]string
+}
+
+func (u *streamedMultipartUpload) cleanup() {
+	if u != nil && u.work != "" {
+		_ = os.RemoveAll(u.work)
+	}
+}
+
+// streamMultipart reads a multipart upload in a single pass, writing app_file
+// directly into a temp directory under p.dir while computing its SHA-256 and
+// collecting form fields in any part order.
+func (p *lanPublisher) streamMultipart(c *gin.Context) (*streamedMultipartUpload, bool) {
+	mr, err := c.Request.MultipartReader()
+	if err != nil {
+		errJSON(c, http.StatusBadRequest, "BAD_REQUEST", "missing app_file")
+		return nil, false
+	}
+	up := &streamedMultipartUpload{fields: make(map[string]string, 12)}
+	ok := false
+	defer func() {
+		if !ok {
+			up.cleanup()
+		}
+	}()
+	var (
+		gotFile   bool
+		totalForm int64
+	)
+	for {
+		part, err := mr.NextPart()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			errJSON(c, http.StatusBadRequest, "BAD_REQUEST", "invalid multipart upload")
+			return nil, false
+		}
+		formName := part.FormName()
+		if formName == "app_file" && part.FileName() != "" {
+			if !gotFile {
+				work, err := os.MkdirTemp(p.dir, ".publish-")
+				if err != nil {
+					_ = part.Close()
+					errJSON(c, http.StatusInternalServerError, "IO", err.Error())
+					return nil, false
+				}
+				up.work = work
+				up.origFilename = part.FileName()
+				up.ext = detectFileExt(up.origFilename)
+				up.name = safeUploadFilename(up.origFilename, up.ext)
+				up.path = filepath.Join(work, up.name)
+				dst, err := os.OpenFile(up.path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+				if err != nil {
+					_ = part.Close()
+					errJSON(c, http.StatusInternalServerError, "IO", err.Error())
+					return nil, false
+				}
+				hasher := sha256.New()
+				buf := make([]byte, 128<<10)
+				n, copyErr := io.CopyBuffer(io.MultiWriter(dst, hasher), part, buf)
+				closeErr := dst.Close()
+				_ = part.Close()
+				if copyErr != nil {
+					errJSON(c, http.StatusInternalServerError, "IO", copyErr.Error())
+					return nil, false
+				}
+				if closeErr != nil {
+					errJSON(c, http.StatusInternalServerError, "IO", closeErr.Error())
+					return nil, false
+				}
+				up.size = n
+				up.sha256 = hex.EncodeToString(hasher.Sum(nil))
+				gotFile = true
+			} else {
+				_, _ = io.Copy(io.Discard, part)
+				_ = part.Close()
+			}
+			continue
+		}
+		if part.FileName() != "" {
+			_, _ = io.Copy(io.Discard, part)
+			_ = part.Close()
+			continue
+		}
+		remaining := maxLANPublishTotalFormBytes - totalForm
+		if remaining <= 0 {
+			_ = part.Close()
+			errJSON(c, http.StatusBadRequest, "BAD_REQUEST", "form fields too large")
+			return nil, false
+		}
+		limit := min(int64(maxLANPublishFormFieldBytes), remaining)
+		raw, readErr := io.ReadAll(io.LimitReader(part, limit+1))
+		_ = part.Close()
+		if readErr != nil {
+			errJSON(c, http.StatusBadRequest, "BAD_REQUEST", "invalid multipart upload")
+			return nil, false
+		}
+		if int64(len(raw)) > limit {
+			errJSON(c, http.StatusBadRequest, "BAD_REQUEST", "form field too large")
+			return nil, false
+		}
+		totalForm += int64(len(raw))
+		if _, exists := up.fields[formName]; !exists {
+			up.fields[formName] = string(raw)
+		}
+	}
+	if !gotFile {
+		errJSON(c, http.StatusBadRequest, "BAD_REQUEST", "missing app_file")
+		return nil, false
+	}
+	ok = true
+	return up, true
+}
+
+func uploadFieldsFromMap(fields map[string]string) uploadFields {
+	return uploadFields{
+		Version:            fields["version"],
+		Build:              fields["build"],
+		Channel:            fields["channel"],
+		MinOS:              fields["min_os"],
+		Changelog:          fields["changelog"],
+		IconBase64:         fields["icon_base64"],
+		SparkleEdSignature: fields["sparkle_ed_signature"],
+		UpdateIcon:         parseBoolFormField(fields["update_icon"]),
+	}
+}
+
+func uploadRequestFromMap(fields map[string]string, smart bool) uploadRequest {
+	f := uploadFieldsFromMap(fields)
+	r := uploadRequest{
+		RequestKey:         fields["request_key"],
+		SourceSHA256:       fields["source_sha256"],
+		Smart:              smart,
+		Version:            f.Version,
+		Channel:            f.Channel,
+		MinOS:              f.MinOS,
+		Changelog:          f.Changelog,
+		SparkleEdSignature: f.SparkleEdSignature,
+	}
+	if f.Build != "" {
+		build, _ := strconv.ParseInt(f.Build, 10, 64)
+		r.Build = &build
+	}
+	return r
+}
+
 func (p *lanPublisher) upload(smart bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		startedAt := time.Now()
@@ -80,18 +263,18 @@ func (p *lanPublisher) upload(smart bool) gin.HandlerFunc {
 			errJSON(c, http.StatusUnauthorized, "UNAUTHORIZED", "missing token")
 			return
 		}
-		file, err := c.FormFile("app_file")
-		if err != nil {
-			errJSON(c, http.StatusBadRequest, "BAD_REQUEST", "missing app_file")
-			return
-		}
-		transferMs := time.Since(startedAt).Milliseconds()
-		ctx := c.Request.Context()
-		request, ok := p.request(c, smart, file)
+		up, ok := p.streamMultipart(c)
 		if !ok {
 			return
 		}
-		body := gin.H{"variant_id": c.PostForm("variant_id"), "file_name": file.Filename}
+		defer up.cleanup()
+		transferMs := time.Since(startedAt).Milliseconds()
+		ctx := c.Request.Context()
+		request, ok := p.request(c, smart, up.fields, up.sha256)
+		if !ok {
+			return
+		}
+		body := gin.H{"variant_id": up.fields["variant_id"], "file_name": up.origFilename}
 		if request != nil {
 			body["request"] = request
 		}
@@ -109,48 +292,41 @@ func (p *lanPublisher) upload(smart bool) gin.HandlerFunc {
 			errJSON(c, http.StatusConflict, lanPublishUnavailable, "invalid answer from the AOTA server")
 			return
 		}
-		work, err := os.MkdirTemp(p.dir, ".publish-")
-		if err != nil {
-			errJSON(c, http.StatusInternalServerError, "IO", err.Error())
-			return
-		}
-		defer os.RemoveAll(work)
-		ext := detectFileExt(file.Filename)
-		name := safeUploadFilename(file.Filename, ext)
-		path := filepath.Join(work, name)
-		if err := c.SaveUploadedFile(file, path); err != nil {
-			errJSON(c, http.StatusInternalServerError, "IO", err.Error())
-			return
-		}
+		ext, name, path := up.ext, up.name, up.path
 		if requiresZipMagic(ext) && !hasZipMagicFile(path) {
 			errJSON(c, http.StatusBadRequest, "BAD_FILE", "invalid archive")
 			return
 		}
-		params := plainUploadParams(prep.Target, formUploadFields(c))
+		formFields := uploadFieldsFromMap(up.fields)
+		params := plainUploadParams(prep.Target, formFields)
 		if smart {
-			parsed, err := parsePackage(ext, path, file.Filename, file.Size)
+			parsed, err := parsePackage(ext, path, up.origFilename, up.size)
 			if err != nil {
 				errJSON(c, http.StatusBadRequest, "PARSE_ERROR", err.Error())
 				return
 			}
-			params = smartUploadParams(prep.Target, formUploadFields(c), parsed)
-			name = smartUploadFilename(file.Filename, params.Version, ext)
+			params = smartUploadParams(prep.Target, formFields, parsed)
+			name = smartUploadFilename(up.origFilename, params.Version, ext)
 		}
+		var err error
 		params.SparkleEdSignature, err = normalizeSparkleEdSignature(params.SparkleEdSignature)
 		if err != nil {
 			errJSON(c, http.StatusBadRequest, "BAD_REQUEST", err.Error())
 			return
 		}
 
-		notarized, err := p.sign(c, prep, params, path)
+		modified, notarized, err := p.sign(c, prep, params, path)
 		if err != nil {
 			errJSON(c, http.StatusUnprocessableEntity, "SIGNING_FAILED", err.Error())
 			return
 		}
-		sha, size, err := hashReleaseFile(path)
-		if err != nil {
-			errJSON(c, http.StatusInternalServerError, "IO", err.Error())
-			return
+		sha, size := up.sha256, up.size
+		if modified {
+			sha, size, err = hashReleaseFile(path)
+			if err != nil {
+				errJSON(c, http.StatusInternalServerError, "IO", err.Error())
+				return
+			}
 		}
 		durMs := time.Since(startedAt).Milliseconds()
 		if durMs <= 0 {
@@ -222,39 +398,50 @@ func (p *lanPublisher) upload(smart bool) gin.HandlerFunc {
 	}
 }
 
-// request returns what the uploader asked for when it sent a request key and
-// the server keeps upload receipts, after checking that the package is the one
-// it names. It is nil otherwise, and the upload works as before.
-func (p *lanPublisher) request(c *gin.Context, smart bool, file *multipart.FileHeader) (*uploadRequest, bool) {
-	req := formUploadRequest(c, smart)
-	if req.RequestKey == "" {
-		return nil, true
+func (p *lanPublisher) uploadReceiptsEnabled(c *gin.Context) (bool, bool) {
+	now := lanPublishNow()
+	p.cfgMu.RLock()
+	if p.cfgCached && now.Before(p.cfgExpiresAt) {
+		enabled := p.cfgUploadReceipts
+		p.cfgMu.RUnlock()
+		return enabled, true
 	}
+	p.cfgMu.RUnlock()
+
 	var cfg struct {
 		UploadReceipts bool `json:"upload_receipts"`
 	}
 	if !p.call(c, "/admin/api/upload-config", nil, &cfg, http.StatusConflict, lanPublishUnavailable) {
+		return false, false
+	}
+	p.cfgMu.Lock()
+	p.cfgCached = true
+	p.cfgUploadReceipts = cfg.UploadReceipts
+	p.cfgExpiresAt = lanPublishNow().Add(lanPublishUploadConfigTTL)
+	p.cfgMu.Unlock()
+	return cfg.UploadReceipts, true
+}
+
+// request returns what the uploader asked for when it sent a request key and
+// the server keeps upload receipts, after checking that the package is the one
+// it names. It is nil otherwise, and the upload works as before.
+func (p *lanPublisher) request(c *gin.Context, smart bool, fields map[string]string, sourceSHA string) (*uploadRequest, bool) {
+	req := uploadRequestFromMap(fields, smart)
+	if req.RequestKey == "" {
+		return nil, true
+	}
+	enabled, ok := p.uploadReceiptsEnabled(c)
+	if !ok {
 		return nil, false
 	}
-	if !cfg.UploadReceipts {
+	if !enabled {
 		return nil, true
 	}
 	if _, err := req.receipt(""); err != nil {
 		errJSON(c, http.StatusBadRequest, "BAD_REQUEST", err.Error())
 		return nil, false
 	}
-	f, err := file.Open()
-	if err != nil {
-		errJSON(c, http.StatusInternalServerError, "IO", err.Error())
-		return nil, false
-	}
-	defer f.Close()
-	hash := sha256.New()
-	if _, err := io.Copy(hash, f); err != nil {
-		errJSON(c, http.StatusInternalServerError, "IO", err.Error())
-		return nil, false
-	}
-	if hex.EncodeToString(hash.Sum(nil)) != req.SourceSHA256 {
+	if sourceSHA != req.SourceSHA256 {
 		errJSON(c, http.StatusBadRequest, "SOURCE_SHA256_MISMATCH", "the uploaded file does not match source_sha256")
 		return nil, false
 	}
@@ -270,15 +457,15 @@ func replayed(answer json.RawMessage) bool {
 	return json.Unmarshal(answer, &out) == nil && out.Replayed
 }
 
-// sign processes packages that have a server-side signing policy. macOS
-// packages pass through unchanged.
-func (p *lanPublisher) sign(c *gin.Context, prep lanPublishPrepared, params uploadParams, path string) (bool, error) {
+// sign processes packages that have a server-side signing policy and reports
+// whether path was modified on disk. macOS packages pass through unchanged.
+func (p *lanPublisher) sign(c *gin.Context, prep lanPublishPrepared, params uploadParams, path string) (bool, bool, error) {
 	if params.Platform == "macos" {
-		return detectMacNotarization(path), nil
+		return false, detectMacNotarization(path), nil
 	}
 	kit := prep.Signing
 	if kit == nil {
-		return false, nil
+		return false, false, nil
 	}
 	var fetch func(string, *x509.Certificate, []byte) ([]byte, error)
 	if params.Platform == "ios" {
@@ -291,7 +478,16 @@ func (p *lanPublisher) sign(c *gin.Context, prep lanPublishPrepared, params uplo
 			return out.Profile, err
 		}
 	}
+	beforeInfo, beforeErr := os.Stat(path)
 	stage := func(dir string) error { return writeMaterialFiles(dir, kit.Files) }
 	_, notarized, err := signPackage(c.Request.Context(), params.Platform, path, kit.Policy, "", stage, fetch)
-	return notarized, err
+	if err != nil {
+		return true, notarized, err
+	}
+	afterInfo, afterErr := os.Stat(path)
+	unchanged := beforeErr == nil && afterErr == nil &&
+		os.SameFile(beforeInfo, afterInfo) &&
+		beforeInfo.Size() == afterInfo.Size() &&
+		beforeInfo.ModTime().Equal(afterInfo.ModTime())
+	return !unchanged, notarized, nil
 }
