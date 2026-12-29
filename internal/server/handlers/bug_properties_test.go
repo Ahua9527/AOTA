@@ -600,7 +600,7 @@ func TestCacheScopedInvalidationAndRaceGuard(t *testing.T) {
 	r.GET("/api/products/:productID", ProductDetailJSON(db, config.Default()))
 	r.POST("/events", PostEvent(db))
 	key := "prod:cache\x00http://example.com\x00http://example.com"
-	cached := func() bool { _, _, ok := cacheGet[[]byte](db, key); return ok }
+	cached := func() bool { _, _, ok := cacheGet[cachedProductDetail](db, key); return ok }
 
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "http://example.com/api/products/cache", nil))
@@ -619,11 +619,11 @@ func TestCacheScopedInvalidationAndRaceGuard(t *testing.T) {
 		t.Fatal("product update did not invalidate the cache")
 	}
 
-	_, gen, _ := cacheGet[[]byte](db, key)
+	_, gen, _ := cacheGet[cachedProductDetail](db, key)
 	if err := db.Model(&store.Product{}).Where("id = ?", p.ID).Update("published", false).Error; err != nil {
 		t.Fatalf("unpublish: %v", err)
 	}
-	cachePut(db, key, gen, []byte("stale"))
+	cachePut(db, key, gen, cachedProductDetail{body: []byte("stale"), etag: `"stale"`})
 	if cached() {
 		t.Fatal("cachePut stored a value computed before a concurrent write")
 	}
