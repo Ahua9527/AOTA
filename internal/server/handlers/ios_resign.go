@@ -463,11 +463,13 @@ func recordResign(db *gorm.DB, cfg *config.Config, rel store.Release, err error)
 	}
 }
 
-// resignIOSRelease signs a copy of the stored IPA with the variant's policy,
-// then swaps it in and updates the release's hash, size, and profile together.
+// resignIOSRelease signs the stored IPA into a sibling staging file using the
+// variant's policy, then swaps it in and updates the release's hash, size, and
+// profile together without copying or re-hashing the archive unnecessarily.
 func resignIOSRelease(ctx context.Context, db *gorm.DB, cfg *config.Config, rel store.Release) error {
 	settings, _ := getCachedSettings(db)
 	src := filepath.FromSlash(rel.StoragePath)
+	inputPath := src
 	tmp := filepath.Join(filepath.Dir(src), ".resign-"+filepath.Base(src))
 	var cloud *s3client.Client
 	oldKey, storedInS3 := strings.CutPrefix(rel.StoragePath, "s3://")
@@ -488,25 +490,38 @@ func resignIOSRelease(ctx context.Context, db *gorm.DB, cfg *config.Config, rel 
 			return err
 		}
 		defer os.RemoveAll(dir)
+		inputPath = filepath.Join(dir, "input.ipa")
 		tmp = filepath.Join(dir, "release.ipa")
-		if err := stageS3IPA(ctx, cloud, oldKey, tmp); err != nil {
+		if err := stageS3IPA(ctx, cloud, oldKey, inputPath); err != nil {
 			return err
 		}
-	} else if err := copyFile(src, tmp); err != nil {
+	} else if info, err := os.Stat(src); err != nil || info.IsDir() {
 		return errors.New("could not copy the stored IPA")
 	}
 	defer os.Remove(tmp)
-	if _, _, err := prepareSignedRelease(ctx, db, cfg, rel.VariantID, "ios", tmp, settings); err != nil {
-		return err
-	}
-	sha, size, err := hashReleaseFile(tmp)
+	res, err := prepareSignedReleaseTo(ctx, db, cfg, rel.VariantID, "ios", inputPath, tmp, settings)
 	if err != nil {
 		return err
+	}
+	if !res.Replaced {
+		return errors.New("the build is not an Ad Hoc build AOTA can re-sign; upload a new build")
+	}
+	sha, size := res.SHA256, res.Size
+	if sha == "" || size <= 0 {
+		sha, size, err = hashReleaseFile(tmp)
+		if err != nil {
+			return err
+		}
 	}
 	if sha == rel.SHA256 {
 		return errors.New("the build is not an Ad Hoc build AOTA can re-sign; upload a new build")
 	}
-	profile := readProvisioningProfile(rel.ID, tmp)
+	var profile *store.ProvisioningProfile
+	if len(res.MainProfile) > 0 {
+		profile = parseProvisioningProfileToStore(rel.ID, res.MainProfile)
+	} else {
+		profile = readProvisioningProfile(rel.ID, tmp)
+	}
 	updates := map[string]any{"sha256": sha, "size_bytes": size}
 	var newKey string
 	if cloud != nil {
