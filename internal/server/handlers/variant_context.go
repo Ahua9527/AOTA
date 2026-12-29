@@ -351,9 +351,14 @@ type iconFlightResult struct {
 	notFound bool
 }
 
+type iconMissingMarker struct{}
+
 // SingleflightIcon coalesces concurrent cold-cache misses for icon endpoints
 // so simultaneous requests share one DB/storage/resize load before serving
 // from dbReadCache, while preserving per-request ETag/304 handling and ttl=0.
+// Missing (404) icons are negatively cached in the icons domain (evicted on
+// products/apps writes and disabled when ttl <= 0) so staggered 404 floods
+// never hammer the database.
 func SingleflightIcon(db *gorm.DB, keyPrefix, paramName string, next gin.HandlerFunc) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		id := c.Param(paramName)
@@ -367,6 +372,11 @@ func SingleflightIcon(db *gorm.DB, keyPrefix, paramName string, next gin.Handler
 			next(c)
 			return
 		}
+		missKey := "icon:404:" + key
+		if _, _, missing := cacheGet[iconMissingMarker](db, missKey); missing {
+			c.Status(http.StatusNotFound)
+			return
+		}
 		dc := cacheFor(db)
 		if dc == nil || !dc.enabled() {
 			next(c)
@@ -374,11 +384,19 @@ func SingleflightIcon(db *gorm.DB, keyPrefix, paramName string, next gin.Handler
 		}
 		ran := false
 		val, _, _ := dc.sf.Do(sfKey(gen, key), func() (any, error) {
+			if _, _, hit := cacheGet[cachedIcon](db, key); hit {
+				return iconFlightResult{notFound: false}, nil
+			}
+			if _, _, missing := cacheGet[iconMissingMarker](db, missKey); missing {
+				return iconFlightResult{notFound: true}, nil
+			}
 			ran = true
 			next(c)
-			return iconFlightResult{
-				notFound: c.Writer.Status() == http.StatusNotFound && c.Request.Context().Err() == nil,
-			}, nil
+			notFound := c.Writer.Status() == http.StatusNotFound && c.Request.Context().Err() == nil
+			if notFound {
+				cachePut(db, missKey, gen, iconMissingMarker{})
+			}
+			return iconFlightResult{notFound: notFound}, nil
 		})
 		if ran {
 			return

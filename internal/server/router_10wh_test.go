@@ -150,12 +150,14 @@ func TestRouterSingleflightIconStampedeAnd404And304(t *testing.T) {
 	// 32 concurrent cold requests to ProductIcon (512px PNG -> downscaled to 256px) must execute exactly 1 SQL.
 	sqlCnt.Store(0)
 	start := make(chan struct{})
-	var wg sync.WaitGroup
+	var ready, wg sync.WaitGroup
 	etags := make([]string, 32)
 	for i := 0; i < 32; i++ {
+		ready.Add(1)
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
+			ready.Done()
 			<-start
 			w := httptest.NewRecorder()
 			g.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/icon/products/prd_sf_icon", nil))
@@ -166,6 +168,7 @@ func TestRouterSingleflightIconStampedeAnd404And304(t *testing.T) {
 			etags[idx] = w.Header().Get("ETag")
 		}(i)
 	}
+	ready.Wait()
 	close(start)
 	wg.Wait()
 	if got := sqlCnt.Load(); got != 1 {
@@ -191,9 +194,11 @@ func TestRouterSingleflightIconStampedeAnd404And304(t *testing.T) {
 	sqlCnt.Store(0)
 	start = make(chan struct{})
 	for i := 0; i < 32; i++ {
+		ready.Add(1)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			ready.Done()
 			<-start
 			w := httptest.NewRecorder()
 			g.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/icon/app_sf_icon", nil))
@@ -202,36 +207,53 @@ func TestRouterSingleflightIconStampedeAnd404And304(t *testing.T) {
 			}
 		}()
 	}
+	ready.Wait()
 	close(start)
 	wg.Wait()
 	if got := sqlCnt.Load(); got != 1 {
 		t.Fatalf("32-way cold AppIcon ran %d SQL, want 1", got)
 	}
 
-	// 32 concurrent 404 requests coalesce to 1 SQL and leave no stuck state for subsequent requests.
+	// 32 concurrent 404 requests coalesce + negatively cache to strictly 1 SQL even when staggered.
 	sqlCnt.Store(0)
 	start = make(chan struct{})
 	for i := 0; i < 32; i++ {
+		ready.Add(1)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			ready.Done()
 			<-start
 			w := httptest.NewRecorder()
-			g.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/icon/products/does-not-exist", nil))
+			g.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/icon/products/prd_future_icon", nil))
 			if w.Code != http.StatusNotFound {
 				t.Errorf("missing icon status=%d, want 404", w.Code)
 			}
 		}()
 	}
+	ready.Wait()
 	close(start)
 	wg.Wait()
 	if got := sqlCnt.Load(); got != 1 {
 		t.Fatalf("32-way missing ProductIcon ran %d SQL, want 1", got)
 	}
+	// Follow-up sequential 404 hits the negative cache with 0 SQL.
+	sqlCnt.Store(0)
 	wNext := httptest.NewRecorder()
-	g.ServeHTTP(wNext, httptest.NewRequest(http.MethodGet, "/icon/products/does-not-exist", nil))
-	if wNext.Code != http.StatusNotFound {
-		t.Fatalf("sequential 404 status=%d, want 404", wNext.Code)
+	g.ServeHTTP(wNext, httptest.NewRequest(http.MethodGet, "/icon/products/prd_future_icon", nil))
+	if wNext.Code != http.StatusNotFound || sqlCnt.Load() != 0 {
+		t.Fatalf("negative-cached 404: status=%d sql=%d, want 404/0", wNext.Code, sqlCnt.Load())
+	}
+
+	// Creating the product invalidates the icons domain, evicting the negative 404 cache immediately.
+	futureProd := store.Product{ID: "prd_future_icon", Slug: "future-icon", Name: "Future Icon", IconPath: iconPath, Published: true}
+	if err := db.Create(&futureProd).Error; err != nil {
+		t.Fatal(err)
+	}
+	wCreated := httptest.NewRecorder()
+	g.ServeHTTP(wCreated, httptest.NewRequest(http.MethodGet, "/icon/products/prd_future_icon", nil))
+	if wCreated.Code != http.StatusOK || wCreated.Body.Len() == 0 {
+		t.Fatalf("after product creation, expected 200 OK icon, got status=%d len=%d", wCreated.Code, wCreated.Body.Len())
 	}
 }
 
