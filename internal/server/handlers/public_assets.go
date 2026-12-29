@@ -828,15 +828,9 @@ func Download(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 		storageState := releaseStorageState(cfg, rel)
 		recordDownload := func(channel string) {
 			extra := encodeDownloadExtra(channel, availSources, storageState, rel.SHA256)
-			_ = db.Transaction(func(tx *gorm.DB) error {
-				// Raw SQL on purpose: it skips the cache-invalidation callbacks, so a
-				// download does not flush every cached page. Cached download counts
-				// lag by at most cacheTTL.
-				_ = tx.Exec("UPDATE releases SET download_count = download_count + 1 WHERE id = ?", rel.ID).Error
-				return tx.Create(&store.Event{
-					Type: "download", ProductID: productID, AppID: rel.AppID, VariantID: rel.VariantID, ReleaseID: rel.ID,
-					SessionID: sid, DeviceID: devID, Status: "ok", IP: c.ClientIP(), UA: c.Request.UserAgent(), Extra: extra,
-				}).Error
+			recordDownloadTelemetry(db, rel.ID, store.Event{
+				Type: "download", ProductID: productID, AppID: rel.AppID, VariantID: rel.VariantID, ReleaseID: rel.ID,
+				SessionID: sid, DeviceID: devID, Status: "ok", IP: c.ClientIP(), UA: c.Request.UserAgent(), Extra: extra,
 			})
 		}
 		recordDownloadFailure := func(code string) {

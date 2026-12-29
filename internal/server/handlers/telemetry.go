@@ -383,8 +383,20 @@ func resolveBoundDeviceID(db *gorm.DB, c *gin.Context) string {
 
 // resolveDeviceIDBySession maps a browser session ID to the most recently enrolled
 // iOS device, allowing cookie-less iOS appstored requests (manifest/download) that
-// carry ?sid=... to correlate back to the device.
+// carry ?sid=... to correlate back to the device. When the async telemetry writer
+// is active for db, lookup is deferred to the background flusher so hot HTTP
+// handlers avoid synchronous SQLite reads.
 func resolveDeviceIDBySession(db *gorm.DB, sessionID string) string {
+	if db == nil || sessionID == "" {
+		return ""
+	}
+	if asyncTelemetryFor(db) != nil {
+		return deferredDeviceIDSentinel
+	}
+	return resolveDeviceIDBySessionSync(db, sessionID)
+}
+
+func resolveDeviceIDBySessionSync(db *gorm.DB, sessionID string) string {
 	if db == nil || sessionID == "" {
 		return ""
 	}
@@ -401,17 +413,9 @@ func resolveDeviceIDBySession(db *gorm.DB, sessionID string) string {
 		tc.mu.RUnlock()
 	}
 
-	var devID string
-	var reg store.UDIDNonce
-	if err := db.Select("device_id").Where("session_id = ? AND device_id <> ''", sessionID).
-		Order("created_at desc").Take(&reg).Error; err == nil && reg.DeviceID != "" {
-		devID = reg.DeviceID
-	} else {
-		var ev store.Event
-		if err := db.Select("device_id").Where("session_id = ? AND device_id <> ''", sessionID).
-			Order("ts desc").Take(&ev).Error; err == nil && ev.DeviceID != "" {
-			devID = ev.DeviceID
-		}
+	devID := lookupDeviceIDBySessionNonce(db, sessionID)
+	if devID == "" {
+		devID = lookupDeviceIDBySessionEvent(db, sessionID)
 	}
 
 	if tc != nil && ttl > 0 && dcStillAtGen(dc, gen) {
@@ -427,6 +431,24 @@ func resolveDeviceIDBySession(db *gorm.DB, sessionID string) string {
 		tc.mu.Unlock()
 	}
 	return devID
+}
+
+func lookupDeviceIDBySessionNonce(db *gorm.DB, sessionID string) string {
+	var reg store.UDIDNonce
+	if err := db.Select("device_id").Where("session_id = ? AND device_id <> ''", sessionID).
+		Order("created_at desc").Take(&reg).Error; err == nil && reg.DeviceID != "" {
+		return reg.DeviceID
+	}
+	return ""
+}
+
+func lookupDeviceIDBySessionEvent(db *gorm.DB, sessionID string) string {
+	var ev store.Event
+	if err := db.Select("device_id").Where("session_id = ? AND device_id <> ''", sessionID).
+		Order("ts desc").Take(&ev).Error; err == nil && ev.DeviceID != "" {
+		return ev.DeviceID
+	}
+	return ""
 }
 
 // resolveSessionIDForDevice finds the most recent browser session linked to a device.
@@ -533,31 +555,24 @@ func recordTelemetryEvent(db *gorm.DB, ev store.Event) {
 	if db == nil || ev.Type == "" {
 		return
 	}
-	ev.Type = sanitizeTelemetryToken(ev.Type, 48)
-	if ev.Type == "" {
+	prepared, deferDevice, ok := prepareTelemetryEvent(ev)
+	if !ok {
 		return
 	}
-	ev.SessionID = normalizeSessionID(ev.SessionID)
-	ev.Status = sanitizeTelemetryToken(ev.Status, 24)
-	ev.ErrorCode = sanitizeTelemetryToken(ev.ErrorCode, 64)
-	ev.ProductID = truncateString(strings.TrimSpace(ev.ProductID), 64)
-	ev.AppID = truncateString(strings.TrimSpace(ev.AppID), 64)
-	ev.VariantID = truncateString(strings.TrimSpace(ev.VariantID), 64)
-	ev.ReleaseID = truncateString(strings.TrimSpace(ev.ReleaseID), 64)
-	ev.DeviceID = truncateString(strings.TrimSpace(ev.DeviceID), 64)
-	ev.IP = truncateString(strings.TrimSpace(ev.IP), 64)
-	ev.UA = truncateString(strings.TrimSpace(ev.UA), 255)
-	if ev.DurationMs < 0 {
-		ev.DurationMs = 0
+	if w := asyncTelemetryFor(db); w != nil && w.enqueueEvent(prepared, deferDevice) {
+		if prepared.SessionID != "" && prepared.DeviceID != "" {
+			cacheSessionDevice(db, prepared.SessionID, prepared.DeviceID)
+		}
+		return
 	}
-	if ev.ProductID == "" {
-		ev.ProductID = resolveProductIDForEvent(db, "", ev.VariantID, ev.ReleaseID)
+	if deferDevice && prepared.DeviceID == "" && prepared.SessionID != "" {
+		prepared.DeviceID = resolveDeviceIDBySessionSync(db, prepared.SessionID)
 	}
-	if ev.Ts.IsZero() {
-		ev.Ts = time.Now()
+	if prepared.ProductID == "" {
+		prepared.ProductID = resolveProductIDForEvent(db, "", prepared.VariantID, prepared.ReleaseID)
 	}
-	if err := db.Create(&ev).Error; err == nil && ev.SessionID != "" && ev.DeviceID != "" {
-		cacheSessionDevice(db, ev.SessionID, ev.DeviceID)
+	if err := db.Create(&prepared).Error; err == nil && prepared.SessionID != "" && prepared.DeviceID != "" {
+		cacheSessionDevice(db, prepared.SessionID, prepared.DeviceID)
 	}
 }
 
@@ -2502,7 +2517,7 @@ func AdminTelemetryTrace(db *gorm.DB) gin.HandlerFunc {
 
 		// If started from session_id, discover linked device_id.
 		if deviceID == "" && sessionID != "" {
-			if linked := resolveDeviceIDBySession(qdb, sessionID); linked != "" {
+			if linked := resolveDeviceIDBySessionSync(qdb, sessionID); linked != "" {
 				deviceID = linked
 				if qdb.Where("id = ?", deviceID).First(&dev).Error == nil {
 					hasDev = true

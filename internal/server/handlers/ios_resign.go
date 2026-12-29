@@ -455,6 +455,9 @@ func recordResign(db *gorm.DB, cfg *config.Config, rel store.Release, err error)
 		if cfg != nil && cfg.Server.Serverless {
 			notifyDevicesReadyAfterResign(db, cfg, rel, devs)
 		} else {
+			// Ensure GORM read-cache callbacks are registered on the caller
+			// goroutine before spawning the async webhook goroutine.
+			_ = cacheFor(db)
 			go notifyDevicesReadyAfterResign(db, cfg, rel, devs)
 		}
 	}
