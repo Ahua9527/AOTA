@@ -102,13 +102,13 @@ type UploadSession struct {
 	RequestKey         string `gorm:"size:128"` // optional, see UploadReceipt
 	SourceSHA256       string `gorm:"size:64"`
 	TransferMs         int64
-	Status             string     `gorm:"index;size:16"` // uploading, processing, done or failed
+	Status             string     `gorm:"size:16;index:idx_upload_sessions_status_created,priority:1;index:idx_upload_sessions_status_updated,priority:1"` // uploading, processing, done or failed
 	LeaseUntil         *time.Time `gorm:"index"`
 	ErrorStatus        int
-	ErrorCode          string `gorm:"size:64"`
-	ErrorMessage       string `gorm:"type:text"`
-	CreatedAt          time.Time
-	UpdatedAt          time.Time
+	ErrorCode          string    `gorm:"size:64"`
+	ErrorMessage       string    `gorm:"type:text"`
+	CreatedAt          time.Time `gorm:"index:idx_upload_sessions_status_created,priority:2"`
+	UpdatedAt          time.Time `gorm:"index:idx_upload_sessions_status_updated,priority:2"`
 }
 
 // ResignJob persists an asynchronous iOS re-signing job so serverless workers
@@ -129,17 +129,17 @@ type ResignJob struct {
 
 type Variant struct {
 	ID            string    `gorm:"primaryKey;size:64" json:"id"`
-	ProductID     string    `gorm:"index;index:idx_variants_prod_pub_sort,priority:1;size:64" json:"product_id"`
-	Platform      string    `gorm:"index;index:idx_variants_plat_created,priority:1;size:16" json:"platform"`
+	ProductID     string    `gorm:"index:idx_variants_prod_pub_sort,priority:1;index:idx_variants_prod_plat_pub_sort,priority:1;size:64" json:"product_id"`
+	Platform      string    `gorm:"index:idx_variants_plat_created,priority:1;index:idx_variants_prod_plat_pub_sort,priority:2;size:16" json:"platform"`
 	Identifier    string    `gorm:"index;size:255" json:"identifier"`
 	DisplayName   string    `gorm:"size:255" json:"display_name"`
 	Arch          string    `gorm:"size:32" json:"arch"`
 	InstallerType string    `gorm:"size:32" json:"installer_type"`
 	MinOS         string    `gorm:"size:64" json:"min_os"`
-	Published     bool      `gorm:"default:true;index;index:idx_variants_prod_pub_sort,priority:2" json:"published"`
-	SortOrder     int       `gorm:"default:0;index:idx_variants_prod_pub_sort,priority:3" json:"sort_order"`
+	Published     bool      `gorm:"default:true;index;index:idx_variants_prod_pub_sort,priority:2;index:idx_variants_prod_plat_pub_sort,priority:3" json:"published"`
+	SortOrder     int       `gorm:"default:0;index:idx_variants_prod_pub_sort,priority:3;index:idx_variants_prod_plat_pub_sort,priority:4" json:"sort_order"`
 	LegacyAppID   *string   `gorm:"uniqueIndex;size:64" json:"legacy_app_id,omitempty"`
-	CreatedAt     time.Time `gorm:"index:idx_variants_prod_pub_sort,priority:4;index:idx_variants_plat_created,priority:2" json:"created_at"`
+	CreatedAt     time.Time `gorm:"index:idx_variants_prod_pub_sort,priority:4;index:idx_variants_prod_plat_pub_sort,priority:5;index:idx_variants_plat_created,priority:2" json:"created_at"`
 	UpdatedAt     time.Time `json:"updated_at"`
 }
 
@@ -155,11 +155,11 @@ type App struct {
 }
 
 type Release struct {
-	ID                 string    `gorm:"primaryKey;size:64" json:"id"`
-	AppID              string    `gorm:"index;index:idx_releases_app_created,priority:1;size:64" json:"app_id"`
-	VariantID          string    `gorm:"index;index:idx_releases_var_build_created,priority:1;size:64" json:"variant_id"`
+	ID                 string    `gorm:"primaryKey;size:64;index:idx_releases_var_lan_build_created,priority:5,sort:desc" json:"id"`
+	AppID              string    `gorm:"index:idx_releases_app_build_created,priority:1;size:64" json:"app_id"`
+	VariantID          string    `gorm:"index:idx_releases_var_build_created,priority:1;index:idx_releases_var_lan_build_created,priority:1;index:idx_releases_var_created,priority:1;index:idx_releases_var_dl,priority:1;size:64" json:"variant_id"`
 	Version            string    `gorm:"size:64" json:"version"`
-	Build              int64     `gorm:"index;index:idx_releases_var_build_created,priority:2,sort:desc" json:"build"`
+	Build              int64     `gorm:"index;index:idx_releases_var_build_created,priority:2,sort:desc;index:idx_releases_var_lan_build_created,priority:3,sort:desc;index:idx_releases_app_build_created,priority:2,sort:desc" json:"build"`
 	Changelog          string    `gorm:"type:text" json:"changelog"`
 	MinOS              string    `gorm:"size:64" json:"min_os"`
 	SizeBytes          int64     `json:"size_bytes"`
@@ -170,11 +170,11 @@ type Release struct {
 	MimeType           string    `gorm:"size:128" json:"mime_type"`
 	Notarized          bool      `json:"notarized"`
 	SparkleEdSignature string    `gorm:"size:128" json:"sparkle_ed_signature,omitempty"`
-	DownloadCount      int64     `gorm:"index" json:"download_count"`
+	DownloadCount      int64     `gorm:"index;index:idx_releases_var_dl,priority:2" json:"download_count"`
 	Channel            string    `gorm:"size:64" json:"channel"`
-	DeviceFamily       string    `gorm:"size:32" json:"device_family"`        // iOS only: "iphone", "ipad" or "iphone,ipad"
-	LANOnly            bool      `gorm:"index;default:false" json:"lan_only"` // published through the office cache, not in S3 yet
-	CreatedAt          time.Time `gorm:"index;index:idx_releases_var_build_created,priority:3,sort:desc;index:idx_releases_app_created,priority:2,sort:desc" json:"created_at"`
+	DeviceFamily       string    `gorm:"size:32" json:"device_family"`                                                      // iOS only: "iphone", "ipad" or "iphone,ipad"
+	LANOnly            bool      `gorm:"default:false;index:idx_releases_var_lan_build_created,priority:2" json:"lan_only"` // published through the office cache, not in S3 yet
+	CreatedAt          time.Time `gorm:"index;index:idx_releases_var_build_created,priority:3,sort:desc;index:idx_releases_var_lan_build_created,priority:4,sort:desc;index:idx_releases_var_created,priority:2,sort:desc;index:idx_releases_app_build_created,priority:3,sort:desc" json:"created_at"`
 }
 
 type AuthToken struct {
@@ -207,16 +207,16 @@ type AccessTokenProduct struct {
 
 type Event struct {
 	ID         uint      `gorm:"primaryKey"`
-	Ts         time.Time `gorm:"autoCreateTime;index:,sort:desc;index:idx_events_type_ts,priority:2,sort:desc;index:idx_events_var_ts,priority:2,sort:desc;index:idx_events_rel_ts,priority:2,sort:desc;index:idx_events_app_ts,priority:2,sort:desc;index:idx_events_prod_ts,priority:2,sort:desc;index:idx_events_sess_ts,priority:2,sort:desc;index:idx_events_dev_ts,priority:2,sort:desc"`
+	Ts         time.Time `gorm:"autoCreateTime;index:,sort:desc;index:idx_events_type_ts,priority:2,sort:desc;index:idx_events_var_ts,priority:2,sort:desc;index:idx_events_rel_ts,priority:2,sort:desc;index:idx_events_app_ts,priority:2,sort:desc;index:idx_events_prod_ts,priority:2,sort:desc;index:idx_events_sess_ts,priority:2,sort:desc;index:idx_events_dev_ts,priority:2,sort:desc;index:idx_events_status_ts,priority:2,sort:desc;index:idx_events_error_code_ts,priority:2,sort:desc"`
 	Type       string    `gorm:"size:48;index:idx_events_type_ts,priority:1"`
 	ProductID  string    `gorm:"size:64;index:idx_events_prod_ts,priority:1"`
 	AppID      string    `gorm:"size:64;index:idx_events_app_ts,priority:1"`
-	VariantID  string    `gorm:"size:64;index;index:idx_events_var_ts,priority:1"`
+	VariantID  string    `gorm:"size:64;index:idx_events_var_ts,priority:1"`
 	ReleaseID  string    `gorm:"size:64;index:idx_events_rel_ts,priority:1"`
 	SessionID  string    `gorm:"size:64;index:idx_events_sess_ts,priority:1"`
 	DeviceID   string    `gorm:"size:64;index:idx_events_dev_ts,priority:1"`
-	Status     string    `gorm:"size:24;index"`
-	ErrorCode  string    `gorm:"size:64;index"`
+	Status     string    `gorm:"size:24;index:idx_events_status_ts,priority:1"`
+	ErrorCode  string    `gorm:"size:64;index:idx_events_error_code_ts,priority:1"`
 	DurationMs int64     `gorm:"default:0"`
 	IP         string    `gorm:"size:64"`
 	UA         string    `gorm:"size:255"`
@@ -229,10 +229,10 @@ type IOSDevice struct {
 	DeviceName        string     `gorm:"size:128"`
 	Model             string     `gorm:"size:128"`
 	OSVersion         string     `gorm:"size:64"`
-	CreatedAt         time.Time  `gorm:"index" json:"created_at"`
+	CreatedAt         time.Time  `gorm:"index;index:idx_ios_devices_reg_created,priority:2,sort:desc" json:"created_at"`
 	VerifiedAt        *time.Time `json:"verified_at"`
 	LastIP            string     `gorm:"size:64"`
-	AppleRegistered   bool       `gorm:"default:false" json:"apple_registered"`
+	AppleRegistered   bool       `gorm:"default:false;index:idx_ios_devices_reg_created,priority:1" json:"apple_registered"`
 	AppleRegisteredAt *time.Time `json:"apple_registered_at"`
 	AppleDeviceID     string     `gorm:"size:64" json:"apple_device_id"`
 }
@@ -242,7 +242,7 @@ type DeviceAppBinding struct {
 	DeviceID  string    `gorm:"index;size:64" json:"device_id"`
 	UDID      string    `gorm:"index;index:idx_bindings_var_udid,priority:2;size:128" json:"udid"`
 	AppID     string    `gorm:"index;size:64" json:"app_id"`
-	VariantID string    `gorm:"index;index:idx_bindings_var_udid,priority:1;size:64" json:"variant_id"`
+	VariantID string    `gorm:"index:idx_bindings_var_udid,priority:1;size:64" json:"variant_id"`
 	CreatedAt time.Time `json:"created_at"`
 }
 
@@ -281,7 +281,7 @@ type UDIDNonce struct {
 	DeviceName       string     `gorm:"size:128" json:"-"` // typed on the install page; iOS no longer sends DEVICE_NAME
 	DeviceID         string     `gorm:"size:64;index" json:"-"`
 	SessionID        string     `gorm:"size:64;index" json:"-"`
-	BrowserTokenHash string     `gorm:"size:64;index;index:idx_nonces_token_used,priority:1" json:"-"`
+	BrowserTokenHash string     `gorm:"size:64;index:idx_nonces_token_used,priority:1" json:"-"`
 	ClaimTokenHash   string     `gorm:"size:64;index" json:"-"`
 	ClaimExpiresAt   *time.Time `json:"-"`
 	ClaimUsed        bool       `gorm:"default:false" json:"-"`

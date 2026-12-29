@@ -512,3 +512,193 @@ func TestAutoMigrateFastSkipWithOpenDBWALSplitPool(t *testing.T) {
 		t.Fatalf("reopen AutoMigrate: %v", err)
 	}
 }
+
+func TestSchemaFingerprintTracksCustomAndDroppedIndexes(t *testing.T) {
+	base, err := computeSchemaFingerprintWithIndexSpecs(migratedModels(), schemaMigrationVersion, legacyDroppedIndexes, customSchemaIndexes)
+	if err != nil {
+		t.Fatalf("base fingerprint: %v", err)
+	}
+
+	// Reordering dropped and custom index slices must be deterministic.
+	revDropped := append([]string(nil), legacyDroppedIndexes...)
+	for i, j := 0, len(revDropped)-1; i < j; i, j = i+1, j-1 {
+		revDropped[i], revDropped[j] = revDropped[j], revDropped[i]
+	}
+	revCustom := append([]customSchemaIndex(nil), customSchemaIndexes...)
+	for i, j := 0, len(revCustom)-1; i < j; i, j = i+1, j-1 {
+		revCustom[i], revCustom[j] = revCustom[j], revCustom[i]
+	}
+	gotRev, err := computeSchemaFingerprintWithIndexSpecs(migratedModels(), schemaMigrationVersion, revDropped, revCustom)
+	if err != nil || gotRev != base {
+		t.Fatalf("reordered index specs changed fingerprint: got %q want %q err=%v", gotRev, base, err)
+	}
+
+	// Adding a dropped legacy index must alter fingerprint.
+	moreDropped := append(append([]string(nil), legacyDroppedIndexes...), "idx_extra_legacy")
+	fpDropped, err := computeSchemaFingerprintWithIndexSpecs(migratedModels(), schemaMigrationVersion, moreDropped, customSchemaIndexes)
+	if err != nil || fpDropped == base {
+		t.Fatalf("changing dropped indexes did not change fingerprint: %q (err=%v)", fpDropped, err)
+	}
+
+	// Adding or editing a custom expression/partial index must alter fingerprint.
+	moreCustom := append(append([]customSchemaIndex(nil), customSchemaIndexes...), customSchemaIndex{
+		name: "idx_extra_custom",
+		ddl:  "CREATE INDEX IF NOT EXISTS `idx_extra_custom` ON `events`(`id`)",
+	})
+	fpCustom, err := computeSchemaFingerprintWithIndexSpecs(migratedModels(), schemaMigrationVersion, legacyDroppedIndexes, moreCustom)
+	if err != nil || fpCustom == base {
+		t.Fatalf("adding custom index did not change fingerprint: %q (err=%v)", fpCustom, err)
+	}
+
+	editedCustom := append([]customSchemaIndex(nil), customSchemaIndexes...)
+	editedCustom[0].ddl += " WHERE `ud_id` <> ''"
+	fpEdited, err := computeSchemaFingerprintWithIndexSpecs(migratedModels(), schemaMigrationVersion, legacyDroppedIndexes, editedCustom)
+	if err != nil || fpEdited == base {
+		t.Fatalf("editing custom index DDL did not change fingerprint: %q (err=%v)", fpEdited, err)
+	}
+}
+
+// TestAutoMigrateUpgradeFromLegacyFingerprintOnWALSplitPool verifies the full
+// PR #101 (fingerprint fast-skip) x PR #102 (reconcileSchemaIndexes) x PR #103
+// (walSplitPool) interaction: upgrading a 0001_init.sql database carrying a
+// stale PR #101 fingerprint warms readDB statements before migration, triggers
+// full AutoMigrate + reconcileSchemaIndexes, invalidates walSplitPool read
+// statements/connections, exposes all new indexes on readDB immediately, and
+// fast-skips on subsequent restarts.
+func TestAutoMigrateUpgradeFromLegacyFingerprintOnWALSplitPool(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wal_pr101_to_pr102.db")
+	db, err := OpenDB(path)
+	if err != nil {
+		t.Fatalf("OpenDB: %v", err)
+	}
+	t.Cleanup(func() { _ = CloseDB(db) })
+
+	pool := walPoolFromDB(db)
+	if pool == nil {
+		t.Fatalf("expected file-backed OpenDB to use walSplitPool")
+	}
+
+	initSQL := filepath.Join("..", "..", "deploy", "cloudflare", "migrations", "0001_init.sql")
+	execSQLFile(t, db, initSQL)
+
+	// Simulate an existing PR #101 database with a pre-PR-#102 schema fingerprint
+	// and live rows across affected tables.
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	if err := db.Create(&ServerKey{Name: schemaFingerprintKey, Value: []byte("v1:pr101-pre-index-hygiene-digest")}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&Product{ID: "prd_w1", Slug: "wal-upgrade", Name: "WAL Upgrade", Published: true, CreatedAt: now, UpdatedAt: now}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&Variant{ID: "var_w1", ProductID: "prd_w1", Platform: "macos", Identifier: "com.wal.mac", Published: true, CreatedAt: now, UpdatedAt: now}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&Release{ID: "rel_w1", AppID: "app_w1", VariantID: "var_w1", Version: "1.0.0", Build: 10, LANOnly: false, CreatedAt: now}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&Release{ID: "rel_w2", AppID: "app_w1", VariantID: "var_w1", Version: "1.0.1", Build: 11, LANOnly: true, SHA256: "deadbeef", SizeBytes: 4096, CreatedAt: now.Add(time.Minute)}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&IOSDevice{ID: "dev_w1", UDID: "00008130-WALUPGRADE01", DeviceName: "WAL Phone", AppleRegistered: false, CreatedAt: now}).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	// Warm readDB prepared statement cache BEFORE upgrade so stale pre-DDL
+	// statements exist in walSplitPool.readStmts.
+	var preDev IOSDevice
+	if err := db.Where("LOWER(ud_id) = LOWER(?)", "00008130-walupgrade01").First(&preDev).Error; err != nil || preDev.ID != "dev_w1" {
+		t.Fatalf("pre-upgrade readDB query failed: dev=%+v err=%v", preDev, err)
+	}
+	var preRel Release
+	if err := db.Where("variant_id = ? AND lan_only = ?", "var_w1", false).Order("build desc, created_at desc").First(&preRel).Error; err != nil || preRel.ID != "rel_w1" {
+		t.Fatalf("pre-upgrade release readDB query failed: rel=%+v err=%v", preRel, err)
+	}
+
+	// Upgrade via AutoMigrate: stale PR #101 fingerprint must trigger full
+	// AutoMigrate + reconcileSchemaIndexes and invalidate walSplitPool readDB.
+	if err := AutoMigrate(db); err != nil {
+		t.Fatalf("AutoMigrate upgrade on walSplitPool: %v", err)
+	}
+
+	// Verify readDB itself (not just writeDB) immediately observes the updated
+	// index catalog and compiles plans using the new composite/expression indexes.
+	var readIdxs []string
+	if err := db.Raw("SELECT name FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_autoindex_%'").Scan(&readIdxs).Error; err != nil {
+		t.Fatalf("readDB index listing failed: %v", err)
+	}
+	idxSet := make(map[string]bool, len(readIdxs))
+	for _, n := range readIdxs {
+		idxSet[n] = true
+	}
+	for _, dropped := range legacyDroppedIndexes {
+		if idxSet[dropped] {
+			t.Fatalf("readDB still sees dropped legacy index %s after upgrade", dropped)
+		}
+	}
+	for _, want := range []string{
+		"idx_ios_devices_ud_id_lower",
+		"idx_releases_lan_only_active",
+		"idx_releases_var_lan_build_created",
+		"idx_variants_prod_plat_pub_sort",
+	} {
+		if !idxSet[want] {
+			t.Fatalf("readDB missing expected new index %s after upgrade", want)
+		}
+	}
+
+	// Verify EXPLAIN QUERY PLAN executed directly on pool.readDB uses new indexes.
+	explainOnReadDB := func(q string, args ...any) string {
+		t.Helper()
+		rows, err := pool.readDB.Query("EXPLAIN QUERY PLAN "+q, args...)
+		if err != nil {
+			t.Fatalf("readDB EXPLAIN QUERY PLAN failed: %v", err)
+		}
+		defer rows.Close()
+		var lines []string
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+				t.Fatal(err)
+			}
+			lines = append(lines, detail)
+		}
+		return strings.Join(lines, " | ")
+	}
+	udidPlan := explainOnReadDB("SELECT * FROM ios_devices WHERE LOWER(ud_id) = LOWER(?) LIMIT 1", "00008130-walupgrade01")
+	if !strings.Contains(udidPlan, "idx_ios_devices_ud_id_lower") || strings.Contains(udidPlan, "SCAN ios_devices") {
+		t.Fatalf("readDB did not pick idx_ios_devices_ud_id_lower after upgrade: %s", udidPlan)
+	}
+	lanPlan := explainOnReadDB("SELECT id, sha256, size_bytes FROM releases WHERE lan_only AND id > ? ORDER BY id LIMIT 500", "")
+	if !strings.Contains(lanPlan, "COVERING INDEX idx_releases_lan_only_active") {
+		t.Fatalf("readDB did not pick idx_releases_lan_only_active after upgrade: %s", lanPlan)
+	}
+
+	// Re-execute the warmed queries through db (readDB) to ensure zero stale stmt errors.
+	var postDev IOSDevice
+	if err := db.Where("LOWER(ud_id) = LOWER(?)", "00008130-walupgrade01").First(&postDev).Error; err != nil || postDev.ID != "dev_w1" {
+		t.Fatalf("post-upgrade readDB query failed: dev=%+v err=%v", postDev, err)
+	}
+
+	// Verify fingerprint updated and subsequent restart fast-skips in 1 SQL.
+	wantFP, err := currentSchemaFingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved ServerKey
+	if err := db.Where("name = ?", schemaFingerprintKey).Take(&saved).Error; err != nil || string(saved.Value) != wantFP {
+		t.Fatalf("updated fingerprint = %q (err=%v), want %q", string(saved.Value), err, wantFP)
+	}
+	if err := CloseDB(db); err != nil {
+		t.Fatalf("CloseDB: %v", err)
+	}
+
+	countDB, counter := openCountingSQLite(t, path)
+	counter.Store(0)
+	if err := AutoMigrate(countDB); err != nil {
+		t.Fatalf("fast-skip restart after upgrade: %v", err)
+	}
+	if got := counter.Load(); got != 1 {
+		t.Fatalf("expected 1 SQL on fast-skip restart after PR #101->#102 upgrade, got %d", got)
+	}
+}
