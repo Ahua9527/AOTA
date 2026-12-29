@@ -3,6 +3,13 @@ package handlers
 import (
 	"archive/zip"
 	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"image"
 	"image/color"
@@ -11,6 +18,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,6 +28,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/Ahua9527/AOTA/internal/config"
+	s3client "github.com/Ahua9527/AOTA/internal/s3"
 	"github.com/Ahua9527/AOTA/internal/store"
 )
 
@@ -307,6 +317,94 @@ func BenchmarkExtractAPKIconHeuristic(b *testing.B) {
 		icon := extractAPKIconHeuristic(apkPath)
 		if icon == "" {
 			b.Fatalf("expected icon")
+		}
+	}
+}
+
+func BenchmarkDetectDMGNotarizationS3Range100MB(b *testing.B) {
+	dmg := makeStapledDMGBytes(100 << 20)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rng := r.Header.Get("Range")
+		if strings.HasPrefix(rng, "bytes=") {
+			parts := strings.SplitN(strings.TrimPrefix(rng, "bytes="), "-", 2)
+			s, _ := strconv.Atoi(parts[0])
+			e, _ := strconv.Atoi(parts[1])
+			if e >= len(dmg) {
+				e = len(dmg) - 1
+			}
+			slice := dmg[s : e+1]
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", s, e, len(dmg)))
+			w.Header().Set("Content-Length", strconv.Itoa(len(slice)))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(slice)
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(dmg)))
+		_, _ = w.Write(dmg)
+	}))
+	defer srv.Close()
+
+	cloud := s3client.NewClient(srv.URL, "bucket", "ak", "sk")
+	ctx := context.Background()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ra, err := s3client.NewRangeReaderAt(ctx, cloud, "uploads/app.dmg", int64(len(dmg)))
+		if err != nil {
+			b.Fatal(err)
+		}
+		if !detectMacNotarizationReaderAt(".dmg", ra, ra.Size()) {
+			b.Fatal("expected notarized=true")
+		}
+	}
+}
+
+func BenchmarkAppleClientCacheHit(b *testing.B) {
+	resetAppleClientCache()
+	b.Cleanup(resetAppleClientCache)
+	pk, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		b.Fatal(err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(pk)
+	if err != nil {
+		b.Fatal(err)
+	}
+	pemKey := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))
+
+	if _, err := getCachedAppleClient("KEY_B", "ISS_B", pemKey, "TEAM_B"); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := getCachedAppleClient("KEY_B", "ISS_B", pemKey, "TEAM_B"); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkGCPMetadataTokenCacheHit(b *testing.B) {
+	resetGCPMetadataTokenCache()
+	b.Cleanup(resetGCPMetadataTokenCache)
+	metaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok-bench", "expires_in": 3600})
+	}))
+	defer metaSrv.Close()
+	oldURL := gcpMetadataTokenURL
+	gcpMetadataTokenURL = metaSrv.URL
+	defer func() { gcpMetadataTokenURL = oldURL }()
+
+	ctx := context.Background()
+	if _, err := fetchGCPMetadataToken(ctx); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := fetchGCPMetadataToken(ctx); err != nil {
+			b.Fatal(err)
 		}
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -15,8 +16,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -560,5 +563,253 @@ func TestProductIconS3RoundTripAndDelete(t *testing.T) {
 	mu.Unlock()
 	if stillThere {
 		t.Fatal("expected S3 icon object to be deleted with product")
+	}
+}
+
+func makePaddedTestIPA(t *testing.T, payloadMB int, icon []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	plistBytes, err := plist.Marshal(map[string]any{
+		"CFBundleDisplayName":        "RangeApp",
+		"CFBundleIdentifier":         "com.example.rangeapp",
+		"CFBundleShortVersionString": "1.0.0",
+		"CFBundleVersion":            "7",
+		"CFBundleIcons": map[string]any{
+			"CFBundlePrimaryIcon": map[string]any{
+				"CFBundleIconFiles": []string{"AppIcon60x60"},
+			},
+		},
+	}, plist.XMLFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pw, err := zw.Create("Payload/RangeApp.app/Info.plist")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = pw.Write(plistBytes)
+
+	iw, err := zw.Create("Payload/RangeApp.app/AppIcon60x60@2x.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = iw.Write(icon)
+
+	chunk := make([]byte, 1<<20)
+	for i := range chunk {
+		chunk[i] = byte((i*37 + 13) & 0xff)
+	}
+	bw, err := zw.CreateHeader(&zip.FileHeader{Name: "Payload/RangeApp.app/RangeApp", Method: zip.Store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < payloadMB; i++ {
+		_, _ = bw.Write(chunk)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestAdminRefreshProductIconS3RangeZeroDisk(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	withUploadWorkdir(t)
+	tmpDir := t.TempDir()
+	t.Setenv("TMPDIR", tmpDir)
+
+	wantIcon := makeTestPNG(t, 120, 120, color.RGBA{R: 35, G: 140, B: 235, A: 255})
+	ipa := makePaddedTestIPA(t, 12, wantIcon)
+
+	var rangeReqs, fullGets, bytesSent atomic.Int64
+	s3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			w.Header().Set("Content-Length", strconv.Itoa(len(ipa)))
+			w.Header().Set("Accept-Ranges", "bytes")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		rng := r.Header.Get("Range")
+		if strings.HasPrefix(rng, "bytes=") {
+			rangeReqs.Add(1)
+			parts := strings.SplitN(strings.TrimPrefix(rng, "bytes="), "-", 2)
+			s, _ := strconv.Atoi(parts[0])
+			e, _ := strconv.Atoi(parts[1])
+			if e >= len(ipa) {
+				e = len(ipa) - 1
+			}
+			slice := ipa[s : e+1]
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", s, e, len(ipa)))
+			w.Header().Set("Content-Length", strconv.Itoa(len(slice)))
+			w.WriteHeader(http.StatusPartialContent)
+			n, _ := w.Write(slice)
+			bytesSent.Add(int64(n))
+			return
+		}
+		fullGets.Add(1)
+		w.Header().Set("Content-Length", strconv.Itoa(len(ipa)))
+		n, _ := w.Write(ipa)
+		bytesSent.Add(int64(n))
+	}))
+	defer s3Srv.Close()
+
+	db := openHandlerTestDB(t)
+	_ = db.Model(&store.SystemSettings{}).Where("id = ?", "default").Updates(map[string]any{
+		"storage_type":  "local",
+		"s3_endpoint":   s3Srv.URL,
+		"s3_bucket":     "bucket",
+		"s3_access_key": "ak",
+		"s3_secret_key": "sk",
+	}).Error
+
+	p := store.Product{ID: "prd_s3range", Slug: "s3-range", Name: "S3 Range", Published: true}
+	v := store.Variant{ID: "var_s3range", ProductID: p.ID, Platform: "ios", Identifier: "com.example.rangeapp", Published: true}
+	rel := store.Release{
+		ID: "rel_s3range", VariantID: v.ID, Version: "1.0.0", Build: 7,
+		FileName: "RangeApp.ipa", FileExt: ".ipa",
+		StoragePath: "s3://uploads/rangeapp.ipa", SizeBytes: int64(len(ipa)),
+	}
+	for _, rec := range []any{&p, &v, &rel} {
+		if err := db.Create(rec).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	r := gin.New()
+	r.POST("/admin/api/products/:productID/icon/refresh", AdminRefreshProductIcon(db, config.Default()))
+	r.GET("/icon/products/:productID", ProductIcon(db))
+
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/admin/api/products/"+p.ID+"/icon/refresh", bytes.NewBufferString(`{}`))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("refresh status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if fullGets.Load() != 0 {
+		t.Fatalf("expected 0 full S3 GETs, got %d", fullGets.Load())
+	}
+	if rangeReqs.Load() < 1 || rangeReqs.Load() > 4 {
+		t.Fatalf("expected 1-4 Range GETs, got %d", rangeReqs.Load())
+	}
+	if bytesSent.Load() >= 2<<20 {
+		t.Fatalf("expected < 2 MiB transferred for 12 MiB IPA, got %d bytes", bytesSent.Load())
+	}
+	if entries, err := os.ReadDir(tmpDir); err != nil || len(entries) != 0 {
+		t.Fatalf("expected 0 temp files written to disk, got %d (err=%v)", len(entries), err)
+	}
+
+	// Verify extracted icon matches exact PNG dimensions.
+	iconRR := httptest.NewRecorder()
+	r.ServeHTTP(iconRR, httptest.NewRequest(http.MethodGet, "/icon/products/"+p.ID, nil))
+	if iconRR.Code != http.StatusOK || !bytes.Equal(iconRR.Body.Bytes(), wantIcon) {
+		t.Fatalf("served icon mismatch: status=%d len=%d want=%d", iconRR.Code, iconRR.Body.Len(), len(wantIcon))
+	}
+}
+
+func TestAdminRefreshProductIconS3RangeFallbacks(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	wantIcon := makeTestPNG(t, 96, 96, color.RGBA{R: 200, G: 70, B: 40, A: 255})
+	ipa := makePaddedTestIPA(t, 2, wantIcon)
+
+	for _, mode := range []string{"reject405", "full200", "mid_range_drop"} {
+		t.Run(mode, func(t *testing.T) {
+			withUploadWorkdir(t)
+			var rangeAttempts, fallbackGets atomic.Int64
+			s3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodHead {
+					w.Header().Set("Content-Length", strconv.Itoa(len(ipa)))
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				rng := r.Header.Get("Range")
+				if rng != "" {
+					n := rangeAttempts.Add(1)
+					switch mode {
+					case "reject405":
+						w.WriteHeader(http.StatusMethodNotAllowed)
+						return
+					case "full200":
+						w.Header().Set("Content-Length", strconv.Itoa(len(ipa)))
+						w.WriteHeader(http.StatusOK)
+						_, _ = w.Write(ipa)
+						return
+					case "mid_range_drop":
+						parts := strings.SplitN(strings.TrimPrefix(rng, "bytes="), "-", 2)
+						s, _ := strconv.Atoi(parts[0])
+						e, _ := strconv.Atoi(parts[1])
+						if e >= len(ipa) {
+							e = len(ipa) - 1
+						}
+						slice := ipa[s : e+1]
+						if n == 2 {
+							if hj, ok := w.(http.Hijacker); ok {
+								if conn, buf, err := hj.Hijack(); err == nil {
+									_, _ = fmt.Fprintf(buf, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes %d-%d/%d\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+										s, e, len(ipa), len(slice))
+									_, _ = buf.Write(slice[:min(512, len(slice))])
+									_ = buf.Flush()
+									_ = conn.Close()
+									return
+								}
+							}
+						}
+						w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", s, e, len(ipa)))
+						w.Header().Set("Content-Length", strconv.Itoa(len(slice)))
+						w.WriteHeader(http.StatusPartialContent)
+						_, _ = w.Write(slice)
+						return
+					}
+				}
+				fallbackGets.Add(1)
+				w.Header().Set("Content-Length", strconv.Itoa(len(ipa)))
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(ipa)
+			}))
+			defer s3Srv.Close()
+
+			db := openHandlerTestDB(t)
+			_ = db.Model(&store.SystemSettings{}).Where("id = ?", "default").Updates(map[string]any{
+				"storage_type":  "local",
+				"s3_endpoint":   s3Srv.URL,
+				"s3_bucket":     "bucket",
+				"s3_access_key": "ak",
+				"s3_secret_key": "sk",
+			}).Error
+
+			p := store.Product{ID: "prd_fb_" + mode, Slug: "fb-" + mode, Name: "FB", Published: true}
+			v := store.Variant{ID: "var_fb_" + mode, ProductID: p.ID, Platform: "ios", Identifier: "com.example.rangeapp", Published: true}
+			rel := store.Release{
+				ID: "rel_fb_" + mode, VariantID: v.ID, Version: "1.0.0", Build: 7,
+				FileName: "RangeApp.ipa", FileExt: ".ipa",
+				StoragePath: "s3://uploads/rangeapp.ipa", SizeBytes: int64(len(ipa)),
+			}
+			for _, rec := range []any{&p, &v, &rel} {
+				if err := db.Create(rec).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			r := gin.New()
+			r.POST("/admin/api/products/:productID/icon/refresh", AdminRefreshProductIcon(db, config.Default()))
+			r.GET("/icon/products/:productID", ProductIcon(db))
+
+			rr := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/admin/api/products/"+p.ID+"/icon/refresh", bytes.NewBufferString(`{}`))
+			req.Header.Set("Content-Type", "application/json")
+			r.ServeHTTP(rr, req)
+			if rr.Code != http.StatusOK {
+				t.Fatalf("%s: expected fallback to succeed with 200, got %d %s", mode, rr.Code, rr.Body.String())
+			}
+			if fallbackGets.Load() != 1 {
+				t.Fatalf("%s: expected 1 fallback full GET, got %d", mode, fallbackGets.Load())
+			}
+			iconRR := httptest.NewRecorder()
+			r.ServeHTTP(iconRR, httptest.NewRequest(http.MethodGet, "/icon/products/"+p.ID, nil))
+			if iconRR.Code != http.StatusOK || !bytes.Equal(iconRR.Body.Bytes(), wantIcon) {
+				t.Fatalf("%s: icon mismatch after fallback: status=%d len=%d", mode, iconRR.Code, iconRR.Body.Len())
+			}
+		})
 	}
 }

@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"archive/zip"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -1215,8 +1216,10 @@ func AdminRefreshProductIcon(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			if ext != ".ipa" && ext != ".apk" && ext != ".dmg" && ext != ".exe" {
 				continue
 			}
+			var iconData []byte
 			localPath := rel.StoragePath
 			cleanupTmp := ""
+			needLocalExtract := true
 			if strings.HasPrefix(rel.StoragePath, "s3://") {
 				cloud, err := getS3()
 				if err != nil {
@@ -1226,30 +1229,41 @@ func AdminRefreshProductIcon(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 					}
 					continue
 				}
-				tmp, err := os.CreateTemp("", "aota-icon-*"+ext)
-				if err != nil {
-					errJSON(c, http.StatusInternalServerError, "IO", err.Error())
-					return
+				key := strings.TrimPrefix(rel.StoragePath, "s3://")
+				if ext == ".ipa" {
+					if rangedIcon, ok := extractIPAIconFromS3Range(ctx, cloud, key, rel.FileName, rel.SizeBytes); ok {
+						iconData = rangedIcon
+						needLocalExtract = false
+					}
 				}
-				tmpPath := tmp.Name()
-				_ = tmp.Close()
-				if _, _, err := downloadS3Object(ctx, cloud, strings.TrimPrefix(rel.StoragePath, "s3://"), tmpPath); err != nil {
-					_ = os.Remove(tmpPath)
-					if in.ReleaseID != "" {
-						errJSON(c, http.StatusBadGateway, "S3", "failed to download release from S3: "+err.Error())
+				if needLocalExtract {
+					tmp, err := os.CreateTemp("", "aota-icon-*"+ext)
+					if err != nil {
+						errJSON(c, http.StatusInternalServerError, "IO", err.Error())
 						return
 					}
-					continue
+					tmpPath := tmp.Name()
+					_ = tmp.Close()
+					if _, _, err := downloadS3Object(ctx, cloud, key, tmpPath); err != nil {
+						_ = os.Remove(tmpPath)
+						if in.ReleaseID != "" {
+							errJSON(c, http.StatusBadGateway, "S3", "failed to download release from S3: "+err.Error())
+							return
+						}
+						continue
+					}
+					localPath = tmpPath
+					cleanupTmp = tmpPath
 				}
-				localPath = tmpPath
-				cleanupTmp = tmpPath
 			} else if _, err := os.Stat(localPath); err != nil {
 				continue
 			}
 
-			iconData := extractReleasePackageIcon(ctx, ext, localPath, rel.FileName, rel.SizeBytes)
-			if cleanupTmp != "" {
-				_ = os.Remove(cleanupTmp)
+			if needLocalExtract {
+				iconData = extractReleasePackageIcon(ctx, ext, localPath, rel.FileName, rel.SizeBytes)
+				if cleanupTmp != "" {
+					_ = os.Remove(cleanupTmp)
+				}
 			}
 			if len(iconData) == 0 {
 				continue
@@ -1285,4 +1299,38 @@ func AdminRefreshProductIcon(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 		}
 		errJSON(c, http.StatusUnprocessableEntity, "NO_ICON_FOUND", "no extractable icon was found in this product's releases")
 	}
+}
+
+// extractIPAIconFromS3Range extracts a raster icon from an S3-hosted IPA using
+// HTTP Range requests with zero local disk writes. It returns (icon, true) when
+// Range inspection completed cleanly (even if the IPA contained no icon), or
+// (nil, false) when Range access failed so the caller can fall back to a full download.
+func extractIPAIconFromS3Range(ctx context.Context, cloud *s3client.Client, key, origName string, sizeHint int64) ([]byte, bool) {
+	ra, err := s3client.NewRangeReaderAt(ctx, cloud, key, sizeHint)
+	if err != nil {
+		log.Printf("[icon-refresh] s3 range open failed for %s: %v; falling back to full download", key, err)
+		return nil, false
+	}
+	zr, err := zip.NewReader(ra, ra.Size())
+	if err != nil {
+		log.Printf("[icon-refresh] s3 range zip open failed for %s: %v; falling back to full download", key, err)
+		return nil, false
+	}
+	parsed, err := parseIPAFromZip(zr, origName, ra.Size())
+	if err != nil || ra.Err() != nil {
+		log.Printf("[icon-refresh] s3 range parse failed for %s (parse=%v io=%v); falling back to full download", key, err, ra.Err())
+		return nil, false
+	}
+	iconB64 := strFromMap(parsed, "icon_base64")
+	if iconB64 == "" {
+		return nil, true
+	}
+	if i := strings.Index(iconB64, "base64,"); i >= 0 {
+		iconB64 = iconB64[i+7:]
+	}
+	data, err := base64.StdEncoding.DecodeString(iconB64)
+	if err != nil || !validateRasterIcon(data) {
+		return nil, true
+	}
+	return data, true
 }
