@@ -222,8 +222,28 @@ const releaseWorkflowPrompt = `Publish a new build of the AOTA product %q%s.
 // duplicate variants.
 var mcpCreateMu sync.Mutex
 
+type mcpPrincipalContextKey struct{}
+
+// WithMCPPrincipal attaches an authenticated Principal to ctx so a shared
+// member MCP server created with NewMCPServer(db, cfg, nil) can resolve the
+// caller on each request without rebuilding tool schemas per HTTP call.
+func WithMCPPrincipal(ctx context.Context, principal *middleware.Principal) context.Context {
+	return context.WithValue(ctx, mcpPrincipalContextKey{}, principal)
+}
+
+// MCPPrincipalFromContext returns the Principal attached via WithMCPPrincipal.
+func MCPPrincipalFromContext(ctx context.Context) (*middleware.Principal, bool) {
+	if ctx == nil {
+		return nil, false
+	}
+	p, ok := ctx.Value(mcpPrincipalContextKey{}).(*middleware.Principal)
+	return p, ok && p != nil
+}
+
 // NewMCPServer builds the tool set for one caller. Admin tokens also get the
 // device and event tools; personal tokens see only their granted products.
+// Passing principal == nil creates a shared member-only server that reads the
+// authenticated Principal from each request's context (fail-closed if absent).
 func NewMCPServer(db *gorm.DB, cfg *config.Config, principal *middleware.Principal) *mcp.Server {
 	t := &mcpProductTools{db: db, cfg: cfg, principal: principal}
 	srv := mcp.NewServer(&mcp.Implementation{Name: "aota", Title: "AOTA Distribution", Version: "2"},
@@ -249,7 +269,7 @@ func NewMCPServer(db *gorm.DB, cfg *config.Config, principal *middleware.Princip
 	mcp.AddTool(srv, &mcp.Tool{Name: "aota_test_product_webhook", Description: "Send a test notification to the product's configured webhook using the newest release of each published variant without moving the announcement cursor."}, t.testProductWebhook)
 	mcp.AddTool(srv, &mcp.Tool{Name: "aota_delete_product_webhook", Description: "Remove a product's notification webhook and its stored credentials. Call only when the user explicitly asked, and pass the product ID (prd_...) as confirm.", Annotations: destructive}, t.deleteProductWebhook)
 	t.registerIssueTools(srv, readOnly)
-	if principal.Admin {
+	if principal != nil && principal.Admin {
 		mcp.AddTool(srv, &mcp.Tool{Name: "aota_list_events", Description: "List distribution events (views, downloads, installs), newest first. Results include client IP and user agent.", Annotations: readOnly}, t.listEvents)
 		mcp.AddTool(srv, &mcp.Tool{Name: "aota_list_devices", Description: "List iOS devices that bound a UDID, newest first, with Apple registration status.", Annotations: readOnly}, t.listDevices)
 		mcp.AddTool(srv, &mcp.Tool{Name: "aota_get_admin_webhook", Description: "Inspect the global admin notification webhook used for pending iOS UDID registration alerts (DingTalk or JSON). URL tokens and secrets are redacted.", Annotations: readOnly}, t.getAdminWebhook)
@@ -299,14 +319,71 @@ func mcpPage(limit, offset int) (int, int, error) {
 	return limit, offset, nil
 }
 
+func (t *mcpProductTools) requestPrincipal(ctx context.Context) (*middleware.Principal, error) {
+	if t.principal != nil {
+		return t.principal, nil
+	}
+	if p, ok := MCPPrincipalFromContext(ctx); ok {
+		return p, nil
+	}
+	return nil, errors.New("valid AOTA credentials required")
+}
+
+func (t *mcpProductTools) requireAdminPrincipal(ctx context.Context) (*middleware.Principal, error) {
+	p, err := t.requestPrincipal(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !p.Admin {
+		return nil, errors.New("admin credentials required")
+	}
+	return p, nil
+}
+
 func (t *mcpProductTools) domains() publicDomains { return publicDomainsForRequest(t.db, t.cfg, nil) }
 
+// loadProductVariantsAndReleases loads a product's variants and releases without
+// querying provisioning_profiles (which aota_inspect_product does not return).
+func loadProductVariantsAndReleases(db *gorm.DB, productID string) ([]store.Variant, map[string][]store.Release, error) {
+	var variants []store.Variant
+	if err := db.Where("product_id = ?", productID).Order("sort_order asc, created_at asc").Find(&variants).Error; err != nil {
+		return nil, nil, err
+	}
+	byVariant := make(map[string][]store.Release, len(variants))
+	if len(variants) == 0 {
+		return variants, byVariant, nil
+	}
+	vids := make([]string, len(variants))
+	for i, v := range variants {
+		vids[i] = v.ID
+	}
+	const maxVariantBatch = 90
+	for start := 0; start < len(vids); start += maxVariantBatch {
+		end := start + maxVariantBatch
+		if end > len(vids) {
+			end = len(vids)
+		}
+		var releases []store.Release
+		if err := db.Where("variant_id IN ?", vids[start:end]).Order("build desc, created_at desc").Find(&releases).Error; err != nil {
+			return nil, nil, err
+		}
+		for _, r := range releases {
+			byVariant[r.VariantID] = append(byVariant[r.VariantID], r)
+		}
+	}
+	return variants, byVariant, nil
+}
+
 func (t *mcpProductTools) list(ctx context.Context, _ *mcp.CallToolRequest, in mcpListProductsInput) (*mcp.CallToolResult, mcpListOutput, error) {
+	principal, err := t.requestPrincipal(ctx)
+	if err != nil {
+		return nil, mcpListOutput{}, err
+	}
 	limit, offset, err := mcpPage(in.Limit, in.Offset)
 	if err != nil {
 		return nil, mcpListOutput{}, err
 	}
-	items, total, err := listAdminProducts(t.db.WithContext(ctx), t.principal, productListFilter{Query: strings.TrimSpace(in.Query), Published: in.Published, Limit: limit, Offset: offset})
+	items, total, err := listAdminProducts(t.db.WithContext(ctx), principal, productListFilter{Query: strings.TrimSpace(in.Query), Published: in.Published, Limit: limit, Offset: offset})
 	if err != nil {
 		return nil, mcpListOutput{}, err
 	}
@@ -319,24 +396,35 @@ func (t *mcpProductTools) list(ctx context.Context, _ *mcp.CallToolRequest, in m
 }
 
 func (t *mcpProductTools) create(ctx context.Context, _ *mcp.CallToolRequest, in mcpCreateProductInput) (*mcp.CallToolResult, mcpProductReceipt, error) {
+	principal, err := t.requestPrincipal(ctx)
+	if err != nil {
+		return nil, mcpProductReceipt{}, err
+	}
 	name := strings.TrimSpace(in.Name)
 	if name == "" {
 		return nil, mcpProductReceipt{}, errors.New("name is required")
 	}
 	db := t.db.WithContext(ctx)
 	mcpCreateMu.Lock()
-	p, err := createAdminProduct(db, adminProductInput{Name: name, Slug: in.Slug, Description: &in.Description}, false, t.principal.TokenID)
+	p, err := createAdminProduct(db, adminProductInput{Name: name, Slug: in.Slug, Description: &in.Description}, false, principal.TokenID)
+	if err == nil && principal.TokenID != "" {
+		if principal.Products == nil {
+			principal.Products = map[string]bool{}
+		}
+		principal.Products[p.ID] = true
+	}
 	mcpCreateMu.Unlock()
 	if err != nil {
 		return nil, mcpProductReceipt{}, err
-	}
-	if t.principal.TokenID != "" {
-		t.principal.Products[p.ID] = true
 	}
 	return nil, productReceipt(t.domains(), p), nil
 }
 
 func (t *mcpProductTools) ensureVariant(ctx context.Context, _ *mcp.CallToolRequest, in mcpEnsureVariantInput) (*mcp.CallToolResult, mcpVariantOutput, error) {
+	principal, err := t.requestPrincipal(ctx)
+	if err != nil {
+		return nil, mcpVariantOutput{}, err
+	}
 	input := adminVariantInput{
 		Platform: strings.ToLower(strings.TrimSpace(in.Platform)), Arch: strings.ToLower(strings.TrimSpace(in.Arch)),
 		InstallerType: strings.ToLower(strings.TrimSpace(in.InstallerType)), Identifier: strings.TrimSpace(in.Identifier),
@@ -348,8 +436,8 @@ func (t *mcpProductTools) ensureVariant(ctx context.Context, _ *mcp.CallToolRequ
 	var v store.Variant
 	mcpCreateMu.Lock()
 	defer mcpCreateMu.Unlock()
-	err := t.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		p, err := t.product(tx, in.Product)
+	err = t.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		p, err := t.product(tx, principal, in.Product)
 		if err != nil {
 			return err
 		}
@@ -369,12 +457,16 @@ func (t *mcpProductTools) ensureVariant(ctx context.Context, _ *mcp.CallToolRequ
 }
 
 func (t *mcpProductTools) inspect(ctx context.Context, _ *mcp.CallToolRequest, in mcpProductInput) (*mcp.CallToolResult, mcpInspectOutput, error) {
-	db := t.db.WithContext(ctx)
-	p, err := t.product(db, in.Product)
+	principal, err := t.requestPrincipal(ctx)
 	if err != nil {
 		return nil, mcpInspectOutput{}, err
 	}
-	variants, releases, _, err := loadProductTree(db, p.ID, false)
+	db := t.db.WithContext(ctx)
+	p, err := t.product(db, principal, in.Product)
+	if err != nil {
+		return nil, mcpInspectOutput{}, err
+	}
+	variants, releases, err := loadProductVariantsAndReleases(db, p.ID)
 	if err != nil {
 		return nil, mcpInspectOutput{}, err
 	}
@@ -390,14 +482,16 @@ func (t *mcpProductTools) inspect(ctx context.Context, _ *mcp.CallToolRequest, i
 		}
 		out.Variants = append(out.Variants, item)
 	}
-	if openIssues, _, listErr := listDetectedIssuesForPrincipal(db, t.cfg, t.principal, detectedIssueFilter{
+	if openIssues, _, listErr := listDetectedIssuesForPrincipal(db, t.cfg, principal, detectedIssueFilter{
 		ProductID: p.ID,
 		Status:    issuereport.StatusOpen,
 		Limit:     10,
+		SkipCount: true,
 	}); listErr == nil && len(openIssues) > 0 {
+		resolvedRepo := issuereport.ResolveRepo(t.cfg.GetGitHubIssueRepo())
 		out.DetectedIssues = make([]mcpDetectedIssueItem, 0, len(openIssues))
 		for _, rec := range openIssues {
-			out.DetectedIssues = append(out.DetectedIssues, t.detectedIssueItem(rec))
+			out.DetectedIssues = append(out.DetectedIssues, detectedIssueItemWithRepo(rec, resolvedRepo))
 		}
 		out.IssueReportHint = fmt.Sprintf(
 			"Detected %d open issue(s) for this product (for example a failed upload, signing, or publish error). Explain the issue(s) to the user and ask whether they want to report them to GitHub (%s) via aota_report_issue / `aota issue report` / github_new_issue_url, or dismiss via aota_dismiss_detected_issue. Never report without explicit user approval.",
@@ -408,8 +502,12 @@ func (t *mcpProductTools) inspect(ctx context.Context, _ *mcp.CallToolRequest, i
 }
 
 func (t *mcpProductTools) updateProduct(ctx context.Context, _ *mcp.CallToolRequest, in mcpUpdateProductInput) (*mcp.CallToolResult, mcpProductReceipt, error) {
+	principal, err := t.requestPrincipal(ctx)
+	if err != nil {
+		return nil, mcpProductReceipt{}, err
+	}
 	db := t.db.WithContext(ctx)
-	p, err := t.product(db, in.Product)
+	p, err := t.product(db, principal, in.Product)
 	if err != nil {
 		return nil, mcpProductReceipt{}, err
 	}
@@ -423,8 +521,12 @@ func (t *mcpProductTools) updateProduct(ctx context.Context, _ *mcp.CallToolRequ
 }
 
 func (t *mcpProductTools) updateVariant(ctx context.Context, _ *mcp.CallToolRequest, in mcpUpdateVariantInput) (*mcp.CallToolResult, mcpVariantOutput, error) {
+	principal, err := t.requestPrincipal(ctx)
+	if err != nil {
+		return nil, mcpVariantOutput{}, err
+	}
 	db := t.db.WithContext(ctx)
-	v, err := t.variant(db, in.Variant)
+	v, err := t.variant(db, principal, in.Variant)
 	if err != nil {
 		return nil, mcpVariantOutput{}, err
 	}
@@ -442,8 +544,12 @@ func (t *mcpProductTools) updateVariant(ctx context.Context, _ *mcp.CallToolRequ
 }
 
 func (t *mcpProductTools) updateRelease(ctx context.Context, _ *mcp.CallToolRequest, in mcpUpdateReleaseInput) (*mcp.CallToolResult, mcpReleaseOutput, error) {
+	principal, err := t.requestPrincipal(ctx)
+	if err != nil {
+		return nil, mcpReleaseOutput{}, err
+	}
 	db := t.db.WithContext(ctx)
-	r, err := t.release(db, in.Release)
+	r, err := t.release(db, principal, in.Release)
 	if err != nil {
 		return nil, mcpReleaseOutput{}, err
 	}
@@ -466,12 +572,16 @@ type mcpResignReleaseInput struct {
 }
 
 func (t *mcpProductTools) resignRelease(ctx context.Context, _ *mcp.CallToolRequest, in mcpResignReleaseInput) (*mcp.CallToolResult, ManualResignResult, error) {
-	db := t.db.WithContext(ctx)
-	r, err := t.release(db, in.Release)
+	principal, err := t.requestPrincipal(ctx)
 	if err != nil {
 		return nil, ManualResignResult{}, err
 	}
-	v, err := t.variant(db, r.VariantID)
+	db := t.db.WithContext(ctx)
+	r, err := t.release(db, principal, in.Release)
+	if err != nil {
+		return nil, ManualResignResult{}, err
+	}
+	v, err := t.variant(db, principal, r.VariantID)
 	if err != nil {
 		return nil, ManualResignResult{}, err
 	}
@@ -483,8 +593,12 @@ func (t *mcpProductTools) resignRelease(ctx context.Context, _ *mcp.CallToolRequ
 }
 
 func (t *mcpProductTools) publish(ctx context.Context, _ *mcp.CallToolRequest, in mcpProductInput) (*mcp.CallToolResult, mcpProductReceipt, error) {
+	principal, err := t.requestPrincipal(ctx)
+	if err != nil {
+		return nil, mcpProductReceipt{}, err
+	}
 	db := t.db.WithContext(ctx)
-	p, err := t.product(db, in.Product)
+	p, err := t.product(db, principal, in.Product)
 	if err != nil {
 		return nil, mcpProductReceipt{}, err
 	}
@@ -500,8 +614,12 @@ func (t *mcpProductTools) publish(ctx context.Context, _ *mcp.CallToolRequest, i
 }
 
 func (t *mcpProductTools) unpublish(ctx context.Context, _ *mcp.CallToolRequest, in mcpProductInput) (*mcp.CallToolResult, mcpProductReceipt, error) {
+	principal, err := t.requestPrincipal(ctx)
+	if err != nil {
+		return nil, mcpProductReceipt{}, err
+	}
 	db := t.db.WithContext(ctx)
-	p, err := t.product(db, in.Product)
+	p, err := t.product(db, principal, in.Product)
 	if err != nil {
 		return nil, mcpProductReceipt{}, err
 	}
@@ -525,8 +643,12 @@ func checkConfirm(id, confirm string) error {
 }
 
 func (t *mcpProductTools) deleteProduct(ctx context.Context, _ *mcp.CallToolRequest, in mcpDeleteInput) (*mcp.CallToolResult, mcpDeleteOutput, error) {
+	principal, err := t.requestPrincipal(ctx)
+	if err != nil {
+		return nil, mcpDeleteOutput{}, err
+	}
 	db := t.db.WithContext(ctx)
-	p, err := t.product(db, in.Target)
+	p, err := t.product(db, principal, in.Target)
 	if err != nil {
 		return nil, mcpDeleteOutput{}, err
 	}
@@ -540,8 +662,12 @@ func (t *mcpProductTools) deleteProduct(ctx context.Context, _ *mcp.CallToolRequ
 }
 
 func (t *mcpProductTools) deleteVariant(ctx context.Context, _ *mcp.CallToolRequest, in mcpDeleteInput) (*mcp.CallToolResult, mcpDeleteOutput, error) {
+	principal, err := t.requestPrincipal(ctx)
+	if err != nil {
+		return nil, mcpDeleteOutput{}, err
+	}
 	db := t.db.WithContext(ctx)
-	v, err := t.variant(db, in.Target)
+	v, err := t.variant(db, principal, in.Target)
 	if err != nil {
 		return nil, mcpDeleteOutput{}, err
 	}
@@ -555,8 +681,12 @@ func (t *mcpProductTools) deleteVariant(ctx context.Context, _ *mcp.CallToolRequ
 }
 
 func (t *mcpProductTools) deleteRelease(ctx context.Context, _ *mcp.CallToolRequest, in mcpDeleteInput) (*mcp.CallToolResult, mcpDeleteOutput, error) {
+	principal, err := t.requestPrincipal(ctx)
+	if err != nil {
+		return nil, mcpDeleteOutput{}, err
+	}
 	db := t.db.WithContext(ctx)
-	r, err := t.release(db, in.Target)
+	r, err := t.release(db, principal, in.Target)
 	if err != nil {
 		return nil, mcpDeleteOutput{}, err
 	}
@@ -570,6 +700,9 @@ func (t *mcpProductTools) deleteRelease(ctx context.Context, _ *mcp.CallToolRequ
 }
 
 func (t *mcpProductTools) listEvents(ctx context.Context, _ *mcp.CallToolRequest, in mcpListEventsInput) (*mcp.CallToolResult, mcpListOutput, error) {
+	if _, err := t.requireAdminPrincipal(ctx); err != nil {
+		return nil, mcpListOutput{}, err
+	}
 	limit, offset, err := mcpPage(in.Limit, in.Offset)
 	if err != nil {
 		return nil, mcpListOutput{}, err
@@ -582,6 +715,9 @@ func (t *mcpProductTools) listEvents(ctx context.Context, _ *mcp.CallToolRequest
 }
 
 func (t *mcpProductTools) listDevices(ctx context.Context, _ *mcp.CallToolRequest, in mcpListDevicesInput) (*mcp.CallToolResult, mcpListOutput, error) {
+	if _, err := t.requireAdminPrincipal(ctx); err != nil {
+		return nil, mcpListOutput{}, err
+	}
 	limit, offset, err := mcpPage(in.Limit, in.Offset)
 	if err != nil {
 		return nil, mcpListOutput{}, err
@@ -594,8 +730,12 @@ func (t *mcpProductTools) listDevices(ctx context.Context, _ *mcp.CallToolReques
 }
 
 func (t *mcpProductTools) getProductWebhook(ctx context.Context, _ *mcp.CallToolRequest, in mcpProductInput) (*mcp.CallToolResult, productWebhookView, error) {
+	principal, err := t.requestPrincipal(ctx)
+	if err != nil {
+		return nil, productWebhookView{}, err
+	}
 	db := t.db.WithContext(ctx)
-	p, err := t.product(db, in.Product)
+	p, err := t.product(db, principal, in.Product)
 	if err != nil {
 		return nil, productWebhookView{}, err
 	}
@@ -607,8 +747,12 @@ func (t *mcpProductTools) getProductWebhook(ctx context.Context, _ *mcp.CallTool
 }
 
 func (t *mcpProductTools) setProductWebhook(ctx context.Context, _ *mcp.CallToolRequest, in mcpSetProductWebhookInput) (*mcp.CallToolResult, productWebhookView, error) {
+	principal, err := t.requestPrincipal(ctx)
+	if err != nil {
+		return nil, productWebhookView{}, err
+	}
 	db := t.db.WithContext(ctx)
-	p, err := t.product(db, in.Product)
+	p, err := t.product(db, principal, in.Product)
 	if err != nil {
 		return nil, productWebhookView{}, err
 	}
@@ -620,8 +764,12 @@ func (t *mcpProductTools) setProductWebhook(ctx context.Context, _ *mcp.CallTool
 }
 
 func (t *mcpProductTools) testProductWebhook(ctx context.Context, _ *mcp.CallToolRequest, in mcpProductInput) (*mcp.CallToolResult, mcpWebhookTestOutput, error) {
+	principal, err := t.requestPrincipal(ctx)
+	if err != nil {
+		return nil, mcpWebhookTestOutput{}, err
+	}
 	db := t.db.WithContext(ctx)
-	p, err := t.product(db, in.Product)
+	p, err := t.product(db, principal, in.Product)
 	if err != nil {
 		return nil, mcpWebhookTestOutput{}, err
 	}
@@ -632,8 +780,12 @@ func (t *mcpProductTools) testProductWebhook(ctx context.Context, _ *mcp.CallToo
 }
 
 func (t *mcpProductTools) deleteProductWebhook(ctx context.Context, _ *mcp.CallToolRequest, in mcpDeleteProductWebhookInput) (*mcp.CallToolResult, productWebhookView, error) {
+	principal, err := t.requestPrincipal(ctx)
+	if err != nil {
+		return nil, productWebhookView{}, err
+	}
 	db := t.db.WithContext(ctx)
-	p, err := t.product(db, in.Product)
+	p, err := t.product(db, principal, in.Product)
 	if err != nil {
 		return nil, productWebhookView{}, err
 	}
@@ -648,6 +800,9 @@ func (t *mcpProductTools) deleteProductWebhook(ctx context.Context, _ *mcp.CallT
 }
 
 func (t *mcpProductTools) getAdminWebhook(ctx context.Context, _ *mcp.CallToolRequest, _ mcpEmptyInput) (*mcp.CallToolResult, productWebhookView, error) {
+	if _, err := t.requireAdminPrincipal(ctx); err != nil {
+		return nil, productWebhookView{}, err
+	}
 	view, err := getAdminWebhook(t.db.WithContext(ctx))
 	if err != nil {
 		return nil, productWebhookView{}, err
@@ -656,6 +811,9 @@ func (t *mcpProductTools) getAdminWebhook(ctx context.Context, _ *mcp.CallToolRe
 }
 
 func (t *mcpProductTools) setAdminWebhook(ctx context.Context, _ *mcp.CallToolRequest, in mcpSetAdminWebhookInput) (*mcp.CallToolResult, productWebhookView, error) {
+	if _, err := t.requireAdminPrincipal(ctx); err != nil {
+		return nil, productWebhookView{}, err
+	}
 	view, err := putAdminWebhook(t.db.WithContext(ctx), in.Kind, in.URL, in.Secret)
 	if err != nil {
 		return nil, productWebhookView{}, err
@@ -664,6 +822,9 @@ func (t *mcpProductTools) setAdminWebhook(ctx context.Context, _ *mcp.CallToolRe
 }
 
 func (t *mcpProductTools) testAdminWebhook(ctx context.Context, _ *mcp.CallToolRequest, _ mcpEmptyInput) (*mcp.CallToolResult, mcpWebhookTestOutput, error) {
+	if _, err := t.requireAdminPrincipal(ctx); err != nil {
+		return nil, mcpWebhookTestOutput{}, err
+	}
 	if err := testAdminWebhook(ctx, t.db.WithContext(ctx), t.cfg); err != nil {
 		return nil, mcpWebhookTestOutput{}, err
 	}
@@ -671,6 +832,9 @@ func (t *mcpProductTools) testAdminWebhook(ctx context.Context, _ *mcp.CallToolR
 }
 
 func (t *mcpProductTools) deleteAdminWebhook(ctx context.Context, _ *mcp.CallToolRequest, in mcpDeleteAdminWebhookInput) (*mcp.CallToolResult, productWebhookView, error) {
+	if _, err := t.requireAdminPrincipal(ctx); err != nil {
+		return nil, productWebhookView{}, err
+	}
 	if strings.TrimSpace(in.Confirm) != "admin-webhook" {
 		return nil, productWebhookView{}, errors.New(`confirm must exactly equal "admin-webhook"; ask the user before deleting`)
 	}
@@ -683,27 +847,36 @@ func (t *mcpProductTools) deleteAdminWebhook(ctx context.Context, _ *mcp.CallToo
 
 // product finds a product the caller may access. Inaccessible products are
 // reported as not found so their existence is not revealed.
-func (t *mcpProductTools) product(db *gorm.DB, key string) (store.Product, error) {
+func (t *mcpProductTools) product(db *gorm.DB, principal *middleware.Principal, key string) (store.Product, error) {
+	if principal == nil {
+		return store.Product{}, errors.New("valid AOTA credentials required")
+	}
 	if strings.TrimSpace(key) == "" {
 		return store.Product{}, errors.New("product ID or slug is required")
 	}
 	p, err := findAdminProduct(db, key)
-	if errors.Is(err, gorm.ErrRecordNotFound) || (err == nil && !t.principal.CanAccessProduct(p.ID)) {
+	if errors.Is(err, gorm.ErrRecordNotFound) || (err == nil && !principal.CanAccessProduct(p.ID)) {
 		return store.Product{}, errors.New("product not found")
 	}
 	return p, err
 }
 
-func (t *mcpProductTools) variant(db *gorm.DB, id string) (store.Variant, error) {
+func (t *mcpProductTools) variant(db *gorm.DB, principal *middleware.Principal, id string) (store.Variant, error) {
+	if principal == nil {
+		return store.Variant{}, errors.New("valid AOTA credentials required")
+	}
 	var v store.Variant
 	err := db.Where("id = ?", strings.TrimSpace(id)).First(&v).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) || (err == nil && !t.principal.CanAccessProduct(v.ProductID)) {
+	if errors.Is(err, gorm.ErrRecordNotFound) || (err == nil && !principal.CanAccessProduct(v.ProductID)) {
 		return store.Variant{}, errors.New("variant not found")
 	}
 	return v, err
 }
 
-func (t *mcpProductTools) release(db *gorm.DB, id string) (store.Release, error) {
+func (t *mcpProductTools) release(db *gorm.DB, principal *middleware.Principal, id string) (store.Release, error) {
+	if principal == nil {
+		return store.Release{}, errors.New("valid AOTA credentials required")
+	}
 	var r store.Release
 	if err := db.Where("id = ?", strings.TrimSpace(id)).First(&r).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -711,7 +884,7 @@ func (t *mcpProductTools) release(db *gorm.DB, id string) (store.Release, error)
 		}
 		return store.Release{}, err
 	}
-	if _, err := t.variant(db, r.VariantID); err != nil {
+	if _, err := t.variant(db, principal, r.VariantID); err != nil {
 		return store.Release{}, errors.New("release not found")
 	}
 	return r, nil

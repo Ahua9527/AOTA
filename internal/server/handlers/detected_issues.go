@@ -3,12 +3,17 @@ package handlers
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
+	"os"
+	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -19,12 +24,53 @@ import (
 	"github.com/Ahua9527/AOTA/internal/store"
 )
 
-const maxStoredDetectedIssues = 200
+const (
+	maxStoredDetectedIssues = 200
+	maxSyncedUploadSessions = 512
+	storedDraftMaxTitleLen  = 140
+	storedDraftMaxMsgLen    = 1200
+	storedDraftMaxURLBody   = 3600
+)
 
 var (
-	detectedIssueMu     sync.Mutex
-	detectedIssueSyncMu sync.Mutex
+	detectedIssueMu      sync.Mutex
+	detectedIssueSyncMu  sync.Mutex
+	syncedUploadSessions sync.Map // *sql.DB -> *syncedUploadSessionCache
 )
+
+type syncedUploadSessionCache struct {
+	mu  sync.Mutex
+	ids map[string]int64 // upload_session_id -> UpdatedAt.UnixNano()
+}
+
+func syncedUploadsFor(db *gorm.DB) *syncedUploadSessionCache {
+	sqlDB, err := db.DB()
+	if err != nil || sqlDB == nil {
+		return nil
+	}
+	if v, ok := syncedUploadSessions.Load(sqlDB); ok {
+		return v.(*syncedUploadSessionCache)
+	}
+	c := &syncedUploadSessionCache{ids: make(map[string]int64)}
+	actual, _ := syncedUploadSessions.LoadOrStore(sqlDB, c)
+	return actual.(*syncedUploadSessionCache)
+}
+
+func (c *syncedUploadSessionCache) isSynced(id string, updatedAt int64) bool {
+	c.mu.Lock()
+	ts, ok := c.ids[id]
+	c.mu.Unlock()
+	return ok && ts == updatedAt
+}
+
+func (c *syncedUploadSessionCache) markSynced(id string, updatedAt int64) {
+	c.mu.Lock()
+	if len(c.ids) >= maxSyncedUploadSessions {
+		c.ids = make(map[string]int64)
+	}
+	c.ids[id] = updatedAt
+	c.mu.Unlock()
+}
 
 type detectedIssueInput struct {
 	Source       string
@@ -46,6 +92,7 @@ type detectedIssueFilter struct {
 	Operation string
 	Status    string
 	Limit     int
+	SkipCount bool
 }
 
 func serverRedactionHints(db *gorm.DB, cfg *config.Config) issuereport.RedactionHints {
@@ -217,25 +264,59 @@ func syncFailedUploadSessionsToIssues(db *gorm.DB, cfg *config.Config, productID
 	if db == nil {
 		return
 	}
+	pid := strings.TrimSpace(productID)
+	syncCacheKey := "sync_failed_uploads:" + pid
+	if synced, _, ok := cacheGet[bool](db, syncCacheKey); ok && synced {
+		return
+	}
+
 	detectedIssueSyncMu.Lock()
 	defer detectedIssueSyncMu.Unlock()
 
-	q := db.Where("status = ? AND updated_at >= ?", directFailed, time.Now().Add(-7*24*time.Hour))
-	if strings.TrimSpace(productID) != "" {
-		q = q.Where("product_id = ?", strings.TrimSpace(productID))
-	}
-	var sessions []store.UploadSession
-	if err := q.Order("updated_at desc").Limit(20).Find(&sessions).Error; err != nil || len(sessions) == 0 {
+	synced, gen, ok := cacheGet[bool](db, syncCacheKey)
+	if ok && synced {
 		return
 	}
+
+	q := db.Select("id, product_id, variant_id, release_id, file_name, smart, version, error_status, error_code, error_message, updated_at").
+		Where("status = ? AND updated_at >= ?", directFailed, time.Now().Add(-7*24*time.Hour))
+	if pid != "" {
+		q = q.Where("product_id = ?", pid)
+	}
+	var sessions []store.UploadSession
+	if err := q.Order("updated_at desc").Limit(20).Find(&sessions).Error; err != nil {
+		return
+	}
+	if len(sessions) == 0 {
+		cachePut(db, syncCacheKey, gen, true)
+		return
+	}
+
+	sc := syncedUploadsFor(db)
+	var pending []store.UploadSession
 	for _, s := range sessions {
-		// Skip if already synced (whether open, reported, or dismissed).
-		var count int64
-		needle := `%"upload_session_id":"` + s.ID + `"%`
-		if err := db.Model(&store.DetectedIssue{}).Where("context_json LIKE ?", needle).Count(&count).Error; err == nil && count > 0 {
+		if sc != nil && sc.isSynced(s.ID, s.UpdatedAt.UnixNano()) {
 			continue
 		}
-		recordServerDetectedIssue(db, cfg, detectedIssueInput{
+		pending = append(pending, s)
+	}
+	if len(pending) == 0 {
+		cachePut(db, syncCacheKey, gen, true)
+		return
+	}
+
+	// Fetch existing upload_session_id values in ONE query instead of running
+	// 20 separate `context_json LIKE '%...'` full-table scans.
+	existingIDs := loadSyncedUploadSessionIDs(db, pid)
+	recordedAny := false
+	for _, s := range pending {
+		if existingIDs[s.ID] {
+			if sc != nil {
+				sc.markSynced(s.ID, s.UpdatedAt.UnixNano())
+			}
+			continue
+		}
+		_, recorded := recordServerDetectedIssue(db, cfg, detectedIssueInput{
 			Source:     "upload",
 			Operation:  issuereport.OperationUpload,
 			Code:       s.ErrorCode,
@@ -251,7 +332,42 @@ func syncFailedUploadSessionsToIssues(db *gorm.DB, cfg *config.Config, productID
 				"version":           s.Version,
 			},
 		})
+		if recorded {
+			recordedAny = true
+		}
+		if sc != nil {
+			sc.markSynced(s.ID, s.UpdatedAt.UnixNano())
+		}
 	}
+	if !recordedAny {
+		cachePut(db, syncCacheKey, gen, true)
+	}
+}
+
+func loadSyncedUploadSessionIDs(db *gorm.DB, productID string) map[string]bool {
+	out := make(map[string]bool)
+	q := db.Model(&store.DetectedIssue{}).
+		Where("operation = ? AND context_json <> ''", issuereport.OperationUpload)
+	if productID != "" {
+		q = q.Where("product_id = ?", productID)
+	}
+	var contexts []string
+	if err := q.Order("last_seen_at desc").Limit(maxStoredDetectedIssues*2).Pluck("context_json", &contexts).Error; err != nil {
+		return out
+	}
+	var parsed struct {
+		UploadSessionID string `json:"upload_session_id"`
+	}
+	for _, raw := range contexts {
+		if !strings.Contains(raw, `"upload_session_id"`) {
+			continue
+		}
+		parsed.UploadSessionID = ""
+		if json.Unmarshal([]byte(raw), &parsed) == nil && parsed.UploadSessionID != "" {
+			out[parsed.UploadSessionID] = true
+		}
+	}
+	return out
 }
 
 func detectedIssueScope(q *gorm.DB, principal *middleware.Principal) *gorm.DB {
@@ -301,13 +417,17 @@ func listDetectedIssuesForPrincipal(db *gorm.DB, cfg *config.Config, principal *
 	if status != "all" {
 		q = q.Where("status = ?", status)
 	}
-	var total int64
-	if err := q.Count(&total).Error; err != nil {
+	var rows []store.DetectedIssue
+	if err := q.Session(&gorm.Session{}).Order("last_seen_at desc").Limit(limit).Find(&rows).Error; err != nil {
 		return nil, 0, err
 	}
-	var rows []store.DetectedIssue
-	if err := q.Order("last_seen_at desc").Limit(limit).Find(&rows).Error; err != nil {
-		return nil, 0, err
+	var total int64
+	if f.SkipCount || len(rows) < limit {
+		total = int64(len(rows))
+	} else {
+		if err := q.Session(&gorm.Session{}).Count(&total).Error; err != nil {
+			return nil, 0, err
+		}
 	}
 	out := make([]issuereport.Record, 0, len(rows))
 	for _, row := range rows {
@@ -406,9 +526,10 @@ func AdminListDetectedIssues(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			return
 		}
 		repo := cfg.GetGitHubIssueRepo()
+		resolvedRepo := issuereport.ResolveRepo(repo)
 		enriched := make([]gin.H, 0, len(items))
 		for _, item := range items {
-			draft := issuereport.BuildDraft(item, repo, "", "", nil, issuereport.RedactionHints{})
+			draft := buildStoredIssueDraft(item, resolvedRepo)
 			enriched = append(enriched, gin.H{
 				"issue":                item,
 				"github_repo":          draft.Repo,
@@ -416,6 +537,260 @@ func AdminListDetectedIssues(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			})
 		}
 		okJSON(c, http.StatusOK, gin.H{"items": enriched, "total": total, "github_repo": repo})
+	}
+}
+
+func isASCIIAlphaNum(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+func containsDingSecretPrefix(s string) bool {
+	for i := 0; i+19 <= len(s); {
+		idx := strings.Index(s[i:], "SEC")
+		if idx < 0 {
+			return false
+		}
+		pos := i + idx
+		if pos+19 <= len(s) {
+			ok := true
+			for j := pos + 3; j < pos+19; j++ {
+				if !isASCIIAlphaNum(s[j]) {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				return true
+			}
+		}
+		i = pos + 3
+	}
+	return false
+}
+
+func hasCaseInsensitiveASCII(s, lowerNeedle string) bool {
+	n := len(lowerNeedle)
+	if n == 0 || len(s) < n {
+		return false
+	}
+	first := lowerNeedle[0]
+	firstUpper := first
+	if first >= 'a' && first <= 'z' {
+		firstUpper = first - ('a' - 'A')
+	}
+	for i := 0; i <= len(s)-n; i++ {
+		if s[i] != first && s[i] != firstUpper {
+			continue
+		}
+		matched := true
+		for j := 1; j < n; j++ {
+			c := s[i+j]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != lowerNeedle[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
+// needsSanitizePass checks whether s could possibly be altered by
+// issuereport.Sanitize(s, RedactionHints{}). Stored detected_issues fields are
+// already sanitized on write, so this avoids running 12 regex passes per field
+// when no redaction trigger is present while preserving byte-for-byte parity.
+func needsSanitizePass(s string) bool {
+	if s == "" {
+		return false
+	}
+	if len(s) > storedDraftMaxMsgLen {
+		return true
+	}
+	if s[0] <= ' ' || s[len(s)-1] <= ' ' {
+		return true
+	}
+	if (s[0] >= 0x80 || s[len(s)-1] >= 0x80) && strings.TrimSpace(s) != s {
+		return true
+	}
+	hasColon := false
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '=', '@', '\\':
+			return true
+		case ':':
+			hasColon = true
+		}
+	}
+	if strings.Contains(s, "-----BEGIN ") ||
+		strings.Contains(s, "ffp_") ||
+		strings.Contains(s, "github_pat_") ||
+		strings.Contains(s, "ghp_") ||
+		strings.Contains(s, "gho_") ||
+		strings.Contains(s, "ghu_") ||
+		strings.Contains(s, "ghs_") ||
+		strings.Contains(s, "ghr_") ||
+		strings.Contains(s, "AKIA") ||
+		strings.Contains(s, "ASIA") ||
+		strings.Contains(s, "/Users/") ||
+		strings.Contains(s, "/home/") ||
+		containsDingSecretPrefix(s) {
+		return true
+	}
+	if hasCaseInsensitiveASCII(s, "bearer") ||
+		(hasColon && (hasCaseInsensitiveASCII(s, "authorization") || hasCaseInsensitiveASCII(s, "x-auth-token"))) {
+		return true
+	}
+	return false
+}
+
+func fastSanitizeStored(s string) string {
+	if !needsSanitizePass(s) {
+		return s
+	}
+	return issuereport.Sanitize(s, issuereport.RedactionHints{})
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
+func nonEmptyTrimmed(vals ...string) string {
+	for _, v := range vals {
+		if t := strings.TrimSpace(v); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
+// buildStoredIssueDraft produces the exact same Draft as
+// issuereport.BuildDraft(rec, repo, "", "", nil, issuereport.RedactionHints{})
+// while reusing the pre-resolved repository slug and skipping redundant
+// 12-regex Sanitize passes on already-sanitized DB fields.
+func buildStoredIssueDraft(rec issuereport.Record, resolvedRepo string) issuereport.Draft {
+	title := rec.SuggestedTitle
+	if title == "" {
+		title = fmt.Sprintf("[%s] %s", nonEmptyTrimmed(rec.Operation, "aota"), nonEmptyTrimmed(rec.Summary, "Unexpected issue"))
+	}
+	if len(title) > storedDraftMaxTitleLen {
+		title = truncateUTF8Bytes(title, storedDraftMaxTitleLen-3) + "..."
+	}
+
+	labels := append([]string(nil), rec.Labels...)
+
+	var b strings.Builder
+	b.Grow(512)
+	b.WriteString("## Summary\n\n")
+	b.WriteString(nonEmptyTrimmed(rec.Summary, rec.ErrorMessage))
+	b.WriteString("\n\n## Environment\n\n")
+	b.WriteString("- **Source**: `")
+	b.WriteString(nonEmptyTrimmed(rec.Source, "unknown"))
+	b.WriteString("`\n- **Operation**: `")
+	b.WriteString(nonEmptyTrimmed(rec.Operation, "unknown"))
+	b.WriteString("`\n")
+	if rec.Category != "" {
+		b.WriteString("- **Category**: `")
+		b.WriteString(rec.Category)
+		b.WriteString("` (severity: `")
+		b.WriteString(nonEmptyTrimmed(rec.Severity, "medium"))
+		b.WriteString("`)\n")
+	}
+	if rec.Version != "" {
+		b.WriteString("- **Version**: `")
+		b.WriteString(rec.Version)
+		b.WriteString("`\n")
+	}
+	if rec.OS != "" || rec.Arch != "" {
+		b.WriteString("- **OS / Arch**: `")
+		b.WriteString(nonEmptyTrimmed(rec.OS, runtime.GOOS))
+		b.WriteByte('/')
+		b.WriteString(nonEmptyTrimmed(rec.Arch, runtime.GOARCH))
+		b.WriteString("`\n")
+	}
+	if !rec.LastSeenAt.IsZero() {
+		b.WriteString("- **Observed At (UTC)**: `")
+		b.WriteString(rec.LastSeenAt.UTC().Format(time.RFC3339))
+		b.WriteByte('`')
+		if rec.Occurrences > 1 {
+			b.WriteString(" (occurrences: ")
+			b.WriteString(strconv.Itoa(rec.Occurrences))
+			b.WriteByte(')')
+		}
+		b.WriteByte('\n')
+	}
+
+	b.WriteString("\n## Error Details\n\n")
+	if rec.ErrorCode != "" {
+		b.WriteString("- **Error Code**: `")
+		b.WriteString(rec.ErrorCode)
+		b.WriteString("`\n")
+	}
+	if rec.Command != "" {
+		b.WriteString("- **Sanitized Command**: `")
+		b.WriteString(fastSanitizeStored(rec.Command))
+		b.WriteString("`\n")
+	}
+	b.WriteString("\n```text\n")
+	b.WriteString(fastSanitizeStored(rec.ErrorMessage))
+	b.WriteString("\n```\n")
+
+	if len(rec.Context) > 0 {
+		keys := make([]string, 0, len(rec.Context))
+		for k := range rec.Context {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		b.WriteString("\n## Context (Sanitized)\n\n")
+		for _, k := range keys {
+			b.WriteString("- **")
+			b.WriteString(k)
+			b.WriteString("**: `")
+			b.WriteString(fastSanitizeStored(rec.Context[k]))
+			b.WriteString("`\n")
+		}
+	}
+
+	b.WriteString("\n---\n")
+	b.WriteString("_Auto-detected by AOTA issue diagnostics. Tokens, private keys, presigned query strings, private server domains, and home paths were redacted before generating this report._\n")
+
+	body := b.String()
+	webBase := strings.TrimRight(strings.TrimSpace(os.Getenv("AOTA_GITHUB_WEB_BASE_URL")), "/")
+	if webBase == "" {
+		webBase = issuereport.DefaultGitHubWebBase
+	}
+	q := url.Values{}
+	if title != "" {
+		q.Set("title", title)
+	}
+	if body != "" {
+		trimmed := body
+		if len(trimmed) > storedDraftMaxURLBody {
+			trimmed = truncateUTF8Bytes(trimmed, storedDraftMaxURLBody) + "\n\n_(truncated for URL length)_"
+		}
+		q.Set("body", trimmed)
+	}
+	if len(labels) > 0 {
+		q.Set("labels", strings.Join(labels, ","))
+	}
+	return issuereport.Draft{
+		IssueID:           rec.ID,
+		Repo:              resolvedRepo,
+		Title:             title,
+		Body:              body,
+		Labels:            labels,
+		GitHubNewIssueURL: webBase + "/" + resolvedRepo + "/issues/new?" + q.Encode(),
 	}
 }
 
