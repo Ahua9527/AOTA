@@ -70,6 +70,8 @@ func TestBuildStoredIssueDraftMatchesBuildDraftByteForByte(t *testing.T) {
 					"pem":      "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----",
 					"hdr":      "X-Auth-Token: mytoken123",
 					"url":      "https://admin:pw@ota.invalid/upload?access_token=abc",
+					"pg_url":   "postgres://aota:pgpass99@/aota?host=/cloudsql/p:r:i",
+					"libpq":    "host=db.internal user=aota password='secret with space' dbname=aota",
 					"ding":     "SEC1234567890abcdef",
 					"gh_pat":   "github_pat_1234567890abcdef",
 					"clean_id": "upl_ok",

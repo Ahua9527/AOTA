@@ -128,7 +128,7 @@ func releasesMissingDevices(db *gorm.DB, udids []string) ([]store.Release, error
 			FROM latest_ids l
 			JOIN releases r ON r.id = l.id
 			LEFT JOIN provisioning_profiles pp ON pp.release_id = r.id
-			WHERE l.rn = 1 AND COALESCE(pp.provisions_all_devices, 0) = 0`
+			WHERE l.rn = 1 AND COALESCE(pp.provisions_all_devices, FALSE) = FALSE`
 	} else {
 		query = `
 			WITH latest_ids AS (
@@ -144,7 +144,7 @@ func releasesMissingDevices(db *gorm.DB, udids []string) ([]store.Release, error
 			FROM latest_ids l
 			JOIN releases r ON r.id = l.id
 			LEFT JOIN provisioning_profiles pp ON pp.release_id = r.id
-			WHERE l.rn = 1 AND COALESCE(pp.provisions_all_devices, 0) = 0`
+			WHERE l.rn = 1 AND COALESCE(pp.provisions_all_devices, FALSE) = FALSE`
 	}
 	var rows []candidateRow
 	if err := db.Raw(query, "ios").Scan(&rows).Error; err != nil {

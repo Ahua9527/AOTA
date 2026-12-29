@@ -9,7 +9,8 @@ AOTA 支持两种独立的 Serverless 部署模式，围绕 **Cloudflare 免费�
 | 模式 | 技术栈 | 成本目标 | 功能完整度 | 适用场景 |
 | :--- | :--- | :--- | :--- | :--- |
 | **1. 纯 Cloudflare 模式（优先推荐）** | 仅 **Cloudflare**（Workers + Static Assets + D1 + R2 + Cron） | **$0/月**（无需 GCP 账号） | 桌面端与已签名移动端 CRUD、R2 分片直传、R2 图标、Sparkle、UDID、Webhook、分享链接、密码访问、个人 Token、CSV 导出 | 无需服务端签名与包解析的团队 |
-| **2. 独立 Google Cloud Run 模式** | **Google Cloud Run**（`min-instances=0`）+ **Cloudflare D1 REST API** + **Cloudflare R2 或 Google Cloud Storage（S3 HMAC）**（可选 Cloud Tasks 与 Cloud Scheduler） | Always Free 内 **$0/月** | **100%**（含 iOS 自动重签、APK 签名、包解析、MCP） | 需要完整原生能力且希望按需缩容至 0 的团队 |
+| **2. 独立 Google Cloud Run（纯 GCP）** | **Google Cloud Run**（`min-instances=0`）+ **Cloud SQL for PostgreSQL**（`DATABASE_URL`）+ **Google Cloud Storage（S3 HMAC）**（可选 Cloud Tasks 与 Cloud Scheduler） | Cloud Run Always Free + Cloud SQL 实例 | **100%**（含 iOS 自动重签、APK 签名、包解析、MCP、多实例安全自动迁移） | 希望全栈托管在 GCP、无需维护常开虚拟机的团队 |
+| **3. 独立 Google Cloud Run（混合 D1 & R2/GCS）** | **Google Cloud Run**（`min-instances=0`）+ **Cloudflare D1 REST API** + **Cloudflare R2 或 Google Cloud Storage（S3 HMAC）**（可选 Cloud Tasks 与 Cloud Scheduler） | Always Free 内 **$0/月** | **100%**（含 iOS 自动重签、APK 签名、包解析、MCP） | 需要完整原生能力且希望数据库与存储保持 $0/月 的团队 |
 
 ---
 
@@ -84,19 +85,62 @@ curl -fsS https://ota.example.com/healthz
 
 ---
 
-## 方案二：独立 Google Cloud Run 模式（+ Cloudflare D1 & R2）
+## 方案二：独立 Google Cloud Run 模式（纯 GCP 或混合 Cloudflare D1 & R2）
+
+当需要完整的服务端签名（`zsign`、`apksigner`）、桌面端图标提取、Apple Developer API 或 MCP，并希望按需缩容至 0 时使用此模式。
+
+### 方案 2A：纯 GCP 部署（Cloud Run + Cloud SQL for PostgreSQL + GCS）
+
+无需维护任何常开虚拟机，全栈托管在 Google Cloud 内：
+
+1. **创建 Cloud SQL for PostgreSQL 实例、数据库与账号**（与 Cloud Run 位于同一区域，例如 `us-central1`）：
+   ```sh
+   gcloud sql instances create aota-pg \
+     --database-version=POSTGRES_16 \
+     --tier=db-f1-micro \
+     --region=us-central1
+
+   gcloud sql databases create aota --instance=aota-pg
+   gcloud sql users create aota --instance=aota-pg --password="<强密码>"
+   ```
+   获取实例连接名（`<project>:<region>:aota-pg`）：
+   ```sh
+   gcloud sql instances describe aota-pg --format='value(connectionName)'
+   ```
+2. **创建 GCS 存储桶与 HMAC 凭据**（用于 `https://storage.googleapis.com` 的 S3 兼容预签名下载与分片直传），并在存储桶上配置 CORS 允许管理端与 CLI 直传并暴露 `ETag`。
+3. **为 Cloud Run 运行时服务账号授予 IAM 角色**：
+   - `roles/cloudsql.client`（通过 `/cloudsql/<project>:<region>:<instance>` Unix Socket 连接 Cloud SQL 必需）
+   - `roles/cloudtasks.enqueuer`（启用 `--with-cloud-tasks` 时需要）
+4. **使用 [`deploy/gcp/deploy.sh`](../deploy/gcp/deploy.sh) 部署**（生产环境建议通过 Google Secret Manager 挂载 `DATABASE_URL` 及各类密钥）：
+   ```sh
+   export AOTA_PRIMARY_DOMAIN="https://ota.example.com"
+   export AOTA_ADMIN_TOKEN="$(openssl rand -hex 32)"
+   export AOTA_SECRET_KEY="$(openssl rand -base64 32)"
+   export AOTA_SERVERLESS_SECRET="$(openssl rand -hex 32)"
+   export CLOUDSQL_INSTANCE="<project>:us-central1:aota-pg"
+   export DATABASE_URL="postgres://aota:<URL编码后的密码>@/aota?host=/cloudsql/${CLOUDSQL_INSTANCE}&sslmode=disable"
+   export AOTA_S3_ENDPOINT="https://storage.googleapis.com"
+   export AOTA_S3_BUCKET="aota-releases"
+   export AOTA_S3_ACCESS_KEY="<gcs-hmac-access-id>"
+   export AOTA_S3_SECRET_KEY="<gcs-hmac-secret>"
+
+   ./deploy/gcp/deploy.sh --with-cloud-tasks --with-scheduler
+   ```
+
+> [!NOTE]
+> **多实例安全迁移与连接池保护**：未显式设置 `AOTA_DB_DRIVER` 时，配置 `DATABASE_URL`（`postgres://`、`postgresql://` 或 libpq `host=...` 格式）会自动启用 `postgres` 驱动。启动阶段 `AutoMigrate` 会在固定连接上加 PostgreSQL 会话级咨询锁（`pg_advisory_lock`），确保 Cloud Run 多实例并发冷启动串行执行迁移且无 DDL 冲突；后续热启动仅需一次探针即可快速跳过。同时在 `AOTA_SERVERLESS=true` 模式下，AOTA 会自动收敛单实例连接池（`MaxOpenConns=5`、`MaxIdleConns=2`），避免扩容实例耗尽 Cloud SQL 连接数。
+
+### 方案 2B：混合 Cloud Run 模式（+ Cloudflare D1 & R2）
 
 [![Run on Google Cloud](https://deploy.cloud.run/button.svg)](https://deploy.cloud.run?git_repo=https://github.com/Ahua9527/AOTA)
 
 点击按钮会使用根目录 [`Dockerfile`](../Dockerfile) 与 [`app.json`](../app.json) 构建镜像、自动生成 `AOTA_ADMIN_TOKEN` 与 `AOTA_SERVERLESS_SECRET`，并交互式引导填写 Cloudflare D1 / R2 参数。请选择 Always Free 区域（`us-central1`、`us-east1` 或 `us-west1`）。如需进一步启用 Cloud Tasks 或 Cloud Scheduler，可运行 [`deploy/gcp/deploy.sh`](../deploy/gcp/deploy.sh) 并传入 `--with-cloud-tasks` / `--with-scheduler`。
 
-当需要完整的服务端签名（`zsign`、`apksigner`）、桌面端图标提取、Apple Developer API 或 MCP，并希望按需缩容至 0 时使用此模式。
-
-### 1. 准备 Cloudflare D1 与 R2
+#### 1. 准备 Cloudflare D1 与 R2
 
 按方案一创建 D1 数据库与 R2 存储桶，然后在 Cloudflare 控制台创建具备目标数据库 **D1 Edit** 权限的 API Token，记录 `ACCOUNT_ID` 与 `DATABASE_ID`。
 
-### 2. 部署 Cloud Run 服务
+#### 2. 部署 Cloud Run 服务
 
 ```sh
 export AOTA_PRIMARY_DOMAIN="https://ota.example.com"
@@ -116,7 +160,7 @@ export AOTA_S3_SECRET_KEY="<r2-secret-access-key>"
 
 使用 `--with-cloud-tasks` 时，请确保为 Cloud Run 运行时服务账号授予 `roles/cloudtasks.enqueuer` IAM 角色，以便正常投递异步上传和重签任务。
 
-### 3. 验证健康状态
+### 验证 Cloud Run 健康状态
 
 ```sh
 curl -fsS https://<cloud-run-service-url>/healthz
@@ -172,5 +216,5 @@ Worker 测试套件直接运行在 Node 26 内置的 `node:sqlite` 上并加载�
 
 - **禁止提交密钥**：`deploy/cloudflare/wrangler.toml` 已加入 `.gitignore`，敏感变量统一使用 `wrangler secret put` 与 Google Secret Manager。
 - **隔离内部接口**：Cloud Run 模式下，`/internal/serverless/*` 仅接受 `X-AOTA-Serverless-Secret` 或 HMAC-SHA256 签名时间戳鉴权（`AOTA_SERVERLESS_SECRET`，至少 16 字节）。
-- **数据备份**：远程 D1 环境下 `aota-server` 备份会生成带版本号的 JSON 压缩快照（`backups/aota-<timestamp>.json.gz`）上传至 R2，可与 D1 自带的 7 天 Time Travel 互补。
+- **数据备份**：远程 PostgreSQL / Cloud SQL 或 D1 环境下，`aota-server` 备份会生成带版本号的 JSON 压缩快照（`backups/aota-<timestamp>.json.gz`）上传至对象存储，可与 Cloud SQL 自动备份或 D1 自带的 7 天 Time Travel 互补。
 - **PBKDF2 兼容**：Go 服务端默认使用 600,000 次迭代，而 Cloudflare Workers WebCrypto 硬性限制为 100,000 次。

@@ -85,9 +85,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("open db failed: %v", err)
 	}
-	if sqlDB, err := db.DB(); err == nil {
-		defer sqlDB.Close()
-	}
+	defer func() { _ = store.CloseDB(db) }()
 	if cfg.ShouldAutoMigrate() {
 		if err := store.AutoMigrate(db); err != nil {
 			log.Fatalf("migrate failed: %v", err)

@@ -21,8 +21,8 @@ const (
 	maxProductDetailLimit   = 1000
 	publicReleaseSelectCols = "id, variant_id, version, build, created_at, download_count, size_bytes, channel, min_os, changelog, notarized, sparkle_ed_signature, device_family, lan_only, storage_path"
 	publicReleaseSelectSQL  = "id, variant_id, COALESCE(version,''), COALESCE(build,0), created_at, COALESCE(download_count,0), COALESCE(size_bytes,0), " +
-		"COALESCE(channel,''), COALESCE(min_os,''), COALESCE(changelog,''), COALESCE(notarized,0), COALESCE(sparkle_ed_signature,''), COALESCE(device_family,''), " +
-		"COALESCE(lan_only,0), COALESCE(storage_path,'')"
+		"COALESCE(channel,''), COALESCE(min_os,''), COALESCE(changelog,''), COALESCE(notarized,FALSE), COALESCE(sparkle_ed_signature,''), COALESCE(device_family,''), " +
+		"COALESCE(lan_only,FALSE), COALESCE(storage_path,'')"
 )
 
 type publicDomains struct {
@@ -252,7 +252,7 @@ func scanPublicReleaseRows(db *gorm.DB, vids []string, iosVariants map[string]st
 		query := "SELECT " + publicReleaseSelectSQL + " FROM (" +
 			"SELECT " + publicReleaseSelectCols + ", ROW_NUMBER() OVER (PARTITION BY variant_id ORDER BY build DESC, created_at DESC) AS rn " +
 			"FROM releases WHERE variant_id IN ?" +
-			") WHERE rn <= ? ORDER BY build DESC, created_at DESC"
+			") ranked WHERE rn <= ? ORDER BY build DESC, created_at DESC"
 		for start := 0; start < len(vids); start += batchSize {
 			end := start + batchSize
 			if end > len(vids) {
@@ -778,9 +778,8 @@ func ProductLatestRelease(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 				q = q.Where("releases.channel = ?", channel)
 			}
 			// Builds still uploading to S3 can only be installed in the office.
-			// Unary + prevents SQLite from choosing idx_releases_lan_only.
 			if !officeClient {
-				q = q.Where("(+releases.lan_only = 0)")
+				q = q.Where("releases.lan_only = ?", false)
 			}
 			var row latestReleaseRow
 			if err := q.Order("releases.build desc, releases.created_at desc").Limit(1).Find(&row).Error; err != nil {

@@ -138,8 +138,8 @@ var (
 	reDingSecret    = regexp.MustCompile(`\bSEC[A-Za-z0-9]{16,}\b`)
 	reBearerHeader  = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{4,}`)
 	reAuthHeader    = regexp.MustCompile(`(?i)(X-Auth-Token|Authorization)\s*[:=]\s*[^\s,;'"}\]]+`)
-	reSensitiveKV   = regexp.MustCompile(`(?i)\b(access_token|token|secret|sign|signature|password|passwd|api_key|apikey|x-amz-signature|x-amz-credential|x-amz-security-token|awsaccesskeyid)=([^&\s'"}\]]+)`)
-	reURLUserinfo   = regexp.MustCompile(`(https?://)([^/@\s]+)@`)
+	reSensitiveKV   = regexp.MustCompile(`(?i)\b(access_token|token|secret|sign|signature|password|passwd|api_key|apikey|x-amz-signature|x-amz-credential|x-amz-security-token|awsaccesskeyid)=('(?:\\.|[^'])*'|[^&\s'"}\]]+)`)
+	reURLUserinfo   = regexp.MustCompile(`((?:https?|postgres(?:ql)?)://)([^/@\s]+)@`)
 	reMacHomePath   = regexp.MustCompile(`/Users/[^/\s'"}\]]+`)
 	reLinuxHomePath = regexp.MustCompile(`/home/[^/\s'"}\]]+`)
 	reWinHomePath   = regexp.MustCompile(`(?i)[A-Z]:\\Users\\[^\\\s'"}\]]+`)
@@ -242,7 +242,7 @@ func SanitizeMap(in map[string]string, hints RedactionHints) map[string]string {
 		if lk == "" {
 			continue
 		}
-		if strings.Contains(lk, "token") || strings.Contains(lk, "secret") || strings.Contains(lk, "password") || strings.Contains(lk, "key") && !strings.Contains(lk, "idempotency") {
+		if strings.Contains(lk, "token") || strings.Contains(lk, "secret") || strings.Contains(lk, "password") || strings.Contains(lk, "dsn") || strings.Contains(lk, "database_url") || strings.Contains(lk, "key") && !strings.Contains(lk, "idempotency") {
 			if strings.TrimSpace(v) != "" {
 				out[k] = "[REDACTED]"
 			}

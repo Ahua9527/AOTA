@@ -11,9 +11,9 @@ AOTA ships as a multi-architecture container image (`ghcr.io/ahua9527/aota`, sup
 | **1. Single Container** | Small teams, quick self-hosting | 1 container (`aota`) + HTTPS reverse proxy | Local Docker volume |
 | **2. Cloud Object Storage** | Production teams, low VPS bandwidth | 1 lightweight VPS (`aota`) + S3 / Cloudflare R2 / Google Cloud Storage | Private S3 / R2 / GCS + scheduled SQLite backups |
 | **3. Office LAN Acceleration** | Multi-device QA & large mobile/desktop builds | Public VPS (`aota`) + S3 / R2 + Office Cache (`aota-cache`) | S3 / R2 + local office cache |
-| **4. Serverless (Cloudflare-First)** | Zero idle cost, global edge downloads | Cloudflare Workers + D1 + R2 (+ optional Google Cloud Run) | D1 + R2 ($0 egress) |
+| **4. Serverless (Cloudflare or Pure GCP)** | Zero idle cost, global edge downloads, or no VM ops | Cloudflare Workers + D1 + R2, or Google Cloud Run + Cloud SQL for PostgreSQL + GCS | D1 + R2, or Cloud SQL + GCS |
 
-For full Serverless setup (Pure Cloudflare Serverless and Standalone Google Cloud Run with Cloudflare D1 & R2), see [`docs/serverless.md`](serverless.md).
+For full Serverless setup (Pure Cloudflare Serverless, Pure GCP Cloud Run + Cloud SQL for PostgreSQL + GCS, and Hybrid Cloud Run + Cloudflare D1/R2), see [`docs/serverless.md`](serverless.md).
 
 ---
 
@@ -224,8 +224,13 @@ All environment variables override corresponding keys in `config.json` (see [`do
 | `AOTA_LAN_CACHE_KEY` | If cache enabled | — | 32-byte base64 shared key between primary server and cache node |
 | `AOTA_OFFICE_NETWORKS` | If cache enabled | — | Comma-separated CIDR list of office egress IPs |
 | `AOTA_TRUSTED_PROXIES` | No | *(empty)* | Comma-separated reverse proxy IPs/CIDRs trusted for `X-Forwarded-For` |
-| `AOTA_DATA_DIR` | No | `data` | Directory holding `aota.db` (`/data` in Docker) |
+| `AOTA_DATA_DIR` | No | `data` | Directory holding `aota.db` (`/data` in Docker) when using SQLite |
 | `AOTA_DB_PATH` | No | `<data_dir>/aota.db` | Explicit SQLite database file path |
+| `DATABASE_URL` | No | — | PostgreSQL / Cloud SQL DSN (`postgres://...`, `postgresql://...`, or libpq `host=...`); auto-selects `postgres` driver when `AOTA_DB_DRIVER` is unset |
+| `AOTA_DATABASE_URL` | No | — | Alternative PostgreSQL / Cloud SQL DSN used when `DATABASE_URL` is unset |
+| `AOTA_DB_DRIVER` | No | `sqlite` | Database backend: `sqlite`, `postgres`, or `d1` |
+| `AOTA_SERVERLESS` | No | `false` | Serverless runtime mode (disables in-process background loops/read cache and tunes Postgres pool limits) |
+| `AOTA_AUTO_MIGRATE` | No | `true` | Run startup schema migrations (multi-instance safe on PostgreSQL via `pg_advisory_lock`) |
 | `AOTA_SECONDARY_DOMAINS` | No | — | Comma-separated alternate download origins |
 | `AOTA_BUNDLE_ID_PREFIX` | No | `com.aota.profile` | Prefix used for generated UDID enrollment profiles |
 | `AOTA_SIGNING_DIR` | No | — | Optional host directory for file-based iOS/Android signing policies |

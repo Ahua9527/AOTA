@@ -252,7 +252,7 @@ func listAdminProducts(db *gorm.DB, principal *middleware.Principal, f productLi
 		),
 		variant_stats AS (
 			SELECT r.variant_id,
-			       COALESCE(SUM(r.download_count), 0) AS total_downloads,
+			       CAST(COALESCE(SUM(r.download_count), 0) AS BIGINT) AS total_downloads,
 			       MAX(CASE WHEN r.device_family <> '' THEN 1 ELSE 0 END) AS has_device_family
 			FROM target_variants tv
 			JOIN releases r ON r.variant_id = tv.id

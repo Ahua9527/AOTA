@@ -329,9 +329,9 @@ func loadDownloadMeta(db *gorm.DB, releaseID string) cachedDownloadMeta {
 		Select(`releases.id, releases.app_id, releases.variant_id, releases.version, releases.build,
 			releases.sha256, releases.storage_path, releases.file_ext, releases.lan_only,
 			COALESCE(variants.id, '') AS v_id, COALESCE(variants.platform, '') AS v_platform,
-			COALESCE(variants.arch, '') AS v_arch, COALESCE(variants.published, 0) AS v_published,
+			COALESCE(variants.arch, '') AS v_arch, COALESCE(variants.published, FALSE) AS v_published,
 			COALESCE(products.id, '') AS p_id, COALESCE(products.name, '') AS p_name,
-			COALESCE(products.slug, '') AS p_slug, COALESCE(products.published, 0) AS p_published,
+			COALESCE(products.slug, '') AS p_slug, COALESCE(products.published, FALSE) AS p_published,
 			COALESCE(products.access_mode, '') AS p_access_mode, COALESCE(products.access_version, 0) AS p_access_version`).
 		Joins("LEFT JOIN variants ON variants.id = releases.variant_id").
 		Joins("LEFT JOIN products ON products.id = variants.product_id").

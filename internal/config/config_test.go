@@ -2,8 +2,10 @@ package config
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -168,6 +170,8 @@ func TestLoadRejectsInvalidServerlessConfiguration(t *testing.T) {
 		t.Chdir(t.TempDir())
 		t.Setenv("AOTA_ADMIN_TOKEN", "prod-admin-secret-token")
 		t.Setenv("AOTA_DB_DRIVER", "")
+		t.Setenv("DATABASE_URL", "")
+		t.Setenv("AOTA_DATABASE_URL", "")
 		t.Setenv("AOTA_D1_ACCOUNT_ID", "")
 		t.Setenv("AOTA_D1_DATABASE_ID", "")
 		t.Setenv("AOTA_D1_API_TOKEN", "")
@@ -180,9 +184,24 @@ func TestLoadRejectsInvalidServerlessConfiguration(t *testing.T) {
 
 	t.Run("bad db driver", func(t *testing.T) {
 		baseEnv(t)
-		t.Setenv("AOTA_DB_DRIVER", "postgres")
+		t.Setenv("AOTA_DB_DRIVER", "mysql")
 		if _, err := Load(""); err == nil {
 			t.Fatal("accepted unsupported driver")
+		}
+	})
+	t.Run("postgres missing dsn", func(t *testing.T) {
+		baseEnv(t)
+		t.Setenv("AOTA_DB_DRIVER", "postgres")
+		if _, err := Load(""); err == nil {
+			t.Fatal("accepted postgres without DATABASE_URL")
+		}
+	})
+	t.Run("postgres invalid dsn", func(t *testing.T) {
+		baseEnv(t)
+		t.Setenv("AOTA_DB_DRIVER", "postgres")
+		t.Setenv("DATABASE_URL", "mysql://user:pass@localhost/aota")
+		if _, err := Load(""); err == nil {
+			t.Fatal("accepted non-postgres DATABASE_URL with postgres driver")
 		}
 	})
 	t.Run("d1 missing creds", func(t *testing.T) {
@@ -235,6 +254,208 @@ func TestLoadRejectsInvalidServerlessConfiguration(t *testing.T) {
 		t.Setenv("AOTA_TASK_DISPATCH_URL", "ftp://example.com/dispatch")
 		if _, err := Load(""); err == nil {
 			t.Fatal("accepted invalid task dispatch url")
+		}
+	})
+}
+
+func TestLoadSupportsPostgresAndCloudSQLDatabaseURL(t *testing.T) {
+	resetEnv := func(t *testing.T) {
+		t.Helper()
+		t.Chdir(t.TempDir())
+		t.Setenv("AOTA_ADMIN_TOKEN", "prod-admin-secret-token")
+		t.Setenv("AOTA_DB_DRIVER", "")
+		t.Setenv("DATABASE_URL", "")
+		t.Setenv("AOTA_DATABASE_URL", "")
+		t.Setenv("AOTA_D1_ACCOUNT_ID", "")
+		t.Setenv("AOTA_D1_DATABASE_ID", "")
+		t.Setenv("AOTA_D1_API_TOKEN", "")
+	}
+
+	cases := []struct {
+		name      string
+		envKey    string
+		dsn       string
+		wantPass  string
+		wantExtra string
+	}{
+		{
+			name:     "postgres URI",
+			envKey:   "DATABASE_URL",
+			dsn:      "postgres://aota:s3cr3tPass!@db.example.com:5432/aota?sslmode=require",
+			wantPass: "s3cr3tPass!",
+		},
+		{
+			name:     "postgresql URI",
+			envKey:   "DATABASE_URL",
+			dsn:      "postgresql://aota:anotherSecret@10.0.0.5:5432/aota",
+			wantPass: "anotherSecret",
+		},
+		{
+			name:      "Cloud SQL Unix socket URI",
+			envKey:    "DATABASE_URL",
+			dsn:       "postgres://aota:p%40ssword99@/aota?host=/cloudsql/my-proj:us-central1:aota-pg&sslmode=disable",
+			wantPass:  "p@ssword99",
+			wantExtra: "p%40ssword99",
+		},
+		{
+			name:     "libpq key=value with quoted password",
+			envKey:   "DATABASE_URL",
+			dsn:      "host=/cloudsql/my-proj:us-central1:aota-pg user=aota password='my secret pass' dbname=aota sslmode=disable",
+			wantPass: "my secret pass",
+		},
+		{
+			name:     "AOTA_DATABASE_URL fallback",
+			envKey:   "AOTA_DATABASE_URL",
+			dsn:      "postgres://aota:fallbackSecret@db.example.com:5432/aota",
+			wantPass: "fallbackSecret",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resetEnv(t)
+			t.Setenv(tc.envKey, tc.dsn)
+			cfg, err := Load("")
+			if err != nil {
+				t.Fatalf("Load failed: %v", err)
+			}
+			if cfg.Server.Database.Driver != "postgres" {
+				t.Fatalf("Driver = %q, want postgres", cfg.Server.Database.Driver)
+			}
+			if cfg.Server.Database.DSN != tc.dsn {
+				t.Fatalf("DSN mismatch")
+			}
+
+			// Credentials must never serialize to JSON.
+			raw, err := json.Marshal(cfg)
+			if err != nil {
+				t.Fatalf("json.Marshal: %v", err)
+			}
+			if strings.Contains(string(raw), tc.dsn) || strings.Contains(string(raw), tc.wantPass) {
+				t.Fatalf("JSON serialization leaked database credentials: %s", string(raw))
+			}
+
+			secrets := cfg.Server.Database.RedactionSecrets()
+			hasSecret := func(needle string) bool {
+				for _, s := range secrets {
+					if s == needle {
+						return true
+					}
+				}
+				return false
+			}
+			if !hasSecret(tc.dsn) || !hasSecret(tc.wantPass) {
+				t.Fatalf("RedactionSecrets() = %v, missing DSN or password %q", secrets, tc.wantPass)
+			}
+			if tc.wantExtra != "" && !hasSecret(tc.wantExtra) {
+				t.Fatalf("RedactionSecrets() = %v, missing encoded password %q", secrets, tc.wantExtra)
+			}
+		})
+	}
+
+	t.Run("DATABASE_URL wins over AOTA_DATABASE_URL", func(t *testing.T) {
+		resetEnv(t)
+		t.Setenv("DATABASE_URL", "postgres://aota:primaryPass@primary.example.com/aota")
+		t.Setenv("AOTA_DATABASE_URL", "postgres://aota:secondaryPass@secondary.example.com/aota")
+		cfg, err := Load("")
+		if err != nil {
+			t.Fatalf("Load failed: %v", err)
+		}
+		if !strings.Contains(cfg.Server.Database.DSN, "primary.example.com") {
+			t.Fatalf("expected DATABASE_URL precedence, got %q", cfg.Server.Database.DSN)
+		}
+	})
+
+	t.Run("default sqlite preserved when DATABASE_URL unset", func(t *testing.T) {
+		resetEnv(t)
+		cfg, err := Load("")
+		if err != nil {
+			t.Fatalf("Load failed: %v", err)
+		}
+		if cfg.Server.Database.Driver != "sqlite" || cfg.Server.Database.DSN != "" {
+			t.Fatalf("got driver=%q dsn=%q, want sqlite / empty", cfg.Server.Database.Driver, cfg.Server.Database.DSN)
+		}
+	})
+
+	t.Run("config.json sqlite driver still auto-selects postgres when DATABASE_URL set", func(t *testing.T) {
+		resetEnv(t)
+		if err := os.WriteFile("config.json", []byte(`{"server":{"database":{"driver":"sqlite"}}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("DATABASE_URL", "postgres://aota:pass1234@db.example.com/aota")
+		cfg, err := Load("")
+		if err != nil {
+			t.Fatalf("Load failed: %v", err)
+		}
+		if cfg.Server.Database.Driver != "postgres" {
+			t.Fatalf("Driver = %q, want postgres", cfg.Server.Database.Driver)
+		}
+	})
+
+	t.Run("explicit AOTA_DB_DRIVER=sqlite overrides DATABASE_URL", func(t *testing.T) {
+		resetEnv(t)
+		t.Setenv("AOTA_DB_DRIVER", "sqlite")
+		t.Setenv("DATABASE_URL", "postgres://aota:pass1234@db.example.com/aota")
+		cfg, err := Load("")
+		if err != nil {
+			t.Fatalf("Load failed: %v", err)
+		}
+		if cfg.Server.Database.Driver != "sqlite" {
+			t.Fatalf("Driver = %q, want sqlite", cfg.Server.Database.Driver)
+		}
+	})
+
+	t.Run("AOTA_DB_DRIVER=postgresql normalizes to postgres", func(t *testing.T) {
+		resetEnv(t)
+		t.Setenv("AOTA_DB_DRIVER", "postgresql")
+		t.Setenv("DATABASE_URL", "postgres://aota:pass1234@db.example.com/aota")
+		cfg, err := Load("")
+		if err != nil {
+			t.Fatalf("Load failed: %v", err)
+		}
+		if cfg.Server.Database.Driver != "postgres" {
+			t.Fatalf("Driver = %q, want postgres", cfg.Server.Database.Driver)
+		}
+	})
+
+	t.Run("non-postgres DATABASE_URL does not auto-select postgres", func(t *testing.T) {
+		resetEnv(t)
+		t.Setenv("DATABASE_URL", "file:data/aota.db")
+		cfg, err := Load("")
+		if err != nil {
+			t.Fatalf("Load failed: %v", err)
+		}
+		if cfg.Server.Database.Driver != "sqlite" {
+			t.Fatalf("Driver = %q, want sqlite", cfg.Server.Database.Driver)
+		}
+	})
+
+	t.Run("IsPostgresDSN edge cases", func(t *testing.T) {
+		valid := []string{
+			"postgres://user:pass@localhost:5432/aota",
+			"postgresql://user@db.example.com/aota?sslmode=require",
+			"postgres://user:pass@/aota?host=/cloudsql/p:r:i&sslmode=disable",
+			"host=/cloudsql/p:r:i dbname=aota user=aota",
+			"host=127.0.0.1 port=5432 user=postgres password='a b' dbname=aota",
+		}
+		for _, dsn := range valid {
+			if !IsPostgresDSN(dsn) {
+				t.Errorf("IsPostgresDSN(%q) = false, want true", dsn)
+			}
+		}
+		invalid := []string{
+			"",
+			"data/aota.db",
+			"file:data/aota.db?cache=shared",
+			"mysql://user:pass@localhost/aota",
+			"postgres:///aota",
+			"host='unterminated",
+			"not_a_dsn",
+		}
+		for _, dsn := range invalid {
+			if IsPostgresDSN(dsn) {
+				t.Errorf("IsPostgresDSN(%q) = true, want false", dsn)
+			}
 		}
 	})
 }

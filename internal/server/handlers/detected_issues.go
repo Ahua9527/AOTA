@@ -101,8 +101,12 @@ func serverRedactionHints(db *gorm.DB, cfg *config.Config) issuereport.Redaction
 	if cfg != nil {
 		serverURL = cfg.GetPrimaryDomain()
 		secrets = append(secrets, cfg.Auth.AdminTokens...)
+		secrets = append(secrets, cfg.Server.Database.RedactionSecrets()...)
 		if cfg.Server.GitHubToken != "" {
 			secrets = append(secrets, cfg.Server.GitHubToken)
+		}
+		if len(cfg.Server.ServerlessSecret) > 0 {
+			secrets = append(secrets, string(cfg.Server.ServerlessSecret))
 		}
 	}
 	if db != nil {
