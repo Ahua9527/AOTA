@@ -2,13 +2,16 @@ package handlers
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -287,5 +290,182 @@ func TestCompleteDirectUploadDispatchesTaskInServerlessMode(t *testing.T) {
 	defer mu.Unlock()
 	if gotBody["kind"] != "upload" || gotBody["id"] != "upl_srv1" || !strings.HasPrefix(gotSig, "sha256=") {
 		t.Fatalf("unexpected task dispatch: body=%v sig=%q", gotBody, gotSig)
+	}
+}
+
+func TestGCPMetadataTokenCacheSingleflightExpiryAnd401Refresh(t *testing.T) {
+	resetGCPMetadataTokenCache()
+	t.Cleanup(resetGCPMetadataTokenCache)
+
+	var clockMu sync.Mutex
+	curTime := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	origNow := gcpTokenNow
+	gcpTokenNow = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curTime
+	}
+	defer func() { gcpTokenNow = origNow }()
+
+	var metaCalls atomic.Int64
+	var metaExpiresIn atomic.Int64
+	metaExpiresIn.Store(300) // 300s -> cached for 300-60 = 240s
+
+	metaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := metaCalls.Add(1)
+		time.Sleep(15 * time.Millisecond)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": fmt.Sprintf("gcp-token-%d", n),
+			"expires_in":   metaExpiresIn.Load(),
+		})
+	}))
+	defer metaSrv.Close()
+
+	var taskCalls atomic.Int64
+	tasksSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		taskCalls.Add(1)
+		// Reject token #2 with 401 to verify automatic cache invalidation + single retry.
+		if r.Header.Get("Authorization") == "Bearer gcp-token-2" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"name": "ok"})
+	}))
+	defer tasksSrv.Close()
+
+	oldMeta, oldTasks := gcpMetadataTokenURL, gcpCloudTasksBaseURL
+	gcpMetadataTokenURL, gcpCloudTasksBaseURL = metaSrv.URL, tasksSrv.URL
+	defer func() { gcpMetadataTokenURL, gcpCloudTasksBaseURL = oldMeta, oldTasks }()
+
+	// 1. 16 concurrent cold callers deduplicate into 1 metadata HTTP fetch.
+	tokens := make([]string, 16)
+	var wg sync.WaitGroup
+	for i := range tokens {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			tok, err := fetchGCPMetadataToken(context.Background())
+			if err != nil {
+				t.Errorf("fetch #%d: %v", idx, err)
+				return
+			}
+			tokens[idx] = tok
+		}(i)
+	}
+	wg.Wait()
+	if metaCalls.Load() != 1 {
+		t.Fatalf("expected singleflight to issue 1 metadata call, got %d", metaCalls.Load())
+	}
+	for i, tok := range tokens {
+		if tok != "gcp-token-1" {
+			t.Fatalf("token[%d]=%q, want gcp-token-1", i, tok)
+		}
+	}
+
+	// 2. Within expires_in - 60s (at +239s), cached token is still reused.
+	clockMu.Lock()
+	curTime = curTime.Add(239 * time.Second)
+	clockMu.Unlock()
+	if tok, err := fetchGCPMetadataToken(context.Background()); err != nil || tok != "gcp-token-1" || metaCalls.Load() != 1 {
+		t.Fatalf("expected cached token at +239s: tok=%q err=%v calls=%d", tok, err, metaCalls.Load())
+	}
+
+	// 3. Past expires_in - 60s (at +241s), expired token refreshes automatically.
+	clockMu.Lock()
+	curTime = curTime.Add(2 * time.Second)
+	clockMu.Unlock()
+	if tok, err := fetchGCPMetadataToken(context.Background()); err != nil || tok != "gcp-token-2" || metaCalls.Load() != 2 {
+		t.Fatalf("expected refreshed token at +241s: tok=%q err=%v calls=%d", tok, err, metaCalls.Load())
+	}
+
+	// 4. Cloud Tasks HTTP 401 invalidates gcp-token-2, fetches gcp-token-3, retries once, and succeeds.
+	cfg := config.Default()
+	cfg.Server.Serverless = true
+	cfg.Server.ServerlessSecret = []byte("serverless-secret-123456")
+	cfg.Server.CloudTasks.Queue = "projects/p/locations/us/queues/q"
+	cfg.Server.CloudTasks.TargetOrigin = "https://aota.run.app"
+	if err := dispatchCloudTask(context.Background(), cfg, "resign", "rsj_401"); err != nil {
+		t.Fatalf("expected 401 refresh retry to succeed, got %v", err)
+	}
+	if metaCalls.Load() != 3 || taskCalls.Load() != 2 {
+		t.Fatalf("expected 3 metadata calls and 2 task calls (401 + retry), got meta=%d tasks=%d", metaCalls.Load(), taskCalls.Load())
+	}
+
+	// 5. Short-lived token (expires_in <= 60s) is not cached.
+	resetGCPMetadataTokenCache()
+	metaExpiresIn.Store(45)
+	if _, err := fetchGCPMetadataToken(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fetchGCPMetadataToken(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if metaCalls.Load() != 5 {
+		t.Fatalf("expected expires_in<=60s token to bypass cache (5 total calls), got %d", metaCalls.Load())
+	}
+}
+
+func TestDispatchCloudTasksBatchBoundedConcurrencyAndErrors(t *testing.T) {
+	resetGCPMetadataTokenCache()
+	t.Cleanup(resetGCPMetadataTokenCache)
+
+	var metaCalls, taskCalls, active, peakActive atomic.Int64
+	metaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		metaCalls.Add(1)
+		time.Sleep(10 * time.Millisecond)
+		_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "batch-tok", "expires_in": 3600})
+	}))
+	defer metaSrv.Close()
+
+	tasksSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cur := active.Add(1)
+		for {
+			prev := peakActive.Load()
+			if cur <= prev || peakActive.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		defer active.Add(-1)
+		taskCalls.Add(1)
+		time.Sleep(20 * time.Millisecond)
+
+		raw, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(raw), "/rsj_03") || strings.Contains(string(raw), "/rsj_14") {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"name": "ok"})
+	}))
+	defer tasksSrv.Close()
+
+	oldMeta, oldTasks := gcpMetadataTokenURL, gcpCloudTasksBaseURL
+	gcpMetadataTokenURL, gcpCloudTasksBaseURL = metaSrv.URL, tasksSrv.URL
+	defer func() { gcpMetadataTokenURL, gcpCloudTasksBaseURL = oldMeta, oldTasks }()
+
+	cfg := config.Default()
+	cfg.Server.Serverless = true
+	cfg.Server.ServerlessSecret = []byte("serverless-secret-123456")
+	cfg.Server.CloudTasks.Queue = "projects/p/locations/us/queues/q"
+	cfg.Server.CloudTasks.TargetOrigin = "https://aota.run.app"
+
+	tasks := make([]serverlessTask, 20)
+	for i := range tasks {
+		tasks[i] = serverlessTask{Kind: "resign", ID: fmt.Sprintf("rsj_%02d", i)}
+	}
+	errs := dispatchCloudTasksBatch(context.Background(), cfg, tasks, 8)
+	if len(errs) != 20 {
+		t.Fatalf("len(errs)=%d, want 20", len(errs))
+	}
+	if metaCalls.Load() != 1 || taskCalls.Load() != 20 {
+		t.Fatalf("expected 1 metadata call and 20 task calls, got meta=%d tasks=%d", metaCalls.Load(), taskCalls.Load())
+	}
+	if peakActive.Load() < 2 || peakActive.Load() > 8 {
+		t.Fatalf("expected peak concurrency in [2,8], got %d", peakActive.Load())
+	}
+	for i, err := range errs {
+		wantErr := i == 3 || i == 14
+		if (err != nil) != wantErr {
+			t.Fatalf("errs[%d]=%v, wantErr=%v", i, err, wantErr)
+		}
 	}
 }
