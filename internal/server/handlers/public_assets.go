@@ -632,7 +632,7 @@ func presignS3GetURL(settings store.SystemSettings, key, disposition string, ttl
 			return "", false
 		}
 	}
-	region := os.Getenv("AOTA_S3_REGION")
+	region := strings.TrimSpace(os.Getenv("AOTA_S3_REGION"))
 	if region == "" {
 		region = "auto"
 	}
@@ -736,6 +736,17 @@ func presignS3GetURL(settings store.SystemSettings, key, disposition string, ttl
 	out.WriteString("&X-Amz-Signature=")
 	out.Write(sigHex[:])
 	return out.String(), true
+}
+
+// s3PublicObjectURL joins an S3/R2/GCS public base URL (such as
+// "https://storage.googleapis.com/<bucket>" or a custom CDN domain) with an
+// object key, percent-encoding each path segment per RFC 3986 while preserving
+// "/" delimiters.
+func s3PublicObjectURL(publicBase, key string) string {
+	base := strings.TrimRight(strings.TrimSpace(publicBase), "/")
+	cleanKey := strings.TrimLeft(key, "/")
+	escaped := appendAWSEscaped(make([]byte, 0, len(cleanKey)), cleanKey, false)
+	return base + "/" + string(escaped)
 }
 
 func downloadPrivateS3Fast(c *gin.Context, cfg *config.Config, rel store.Release, settings store.SystemSettings, filename string, record func(channel string), recordFail func(code string)) {
@@ -851,7 +862,7 @@ func Download(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 				return
 			}
 			recordDownload("s3_public")
-			c.Redirect(http.StatusFound, strings.TrimRight(settings.S3PublicURL, "/")+"/"+strings.TrimPrefix(rel.StoragePath, "s3://"))
+			c.Redirect(http.StatusFound, s3PublicObjectURL(settings.S3PublicURL, strings.TrimPrefix(rel.StoragePath, "s3://")))
 			return
 		}
 		if _, err := os.Stat(rel.StoragePath); err != nil {

@@ -425,6 +425,14 @@ func TestManualIOSResignEndpointAndPermissions(t *testing.T) {
 	if resp.Data.Status != "queued" || resp.Data.Via != "lan_cache" || resp.Data.ReleaseID != relIOS.ID {
 		t.Fatalf("unexpected resign result: %+v", resp.Data)
 	}
+	wantPage := "http://example.com/products/cinenote"
+	wantRelease := wantPage + "?r=" + relIOS.ID
+	if resp.Data.PageURL != wantPage || resp.Data.ReleaseURL != wantRelease {
+		t.Fatalf("unexpected resign install URLs: %+v", resp.Data)
+	}
+	if strings.Contains(w.Body.String(), "/d/") || strings.Contains(w.Body.String(), "itms-services://") || strings.Contains(w.Body.String(), "manifest.plist") {
+		t.Fatalf("resign response must not contain direct links: %s", w.Body.String())
+	}
 	lanResign.Lock()
 	_, queued := lanResign.jobs[relIOS.ID]
 	lanResign.Unlock()

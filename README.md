@@ -67,7 +67,7 @@ aota release publish \
   dist/MyApp-macos-arm64.dmg
 ```
 
-The same field can be set per artifact with `sparkle_ed_signature` in a publish manifest. A missing signature is accepted for normal publishing, but Sparkle clients cannot verify that update until a signature is supplied.
+The same field can be set per artifact with `sparkle_ed_signature` in a publish manifest. A missing signature is accepted for normal publishing, but Sparkle clients cannot verify that update until a signature is supplied. Public `/sparkle/<product-slug>/appcast.xml` is served only when `published=true` and `access_mode=public`; password-protected and share-link-only products intentionally return `404`, and CI/agents should read `access_mode`, `sparkle_feed`, versions, and signatures via authenticated `aota product inspect --json`, `aota release list --json`, or MCP `aota_inspect_product`.
 
 ---
 

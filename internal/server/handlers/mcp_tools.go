@@ -13,6 +13,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"gorm.io/gorm"
 
+	"github.com/Ahua9527/AOTA/internal/apple"
 	"github.com/Ahua9527/AOTA/internal/config"
 	"github.com/Ahua9527/AOTA/internal/issuereport"
 	"github.com/Ahua9527/AOTA/internal/server/middleware"
@@ -27,11 +28,12 @@ type mcpCreateProductInput struct {
 }
 
 type mcpProductReceipt struct {
-	ID        string `json:"id"`
-	Slug      string `json:"slug"`
-	Name      string `json:"name"`
-	Published bool   `json:"published"`
-	PageURL   string `json:"page_url"`
+	ID         string `json:"id"`
+	Slug       string `json:"slug"`
+	Name       string `json:"name"`
+	Published  bool   `json:"published"`
+	AccessMode string `json:"access_mode"`
+	PageURL    string `json:"page_url"`
 }
 
 type mcpEnsureVariantInput struct {
@@ -73,9 +75,8 @@ type mcpReleaseOutput struct {
 	DownloadCount      int64     `json:"download_count"`
 	SizeBytes          int64     `json:"size_bytes"`
 	CreatedAt          time.Time `json:"created_at"`
-	DownloadURL        string    `json:"download_url,omitempty"`
+	PageURL            string    `json:"page_url,omitempty"`
 	ReleaseURL         string    `json:"release_url,omitempty"`
-	IOSInstallURL      string    `json:"ios_install_url,omitempty"`
 	LANOnly            bool      `json:"lan_only,omitempty" jsonschema:"Published through the office cache and still uploading to S3: only office networks can download it until it turns false on its own. Do not upload it again"`
 }
 
@@ -86,6 +87,7 @@ type mcpInspectVariant struct {
 
 type mcpInspectOutput struct {
 	Product         mcpProductReceipt      `json:"product"`
+	SparkleFeed     SparkleFeedStatus      `json:"sparkle_feed"`
 	Variants        []mcpInspectVariant    `json:"variants"`
 	DetectedIssues  []mcpDetectedIssueItem `json:"detected_issues,omitempty"`
 	IssueReportHint string                 `json:"issue_report_hint,omitempty"`
@@ -156,6 +158,27 @@ type mcpListDevicesInput struct {
 	Unregistered bool   `json:"unregistered,omitempty" jsonschema:"Only devices awaiting Apple Developer registration"`
 }
 
+type mcpUpdateDeviceInput struct {
+	DeviceID   string `json:"device_id" jsonschema:"Registered iOS device ID (dev_...)"`
+	DeviceName string `json:"device_name" jsonschema:"New local display name in AOTA (1-128 characters, no control characters)"`
+}
+
+type mcpDeviceOutput struct {
+	ID                string     `json:"id"`
+	UDID              string     `json:"udid"`
+	DeviceName        string     `json:"device_name"`
+	Model             string     `json:"model,omitempty"`
+	ModelName         string     `json:"model_name,omitempty"`
+	OSVersion         string     `json:"os_version,omitempty"`
+	CreatedAt         time.Time  `json:"created_at"`
+	VerifiedAt        *time.Time `json:"verified_at,omitempty"`
+	AppleRegistered   bool       `json:"apple_registered"`
+	AppleRegisteredAt *time.Time `json:"apple_registered_at,omitempty"`
+	AppleDeviceID     string     `json:"apple_device_id,omitempty"`
+	ApplePortalSynced *bool      `json:"apple_portal_synced,omitempty"`
+	Note              string     `json:"note,omitempty"`
+}
+
 type mcpEmptyInput struct{}
 
 type mcpSetProductWebhookInput struct {
@@ -191,6 +214,15 @@ When the build host can reach the office cache, the CLI publishes through it: th
 lan_only true, office networks can install it, and it becomes public by itself when the cache finishes uploading it
 to S3. Do not upload such a release again.
 Publishing, unpublishing, and deleting change what testers see; do them only when the user asks.
+Sharing links: after publishing, updating, re-signing, or inspecting products/releases, share only the install page
+URL (<server>/products/<slug> or <server>/products/<slug>?r=<release_id>, returned as page_url / release_url).
+Never construct or return /d/<release_id>, /ios/<release_id>/manifest.plist, or itms-services:// direct links.
+Public macOS Sparkle feeds (/sparkle/<slug>/appcast.xml) are served only when a product is published with
+access_mode "public" and has a published macOS variant. When access_mode is "password" or "link", unauthenticated
+appcast.xml intentionally returns HTTP 404 to protect artifacts and metadata: inspect product.access_mode and
+sparkle_feed from aota_inspect_product, and read macOS versions, builds, and sparkle_ed_signature values via
+authenticated aota_inspect_product or CLI (aota product inspect --json / aota release list --json) instead of
+polling public appcast.xml.
 Notification webhooks (DingTalk robot or generic JSON) can be configured and tested per product with
 aota_get_product_webhook, aota_set_product_webhook, aota_test_product_webhook, and aota_delete_product_webhook,
 and (with an admin token) globally for pending iOS UDID alerts with aota_get_admin_webhook, aota_set_admin_webhook,
@@ -216,7 +248,8 @@ const releaseWorkflowPrompt = `Publish a new build of the AOTA product %q%s.
    can download it for now, and do not upload it again.
    If any step returns an auto-detected issue ([AOTA_DETECTED_ISSUE], CLI issue_report, or detected_issues), explain
    the failure and ask the user whether they want to report it to GitHub Issues before submitting.
-5. Ask the user before calling aota_publish_product; report the page URL it returns.`
+5. Ask the user before calling aota_publish_product; share only the install page URL it returns (<server>/products/<slug>,
+   or <server>/products/<slug>?r=<release_id> for a specific release) — never construct or return /d/<release_id> direct links.`
 
 // mcpCreateMu serializes find-or-create so concurrent calls cannot create
 // duplicate variants.
@@ -251,8 +284,8 @@ func NewMCPServer(db *gorm.DB, cfg *config.Config, principal *middleware.Princip
 	readOnly := &mcp.ToolAnnotations{ReadOnlyHint: true}
 	isDestructive := true
 	destructive := &mcp.ToolAnnotations{DestructiveHint: &isDestructive}
-	mcp.AddTool(srv, &mcp.Tool{Name: "aota_list_products", Description: "List or search products you can access, with variant counts, platforms, downloads, and the latest version.", Annotations: readOnly}, t.list)
-	mcp.AddTool(srv, &mcp.Tool{Name: "aota_inspect_product", Description: "Inspect a product, including empty variants and every release with download counts, channel, changelog, and links.", Annotations: readOnly}, t.inspect)
+	mcp.AddTool(srv, &mcp.Tool{Name: "aota_list_products", Description: "List or search products you can access, with access_mode, Sparkle feed status, variant counts, platforms, downloads, and the latest version.", Annotations: readOnly}, t.list)
+	mcp.AddTool(srv, &mcp.Tool{Name: "aota_inspect_product", Description: "Inspect a product, including access_mode, public Sparkle appcast availability (sparkle_feed), empty variants, and every release with download counts, channel, changelog, Sparkle EdDSA signatures, and install page links (page_url and release_url).", Annotations: readOnly}, t.inspect)
 	mcp.AddTool(srv, &mcp.Tool{Name: "aota_create_product", Description: "Create a new unpublished product. An occupied slug receives a numeric suffix; use the returned slug."}, t.create)
 	mcp.AddTool(srv, &mcp.Tool{Name: "aota_ensure_variant", Description: "Find or create a platform variant keyed by platform, architecture, installer type, and identifier. Use the returned ID to upload an artifact with the AOTA CLI.", Annotations: &mcp.ToolAnnotations{IdempotentHint: true}}, t.ensureVariant)
 	mcp.AddTool(srv, &mcp.Tool{Name: "aota_update_product", Description: "Change a product's name, slug, description, or release retention. Omitted fields are kept.", Annotations: &mcp.ToolAnnotations{IdempotentHint: true}}, t.updateProduct)
@@ -272,6 +305,7 @@ func NewMCPServer(db *gorm.DB, cfg *config.Config, principal *middleware.Princip
 	if principal != nil && principal.Admin {
 		mcp.AddTool(srv, &mcp.Tool{Name: "aota_list_events", Description: "List distribution events (views, downloads, installs), newest first. Results include client IP and user agent.", Annotations: readOnly}, t.listEvents)
 		mcp.AddTool(srv, &mcp.Tool{Name: "aota_list_devices", Description: "List iOS devices that bound a UDID, newest first, with Apple registration status.", Annotations: readOnly}, t.listDevices)
+		mcp.AddTool(srv, &mcp.Tool{Name: "aota_update_device", Description: "Rename a registered iOS device's display name in AOTA (reflected in device lists, telemetry, and events). Updates AOTA's local display name only and does not modify the device name in Apple Developer Portal.", Annotations: &mcp.ToolAnnotations{IdempotentHint: true}}, t.updateDevice)
 		mcp.AddTool(srv, &mcp.Tool{Name: "aota_get_admin_webhook", Description: "Inspect the global admin notification webhook used for pending iOS UDID registration alerts (DingTalk or JSON). URL tokens and secrets are redacted.", Annotations: readOnly}, t.getAdminWebhook)
 		mcp.AddTool(srv, &mcp.Tool{Name: "aota_set_admin_webhook", Description: "Configure or update the global admin DingTalk or JSON webhook for pending iOS UDID registration alerts. Omitting url or secret keeps the stored value.", Annotations: &mcp.ToolAnnotations{IdempotentHint: true}}, t.setAdminWebhook)
 		mcp.AddTool(srv, &mcp.Tool{Name: "aota_test_admin_webhook", Description: "Send a test pending-device alert to the configured global admin notification webhook."}, t.testAdminWebhook)
@@ -390,6 +424,10 @@ func (t *mcpProductTools) list(ctx context.Context, _ *mcp.CallToolRequest, in m
 	primary := t.domains().Primary
 	for _, item := range items {
 		item["page_url"] = primary + "/products/" + coalesceFirstNonEmpty(item["slug"].(string), item["id"].(string))
+		if sf, ok := item["sparkle_feed"].(SparkleFeedStatus); ok && sf.PublicAvailable && strings.HasPrefix(sf.FeedURL, "/") {
+			sf.FeedURL = primary + sf.FeedURL
+			item["sparkle_feed"] = sf
+		}
 		delete(item, "icon_url")
 	}
 	return nil, mcpListOutput{Items: items, Total: total}, nil
@@ -471,13 +509,16 @@ func (t *mcpProductTools) inspect(ctx context.Context, _ *mcp.CallToolRequest, i
 		return nil, mcpInspectOutput{}, err
 	}
 	domains := t.domains()
-	out := mcpInspectOutput{Product: productReceipt(domains, p), Variants: make([]mcpInspectVariant, 0, len(variants))}
+	out := mcpInspectOutput{
+		Product:     productReceipt(domains, p),
+		SparkleFeed: productSparkleFeedStatus(p, variants, domains.Primary),
+		Variants:    make([]mcpInspectVariant, 0, len(variants)),
+	}
 	for _, v := range variants {
 		item := mcpInspectVariant{mcpVariantOutput: variantOutput(v), Releases: []mcpReleaseOutput{}}
 		for _, r := range releases[v.ID] {
-			a := releaseActions(productPathKey(p), v.Platform, domains, r.ID, "")
 			rel := releaseOutput(r)
-			rel.DownloadURL, rel.ReleaseURL, rel.IOSInstallURL = a.Download, a.ReleasePage, a.IOSInstall
+			rel.ReleaseURL = releasePageURL(domains, p, r.ID)
 			item.Releases = append(item.Releases, rel)
 		}
 		out.Variants = append(out.Variants, item)
@@ -563,7 +604,16 @@ func (t *mcpProductTools) updateRelease(ctx context.Context, _ *mcp.CallToolRequ
 	if err := db.Where("id = ?", r.ID).First(&r).Error; err != nil {
 		return nil, mcpReleaseOutput{}, err
 	}
-	return nil, releaseOutput(r), nil
+	rel := releaseOutput(r)
+	var p store.Product
+	if err := db.Select("products.id, products.slug").
+		Joins("INNER JOIN variants ON variants.product_id = products.id").
+		Where("variants.id = ?", r.VariantID).First(&p).Error; err == nil {
+		domains := t.domains()
+		rel.PageURL = productPageURL(domains, p)
+		rel.ReleaseURL = releasePageURL(domains, p, r.ID)
+	}
+	return nil, rel, nil
 }
 
 type mcpResignReleaseInput struct {
@@ -589,6 +639,7 @@ func (t *mcpProductTools) resignRelease(ctx context.Context, _ *mcp.CallToolRequ
 	if err != nil {
 		return nil, ManualResignResult{}, err
 	}
+	attachResignInstallURLs(db, t.domains(), &res)
 	return nil, res, nil
 }
 
@@ -727,6 +778,38 @@ func (t *mcpProductTools) listDevices(ctx context.Context, _ *mcp.CallToolReques
 		return nil, mcpListOutput{}, err
 	}
 	return nil, mcpListOutput{Items: items, Total: total}, nil
+}
+
+func (t *mcpProductTools) updateDevice(ctx context.Context, _ *mcp.CallToolRequest, in mcpUpdateDeviceInput) (*mcp.CallToolResult, mcpDeviceOutput, error) {
+	if _, err := t.requireAdminPrincipal(ctx); err != nil {
+		return nil, mcpDeviceOutput{}, err
+	}
+	dev, err := renameIOSDeviceByID(t.db.WithContext(ctx), in.DeviceID, in.DeviceName)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, mcpDeviceOutput{}, errors.New("device not found")
+		}
+		return nil, mcpDeviceOutput{}, err
+	}
+	out := mcpDeviceOutput{
+		ID:                dev.ID,
+		UDID:              dev.UDID,
+		DeviceName:        dev.DeviceName,
+		Model:             dev.Model,
+		ModelName:         apple.ModelName(dev.Model),
+		OSVersion:         dev.OSVersion,
+		CreatedAt:         dev.CreatedAt,
+		VerifiedAt:        dev.VerifiedAt,
+		AppleRegistered:   dev.AppleRegistered,
+		AppleRegisteredAt: dev.AppleRegisteredAt,
+		AppleDeviceID:     dev.AppleDeviceID,
+	}
+	if dev.AppleDeviceID != "" || dev.AppleRegistered {
+		synced := false
+		out.ApplePortalSynced = &synced
+		out.Note = applePortalNameSyncNote
+	}
+	return nil, out, nil
 }
 
 func (t *mcpProductTools) getProductWebhook(ctx context.Context, _ *mcp.CallToolRequest, in mcpProductInput) (*mcp.CallToolResult, productWebhookView, error) {
@@ -891,7 +974,14 @@ func (t *mcpProductTools) release(db *gorm.DB, principal *middleware.Principal, 
 }
 
 func productReceipt(domains publicDomains, p store.Product) mcpProductReceipt {
-	return mcpProductReceipt{ID: p.ID, Slug: p.Slug, Name: p.Name, Published: p.Published, PageURL: domains.Primary + "/products/" + productPathKey(p)}
+	return mcpProductReceipt{
+		ID:         p.ID,
+		Slug:       p.Slug,
+		Name:       p.Name,
+		Published:  p.Published,
+		AccessMode: productAccessMode(p),
+		PageURL:    productPageURL(domains, p),
+	}
 }
 
 func variantOutput(v store.Variant) mcpVariantOutput {

@@ -9,7 +9,7 @@ AOTA ships as a multi-architecture container image (`ghcr.io/ahua9527/aota`, sup
 | Mode | Best For | Components | Storage |
 | :--- | :--- | :--- | :--- |
 | **1. Single Container** | Small teams, quick self-hosting | 1 container (`aota`) + HTTPS reverse proxy | Local Docker volume |
-| **2. Cloud Object Storage** | Production teams, low VPS bandwidth | 1 lightweight VPS (`aota`) + S3 / Cloudflare R2 | Private S3 / R2 + scheduled SQLite backups |
+| **2. Cloud Object Storage** | Production teams, low VPS bandwidth | 1 lightweight VPS (`aota`) + S3 / Cloudflare R2 / Google Cloud Storage | Private S3 / R2 / GCS + scheduled SQLite backups |
 | **3. Office LAN Acceleration** | Multi-device QA & large mobile/desktop builds | Public VPS (`aota`) + S3 / R2 + Office Cache (`aota-cache`) | S3 / R2 + local office cache |
 | **4. Serverless (Cloudflare or Pure GCP)** | Zero idle cost, global edge downloads, or no VM ops | Cloudflare Workers + D1 + R2, or Google Cloud Run + Cloud SQL for PostgreSQL + GCS | D1 + R2, or Cloud SQL + GCS |
 
@@ -51,7 +51,9 @@ curl -fsS http://127.0.0.1:8000/healthz
 
 ### Sparkle appcast for macOS
 
-For a public product, configure Sparkle 2 with `https://your-domain.example/sparkle/<product-slug>/appcast.xml`. Generate the EdDSA signature on the build host and pass it with `--sparkle-ed-signature` or `sparkle_ed_signature` in the release manifest. The server preserves the package and publisher-provided signature, and does not perform macOS signing, notarization, or Sparkle private-key signing. Releases without a Sparkle signature remain publishable and are listed without `sparkle:edSignature`.
+AOTA serves a public Sparkle 2 appcast at `https://your-domain.example/sparkle/<product-slug>/appcast.xml` **only when `published=true`, `access_mode=public`, and at least one `macos` variant is published**. Generate the EdDSA signature on the build host and pass it with `--sparkle-ed-signature` or `sparkle_ed_signature` in the release manifest. The server preserves the package and publisher-provided signature, and does not perform macOS signing, notarization, or Sparkle private-key signing. Releases without a Sparkle signature remain publishable and are listed without `sparkle:edSignature`.
+
+When password (`password`) or share-link (`link`) access protection is enabled, `/sparkle/<product-slug>/appcast.xml` intentionally returns HTTP `404` so protected artifacts and release metadata are never exposed publicly (unauthenticated Sparkle client update checks and CI polling `appcast.xml` will not work). Under protected distribution, inspect `access_mode`, `sparkle_feed`, existing macOS versions/builds, and `sparkle_ed_signature` via authenticated CLI (`aota product inspect <slug> --json`, `aota release list <slug> --platform macos --json`) or MCP (`aota_inspect_product`).
 
 ### Reverse Proxy (HTTPS Required for iOS OTA)
 
@@ -70,22 +72,76 @@ Open `https://ota.example.com/admin` and sign in with `AOTA_ADMIN_TOKEN`.
 
 ---
 
-## 2. Production Setup with Private S3 / Cloudflare R2
+## 2. Production Setup with S3 / Cloudflare R2 / Google Cloud Storage
 
-For production traffic, store build packages in S3-compatible object storage so downloads bypass your VPS:
+For production traffic, store build packages in S3-compatible object storage (Cloudflare R2, Google Cloud Storage via S3 HMAC, AWS S3, or MinIO) so downloads bypass your VPS:
 
-1. Enable private S3 mode in `.env`:
+1. Enable private S3 mode in `.env` (recommended):
    ```env
    AOTA_PRIVATE_S3=true
-   # Set AOTA_S3_REGION=us-east-1 for AWS S3, or leave unset / `auto` for Cloudflare R2.
+   # Set AOTA_S3_REGION=us-east-1 for AWS S3, or leave unset / `auto` for Cloudflare R2 and Google Cloud Storage (or set your GCS bucket region such as `us-central1`).
    AOTA_S3_REGION=auto
    ```
 2. Restart the container (`docker compose up -d`).
-3. Open **Admin Console → Settings → Storage Service**, switch to **Object Storage (S3 / R2)**, enter your Endpoint, Bucket, Access Key ID, and Secret Access Key, and click **Save Settings**.
+3. Open **Admin Console → Settings → Storage Service**, switch to **Object Storage (S3 / R2 / GCS)**, enter your Endpoint, Bucket, Access Key ID, and Secret Access Key, and click **Save Settings**.
 4. In **Settings → Data Backups**, enable **Scheduled Backups** to automatically back up SQLite metadata to the same bucket.
 
 > [!TIP]
-> You do not need to mount a `config.json` file. All server settings—including `private_s3` and `lan_cache`—can be configured purely via environment variables, making AOTA compatible with Docker Compose, Sealos, Coolify, and other container PaaS platforms.
+> You do not need to mount a `config.json` file. All server settings—including `private_s3`, declarative S3 bootstrap (`AOTA_STORAGE_TYPE`, `AOTA_S3_*`), and `lan_cache`—can be configured purely via environment variables, making AOTA compatible with Docker Compose, Sealos, Coolify, and other container PaaS platforms.
+
+### Google Cloud Storage (S3 HMAC)
+
+AOTA works directly with **Google Cloud Storage** through its S3-compatible XML API and HMAC keys—no separate GCS SDK or cross-cloud storage is required.
+
+#### 1. Create a Bucket & Service Account HMAC Key
+
+1. Create a GCS bucket (for example, `aota-releases`) in the Google Cloud Console or with `gcloud storage buckets create gs://aota-releases --location=us-central1 --uniform-bucket-level-access`.
+2. Create (or pick) a dedicated service account and grant it **`Storage Object Admin`** (`roles/storage.objectAdmin`) on that bucket.
+3. In Google Cloud Console, open **Cloud Storage → Settings → Interoperability → Access keys for service accounts**, click **Create a key for a service account**, and save the generated **Access key** (`GOOG1E...`) and **Secret**.
+
+#### 2. Configure AOTA Settings or Environment Variables
+
+| Setting | Env Var | Value |
+| :--- | :--- | :--- |
+| Storage Type | `AOTA_STORAGE_TYPE` | `s3` |
+| Endpoint URL | `AOTA_S3_ENDPOINT` | `https://storage.googleapis.com` |
+| Bucket Name | `AOTA_S3_BUCKET` | `<your-gcs-bucket>` |
+| Access Key ID | `AOTA_S3_ACCESS_KEY` | `<service-account-hmac-access-key>` (`GOOG1E...`) |
+| Secret Access Key | `AOTA_S3_SECRET_KEY` | `<service-account-hmac-secret>` |
+| Signing Region | `AOTA_S3_REGION` | `auto` (default) or your bucket region (e.g. `us-central1`) |
+
+#### 3. Public Bucket vs. Private Bucket Mode
+
+| Mode | Configuration | Access Control & Trade-offs |
+| :--- | :--- | :--- |
+| **Private Bucket (Recommended)** | `AOTA_PRIVATE_S3=true`, leave **Public CDN Domain** (`AOTA_S3_PUBLIC_URL`) empty, do **not** grant `allUsers` | Downloads redirect (`302`) to short-lived (15 min) SigV4 presigned `https://storage.googleapis.com/<bucket>/<key>` URLs with `response-content-disposition`. Works with password-gated products, share links, and office LAN cache. |
+| **Public Bucket** | `AOTA_PRIVATE_S3=false`, grant `allUsers` **`Storage Object Viewer`** (`roles/storage.objectViewer`) on the bucket, and set **Public CDN Domain** (`AOTA_S3_PUBLIC_URL`) to `https://storage.googleapis.com/<bucket>` (or a Cloud Load Balancer + Cloud CDN custom domain) | Downloads redirect (`302`) directly to `<s3_public_url>/<object_key>`. Simpler for public open-source releases and Cloud CDN caching, but object URLs are publicly reachable if guessed. |
+
+#### 4. Configure Bucket CORS for Browser Direct Uploads
+
+If you upload packages through the Admin Web UI directly to GCS presigned URLs, configure CORS on the bucket so browsers can issue `PUT` requests and read the `ETag` response header:
+
+```json
+[
+  {
+    "origin": ["https://ota.example.com"],
+    "method": ["GET", "HEAD", "PUT", "OPTIONS"],
+    "responseHeader": ["Content-Type", "ETag", "Content-Length"],
+    "maxAgeSeconds": 3600
+  }
+]
+```
+
+Apply the CORS policy with `gcloud` (or `gsutil`):
+
+```sh
+gcloud storage buckets update gs://<your-gcs-bucket> --cors-file=cors.json
+# Legacy alternative:
+# gsutil cors set cors.json gs://<your-gcs-bucket>
+```
+
+> [!NOTE]
+> GCS XML API does not implement S3 multi-object `DeleteObjects` (`POST /?delete`) and returns `404 NoSuchKey` on single `DELETE` of an absent key. AOTA automatically detects `storage.googleapis.com` (and caches fallback for custom domains), skips batch `POST /?delete`, performs bounded concurrent single `DELETE` requests for `retain_releases` pruning and orphan cleanup, and handles `404 NoSuchKey` idempotently.
 
 ---
 
@@ -162,8 +218,8 @@ All environment variables override corresponding keys in `config.json` (see [`do
 | `AOTA_PORT` | No | `8000` | HTTP listen port |
 | `AOTA_ORGANIZATION` | No | `AOTA Distribution` | Default organization display name |
 | `AOTA_MCP_ENABLED` | No | `false` | Enable Remote Streamable HTTP MCP endpoint at `/mcp` |
-| `AOTA_PRIVATE_S3` | No | `false` | Issue presigned S3/R2 download URLs instead of public bucket URLs |
-| `AOTA_S3_REGION` | No | `auto` | S3 bucket region (`auto` for Cloudflare R2) |
+| `AOTA_PRIVATE_S3` | No | `false` | Issue presigned S3 / R2 / GCS download URLs instead of public bucket URLs |
+| `AOTA_S3_REGION` | No | `auto` | S3 signing region (`auto` for Cloudflare R2 / GCS, or an explicit region such as `us-central1` / `us-east-1`) |
 | `AOTA_LAN_CACHE_ORIGIN` | No | — | Public HTTPS origin of the office LAN cache node |
 | `AOTA_LAN_CACHE_KEY` | If cache enabled | — | 32-byte base64 shared key between primary server and cache node |
 | `AOTA_OFFICE_NETWORKS` | If cache enabled | — | Comma-separated CIDR list of office egress IPs |

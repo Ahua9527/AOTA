@@ -7,19 +7,71 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"strings"
 
 	"github.com/Ahua9527/AOTA/internal/client"
 )
 
 func (a *App) runDevice(ctx context.Context, args []string) error {
-	return a.dispatch(args, "device", "aota device <list|register|apple-status|apple-list|export> [flags]", map[string]func([]string) error{
+	rename := func(r []string) error { return a.runDeviceRename(ctx, r) }
+	return a.dispatch(args, "device", "aota device <list|rename|register|apple-status|apple-list|export> [flags]", map[string]func([]string) error{
 		"list":         func(r []string) error { return a.runDeviceList(ctx, r) },
 		"ls":           func(r []string) error { return a.runDeviceList(ctx, r) },
+		"rename":       rename,
+		"update":       rename,
 		"register":     func(r []string) error { return a.runDeviceRegister(ctx, r) },
 		"apple-status": func([]string) error { return a.runDeviceAppleStatus(ctx) },
 		"apple-list":   func([]string) error { return a.runDeviceAppleList(ctx) },
 		"export":       func(r []string) error { return a.runDeviceExport(ctx, r) },
 	})
+}
+
+func (a *App) runDeviceRename(ctx context.Context, args []string) error {
+	const usage = "aota device rename <device-id> <new-name> | aota device rename <device-id> --name <new-name>"
+	if a.Global.Help {
+		fmt.Fprintln(a.Stdout, "Usage: "+usage)
+		return nil
+	}
+	fs := flag.NewFlagSet("device rename", flag.ContinueOnError)
+	var nameFlag optionalStringFlag
+	fs.Var(&nameFlag, "name", "")
+	pos, err := parseFlagsInterspersed(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) == 0 {
+		return &UsageError{Code: "INVALID_ARGS", Message: "usage: " + usage}
+	}
+	deviceID := strings.TrimSpace(pos[0])
+	if deviceID == "" {
+		return &UsageError{Code: "INVALID_ARGS", Message: "device ID is required"}
+	}
+	var newName string
+	switch {
+	case nameFlag.set && len(pos) > 1:
+		return &UsageError{Code: "INVALID_ARGS", Message: "provide the new name either as a positional argument or via --name, not both"}
+	case nameFlag.set:
+		newName = strings.TrimSpace(nameFlag.value)
+	case len(pos) == 2:
+		newName = strings.TrimSpace(pos[1])
+	default:
+		return &UsageError{Code: "INVALID_ARGS", Message: "usage: " + usage}
+	}
+	if newName == "" {
+		return &UsageError{Code: "INVALID_ARGS", Message: "new device name cannot be empty"}
+	}
+	c, _, err := a.newClient(true)
+	if err != nil {
+		return err
+	}
+	dev, err := c.UpdateDevice(ctx, deviceID, newName)
+	if err != nil {
+		return err
+	}
+	if dev.Note != "" {
+		return a.emit(dev, "Renamed device %s -> %s\nNote: %s\n", dev.ID, dev.DeviceName, dev.Note)
+	}
+	return a.emit(dev, "Renamed device %s -> %s\n", dev.ID, dev.DeviceName)
 }
 
 func (a *App) runDeviceList(ctx context.Context, args []string) error {
@@ -271,7 +323,7 @@ func (a *App) runEventList(ctx context.Context, args []string) error {
 	for _, ev := range data.Items {
 		rows = append(rows, []any{
 			ev.Ts.Format("2006-01-02 15:04:05"), ev.Type, valueOrDash(ev.Status), valueOrDash(ev.ErrorCode),
-			valueOrDash(ev.VariantID), valueOrDash(firstNonEmpty(ev.DeviceID, ev.SessionID)), valueOrDash(ev.IP),
+			valueOrDash(ev.VariantID), valueOrDash(firstNonEmpty(ev.DeviceName, ev.DeviceID, ev.SessionID)), valueOrDash(ev.IP),
 		})
 	}
 	return a.emitTable(data, "No events found.", "TIME\tTYPE\tSTATUS\tCODE\tVARIANT\tACTOR\tIP", rows, "%s\t%s\t%s\t%s\t%s\t%s\t%s")

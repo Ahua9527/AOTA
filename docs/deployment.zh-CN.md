@@ -9,7 +9,7 @@ AOTA 提供开箱即用的多架构 Docker 镜像（`ghcr.io/ahua9527/aota`，�
 | 模式 | 适用场景 | 组件构成 | 存储方式 |
 | :--- | :--- | :--- | :--- |
 | **1. 单容器极简版** | 小团队、3 分钟快速自托管 | 1 个容器（`aota`）+ HTTPS 反向代理 | 本地 Docker 卷 |
-| **2. 云端对象存储版** | 正式生产环境、低带宽 VPS | 轻量公网 VPS（`aota`）+ 私有 S3 / Cloudflare R2 | 私有 S3 / R2 + 定时 SQLite 备份 |
+| **2. 云端对象存储版** | 正式生产环境、低带宽 VPS | 轻量公网 VPS（`aota`）+ S3 / Cloudflare R2 / Google Cloud Storage | 私有 S3 / R2 / GCS + 定时 SQLite 备份 |
 | **3. 办公网加速版** | 高频内测、大体积移动端/桌面端安装包 | 公网 VPS（`aota`）+ S3 / R2 + 办公室缓存机（`aota-cache`） | S3 / R2 + 办公室本地高速缓存 |
 | **4. Serverless 版（Cloudflare 或纯 GCP）** | 零闲置成本、全球边缘分发或免维护虚拟机 | Cloudflare Workers + D1 + R2，或 Google Cloud Run + Cloud SQL for PostgreSQL + GCS | D1 + R2 或 Cloud SQL + GCS |
 
@@ -51,7 +51,9 @@ curl -fsS http://127.0.0.1:8000/healthz
 
 ### macOS 的 Sparkle Appcast
 
-公开产品可以将 Sparkle 2 配置为使用 `https://your-domain.example/sparkle/<product-slug>/appcast.xml`。请在构建机生成 EdDSA 签名，再通过 `--sparkle-ed-signature` 或发布清单中的 `sparkle_ed_signature` 传入。服务端会保留安装包和发布者提供的签名，不执行 macOS 签名、公证或 Sparkle 私钥签名。没有 Sparkle 签名的版本仍可发布，Appcast 中不会包含 `sparkle:edSignature`。
+仅当产品处于**已发布（`published=true`）、公开访问（`access_mode=public`）**且至少有一个已上架的 `macos` 变体时，AOTA 才对外提供 `https://your-domain.example/sparkle/<product-slug>/appcast.xml`。请在构建机生成 EdDSA 签名，再通过 `--sparkle-ed-signature` 或发布清单中的 `sparkle_ed_signature` 传入。服务端会保留安装包和发布者提供的签名，不执行 macOS 签名、公证或 Sparkle 私钥签名。没有 Sparkle 签名的版本仍可发布，Appcast 中不会包含 `sparkle:edSignature`。
+
+当安装页启用密码（`password`）或仅限分享链接（`link`）保护时，`/sparkle/<product-slug>/appcast.xml` 会刻意返回 HTTP `404`，避免公开泄露受保护的安装包地址与版本元数据（未鉴权的客户端自动更新及轮询 `appcast.xml` 的外部 CI 将不可用）。在受保护分发模式下，请改用已授权的 CLI（`aota product inspect <slug> --json`、`aota release list <slug> --platform macos --json`）或 MCP（`aota_inspect_product`）查看 `access_mode`、`sparkle_feed` 及 macOS 版本、构建号和 `sparkle_ed_signature` 完成版本规划与发布校验。
 
 ### 配置 HTTPS 反向代理（iOS 安装必需）
 
@@ -70,21 +72,78 @@ ota.example.com {
 
 ---
 
-## 二、生产环境推荐（VPS + 私有 S3 / Cloudflare R2）
+## 二、生产环境推荐（VPS + S3 / Cloudflare R2 / Google Cloud Storage）
 
-将安装包托管到 S3 兼容对象存储，公网 VPS 仅处理网页、权限与签名调度，大幅节省服务器流量与磁盘：
+将安装包托管到 S3 兼容对象存储（Cloudflare R2、Google Cloud Storage S3 HMAC、AWS S3 或 MinIO），公网 VPS 仅处理网页、权限与签名调度，大幅节省服务器流量与磁盘：
 
-1. 在 `.env` 中开启私有 S3 模式并重启容器：
+1. 在 `.env` 中开启私有 S3 模式并重启容器（推荐）：
    ```env
    AOTA_PRIVATE_S3=true
-   # AWS S3 请填写对应区域（如 ap-southeast-1），Cloudflare R2 留空或填 auto
+   # AWS S3 请填写对应区域（如 ap-southeast-1），Cloudflare R2 与 Google Cloud Storage 保持默认 auto（GCS 也可填桶所在区域如 us-central1）
    AOTA_S3_REGION=auto
    ```
-2. 登录 **管理控制台 → 系统设置 → 存储服务**，切换为 **对象存储 (S3 / R2)**，填入 Endpoint、Bucket、Access Key ID 与 Secret Access Key 后点击 **保存设置**。
+2. 登录 **管理控制台 → 系统设置 → 存储服务**，切换为 **对象存储 (S3 / R2 / GCS)**，填入 Endpoint、Bucket、Access Key ID 与 Secret Access Key 后点击 **保存设置**。
 3. 在 **系统设置 → 数据备份** 中开启 **自动定时备份**，将 SQLite 业务元数据定期加密备份到同一存储桶。
 
 > [!TIP]
-> **纯环境变量零配置部署**：AOTA 已支持将 `private_s3` 与 `lan_cache` 全部通过环境变量配置，无需额外挂载 `config.json`，可直接用于 Docker Compose、Sealos、Coolify 等容器平台。现有 `config.json` 部署方式完全向后兼容。
+> **纯环境变量零配置部署**：AOTA 已支持将 `private_s3`、对象存储初始化（`AOTA_STORAGE_TYPE`、`AOTA_S3_*`）与 `lan_cache` 全部通过环境变量配置，无需额外挂载 `config.json`，可直接用于 Docker Compose、Sealos、Coolify 等容器平台。现有 `config.json` 部署方式完全向后兼容。
+
+### Google Cloud Storage（S3 HMAC）配置示例
+
+AOTA 可直接通过 **Google Cloud Storage XML API + HMAC 密钥** 读写 GCS 存储桶，纯 GCP 架构无需再跨云使用 R2。
+
+#### 1. 创建存储桶与服务账号 HMAC 密钥
+
+1. 在 Google Cloud 控制台或使用命令行创建存储桶（例如 `aota-releases`）：
+   ```sh
+   gcloud storage buckets create gs://aota-releases --location=us-central1 --uniform-bucket-level-access
+   ```
+2. 创建（或选择）专用服务账号，并在该存储桶上授予 **`Storage Object Admin`**（`roles/storage.objectAdmin`）角色。
+3. 在 Google Cloud 控制台进入 **Cloud Storage → 设置（Settings）→ 互操作性（Interoperability）→ 服务账号的访问密钥（Access keys for service accounts）**，点击 **为服务账号创建密钥**，保存生成的 **访问密钥**（`GOOG1E...`）与 **Secret**。
+
+#### 2. 配置 AOTA 参数或环境变量
+
+| 管理台字段 | 环境变量 | 配置值 |
+| :--- | :--- | :--- |
+| 存储引擎类型 | `AOTA_STORAGE_TYPE` | `s3` |
+| 服务端点 (Endpoint) | `AOTA_S3_ENDPOINT` | `https://storage.googleapis.com` |
+| 存储桶 (Bucket) | `AOTA_S3_BUCKET` | `<你的 GCS 桶名>` |
+| Access Key ID | `AOTA_S3_ACCESS_KEY` | `<服务账号 HMAC Access Key>`（`GOOG1E...`） |
+| Secret Access Key | `AOTA_S3_SECRET_KEY` | `<服务账号 HMAC Secret>` |
+| 签名区域 | `AOTA_S3_REGION` | `auto`（默认）或桶所在区域（如 `us-central1`、`asia-east1`） |
+
+#### 3. 私有桶 vs. 公开桶两种模式的区别
+
+| 模式 | 配置要点 | 权限与适用场景 |
+| :--- | :--- | :--- |
+| **私有桶模式（推荐）** | 设置 `AOTA_PRIVATE_S3=true`，**公开访问域名**（`AOTA_S3_PUBLIC_URL`）留空，**不要**给 `allUsers` 授公开读权限 | 下载请求会 `302` 跳转到 15 分钟有效的 SigV4 预签名地址（`https://storage.googleapis.com/<bucket>/<key>`，自动附带 `response-content-disposition` 下载文件名）。完整支持密码访问、临时分享链接与办公室局域网缓存。 |
+| **公开桶模式** | 设置 `AOTA_PRIVATE_S3=false`，在桶权限中为 `allUsers` 授予 **`Storage Object Viewer`**（`roles/storage.objectViewer`），并在 **公开访问域名**（`AOTA_S3_PUBLIC_URL`）填写 `https://storage.googleapis.com/<bucket>`（或绑定 Cloud Load Balancer + Cloud CDN 的自定义域名） | 下载请求直接 `302` 跳转到 `<s3_public_url>/<object_key>`，适合公开分发或配合 Cloud CDN 缓存；但对象路径一旦泄露即可绕过安装页直接下载。 |
+
+#### 4. 配置存储桶 CORS（浏览器直传必需）
+
+如通过管理台 Web 界面直传安装包到 GCS 预签名 URL，需为存储桶配置 CORS，允许 `PUT` 请求并暴露 `ETag` 响应头：
+
+```json
+[
+  {
+    "origin": ["https://ota.example.com"],
+    "method": ["GET", "HEAD", "PUT", "OPTIONS"],
+    "responseHeader": ["Content-Type", "ETag", "Content-Length"],
+    "maxAgeSeconds": 3600
+  }
+]
+```
+
+使用 `gcloud`（或 `gsutil`）应用规则：
+
+```sh
+gcloud storage buckets update gs://<你的 GCS 桶名> --cors-file=cors.json
+# 旧版兼容命令：
+# gsutil cors set cors.json gs://<你的 GCS 桶名>
+```
+
+> [!NOTE]
+> GCS XML API 不支持 S3 批量删除接口（`POST /?delete`），且对不存在对象执行单键 `DELETE` 会返回 `404 NoSuchKey`。AOTA 已自动识别 `storage.googleapis.com`（自定义域名也会在首次回退后缓存），跳过无效批量删除、改用并发限流的单键 `DELETE` 完成 `retain_releases` 保留策略清理与孤儿对象清理，并幂等处理 `404 NoSuchKey`。
 
 ---
 
@@ -159,8 +218,8 @@ AOTA 不再读取任何 Fenfa 命名。已有部署在启动新版本前先完�
 | `AOTA_PORT` | 否 | `8000` | 服务监听端口 |
 | `AOTA_ORGANIZATION` | 否 | `AOTA Distribution` | 组织名称默认值 |
 | `AOTA_MCP_ENABLED` | 否 | `false` | 是否开启 `/mcp` 远程 Streamable HTTP MCP 接口 |
-| `AOTA_PRIVATE_S3` | 否 | `false` | 开启后对 S3/R2 私有桶签发短效预签名下载链接 |
-| `AOTA_S3_REGION` | 否 | `auto` | 对象存储区域（Cloudflare R2 保持默认 `auto`） |
+| `AOTA_PRIVATE_S3` | 否 | `false` | 开启后对 S3 / R2 / GCS 私有桶签发短效预签名下载链接 |
+| `AOTA_S3_REGION` | 否 | `auto` | 对象存储签名区域（Cloudflare R2 与 GCS 保持默认 `auto`，或填桶区域如 `us-central1` / `ap-southeast-1`） |
 | `AOTA_LAN_CACHE_ORIGIN` | 否 | — | 办公室缓存节点的 HTTPS 域名 |
 | `AOTA_LAN_CACHE_KEY` | 启用缓存时必填 | — | 32 字节 Base64 密钥，用于主站与缓存节点双向鉴权 |
 | `AOTA_OFFICE_NETWORKS` | 启用缓存时必填 | — | 逗号分隔的办公室公网出口 CIDR（如 `192.0.2.10/32`） |

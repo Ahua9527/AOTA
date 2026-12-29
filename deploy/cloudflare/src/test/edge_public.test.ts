@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { GRANT_KEY_CACHE_TTL_MS, clearGrantKeyCache, getOrCreateGrantKey } from '../edge_public.ts'
+import {
+  GRANT_KEY_CACHE_TTL_MS,
+  clearGrantKeyCache,
+  getOrCreateGrantKey,
+  renderAppcastChangelogHTML,
+  wrapXMLCDATA,
+} from '../edge_public.ts'
 import worker from '../index.ts'
 import { createMockEnv } from './mock_env.ts'
 
@@ -74,6 +80,8 @@ test('edge public routes serve healthz, SPA, icons, product JSON, latest, appcas
   const xml = await feed.text()
   assert.match(xml, /sparkle:edSignature="sig123"/)
   assert.match(xml, /sparkle:hardwareRequirements>arm64</)
+  assert.match(xml, /<description>Desc<\/description>/)
+  assert.match(xml, /<description><!\[CDATA\[<p>Fast<\/p>\]\]><\/description>/)
 
   // /ios/:releaseID/manifest.plist rejects non-iOS UA, serves iOS UA
   const badUA = await worker.fetch(new Request('https://ota.example.com/ios/rel_ios/manifest.plist'), env, ctx)
@@ -557,4 +565,140 @@ test('access-grant WeakMap cache isolates distinct D1 instances and picks up key
     (await worker.fetch(new Request('https://ota.example.com/api/products/iso-app', { headers: { Cookie: cookieRotated } }), a.env, a.ctx)).status,
     403,
   )
+})
+
+test('renderAppcastChangelogHTML and wrapXMLCDATA match Go renderer across plain text, Markdown, XSS, and CDATA edge cases', () => {
+  const cases: Array<{ name: string; input: string; want: string }> = [
+    { name: 'empty', input: '', want: '' },
+    { name: 'whitespace only', input: '  \r\n\t \n ', want: '' },
+    { name: 'control chars only', input: '\x00\x07\x1b', want: '' },
+    { name: 'single line', input: 'Bug fixes', want: '<p>Bug fixes</p>' },
+    {
+      name: 'multiline plain text preserves newlines',
+      input: 'Line one\nLine two\r\nLine three\rLine four',
+      want: '<p>Line one<br/>Line two<br/>Line three<br/>Line four</p>',
+    },
+    {
+      name: 'blank-line separated paragraphs',
+      input: 'First line 1\nFirst line 2\n\nSecond paragraph',
+      want: '<p>First line 1<br/>First line 2</p>\n<p>Second paragraph</p>',
+    },
+    {
+      name: 'markdown headings lists and inline',
+      input:
+        '# Release 1.2.3\n\n## Highlights\n- **Fast startup**: reduced launch time\n* Added `appcast.xml` formatting\n• 中文更新日志\n\n### Steps\n1. Download\n2. Restart\n\nNotes:\nSee #86 and **check `appcast.xml`**',
+      want: [
+        '<h3>Release 1.2.3</h3>',
+        '<h3>Highlights</h3>',
+        '<ul><li><strong>Fast startup</strong>: reduced launch time</li><li>Added <code>appcast.xml</code> formatting</li><li>中文更新日志</li></ul>',
+        '<h4>Steps</h4>',
+        '<ol><li>Download</li><li>Restart</li></ol>',
+        '<p>Notes:<br/>See #86 and <strong>check <code>appcast.xml</code></strong></p>',
+      ].join('\n'),
+    },
+    {
+      name: 'inline edge cases',
+      input: 'Use `**not bold**` and **bold `a**b` ok** with **** and `` and **unclosed `code`',
+      want: '<p>Use <code>**not bold**</code> and <strong>bold <code>a**b</code> ok</strong> with **** and `` and **unclosed <code>code</code></p>',
+    },
+    {
+      name: 'non-list and non-heading lines stay paragraphs',
+      input: '#86 issue fix\n1.2.3 released\n-10% memory\n**Important**',
+      want: '<p>#86 issue fix<br/>1.2.3 released<br/>-10% memory<br/><strong>Important</strong></p>',
+    },
+    {
+      name: 'paragraph directly before lists',
+      input: "What's new:\n- Alpha\n- Beta\n1. First\n2. Second\nDone",
+      want: [
+        '<p>What&#39;s new:</p>',
+        '<ul><li>Alpha</li><li>Beta</li></ul>',
+        '<ol><li>First</li><li>Second</li></ol>',
+        '<p>Done</p>',
+      ].join('\n'),
+    },
+    {
+      name: 'xss and html escaping',
+      input: '<script>alert("xss")</script>\n- <img src=x onerror=alert(\'1\')>\n**<b>bold</b>** & `<svg onload=alert(1)>`',
+      want: [
+        '<p>&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;</p>',
+        '<ul><li>&lt;img src=x onerror=alert(&#39;1&#39;)&gt;</li></ul>',
+        '<p><strong>&lt;b&gt;bold&lt;/b&gt;</strong> &amp; <code>&lt;svg onload=alert(1)&gt;</code></p>',
+      ].join('\n'),
+    },
+    {
+      name: 'cdata breakout and control chars',
+      input: 'Fix ]]> sequence\x00 and ]]><script>x</script>',
+      want: '<p>Fix ]]&gt; sequence and ]]&gt;&lt;script&gt;x&lt;/script&gt;</p>',
+    },
+  ]
+
+  for (const tc of cases) {
+    assert.equal(renderAppcastChangelogHTML(tc.input), tc.want, tc.name)
+  }
+
+  assert.equal(wrapXMLCDATA('before]]>middle]]>after'), '<![CDATA[before]]]]><![CDATA[>middle]]]]><![CDATA[>after]]>')
+  assert.equal(wrapXMLCDATA('clean\x00text\x1b'), '<![CDATA[cleantext]]>')
+})
+
+test('/sparkle/:slug/appcast.xml emits CDATA HTML for changelogs, omits empty/whitespace descriptions, and keeps stored changelog untouched', async () => {
+  const { env, db, ctx } = createMockEnv()
+  const now = '2026-12-24T08:00:00.000Z'
+  const mdChangelog = "## What's New\n- **Faster** `sync`\n- Safe ]]> & <script>alert(1)</script>\n\nLine 1\nLine 2"
+
+  db.db
+    .prepare(
+      "INSERT INTO products (id, slug, name, description, published, created_at, updated_at, access_mode, access_version) VALUES ('prd_notes', 'notes-app', 'Notes App', 'Plain <product> & description', 1, ?, ?, 'public', 0)",
+    )
+    .run(now, now)
+  db.db
+    .prepare(
+      "INSERT INTO variants (id, product_id, platform, identifier, arch, installer_type, published, sort_order, created_at, updated_at) VALUES ('var_notes_mac', 'prd_notes', 'macos', 'com.notes.mac', 'arm64', 'dmg', 1, 0, ?, ?)",
+    )
+    .run(now, now)
+  db.db
+    .prepare(
+      "INSERT INTO releases (id, app_id, variant_id, version, build, changelog, size_bytes, sha256, storage_path, file_name, file_ext, mime_type, download_count, channel, lan_only, created_at) VALUES ('rel_md', '', 'var_notes_mac', '2.0.0', 200, ?, 1024, 'a', 's3://m1.dmg', 'm1.dmg', '.dmg', 'application/x-apple-diskimage', 0, 'stable', 0, ?)",
+    )
+    .run(mdChangelog, now)
+  db.db
+    .prepare(
+      "INSERT INTO releases (id, app_id, variant_id, version, build, changelog, size_bytes, sha256, storage_path, file_name, file_ext, mime_type, download_count, channel, lan_only, created_at) VALUES ('rel_ws', '', 'var_notes_mac', '1.9.0', 190, '   \n\t\r\n  ', 1024, 'b', 's3://m2.dmg', 'm2.dmg', '.dmg', 'application/x-apple-diskimage', 0, 'stable', 0, ?)",
+    )
+    .run(now)
+  db.db
+    .prepare(
+      "INSERT INTO releases (id, app_id, variant_id, version, build, changelog, size_bytes, sha256, storage_path, file_name, file_ext, mime_type, download_count, channel, lan_only, created_at) VALUES ('rel_empty', '', 'var_notes_mac', '1.8.0', 180, '', 1024, 'c', 's3://m3.dmg', 'm3.dmg', '.dmg', 'application/x-apple-diskimage', 0, 'stable', 0, ?)",
+    )
+    .run(now)
+
+  const resp = await worker.fetch(new Request('https://ota.example.com/sparkle/notes-app/appcast.xml'), env, ctx)
+  assert.equal(resp.status, 200)
+  const etag = resp.headers.get('ETag') || ''
+  assert.ok(etag)
+  const xml = await resp.text()
+
+  // Channel description stays plain XML-escaped text.
+  assert.ok(xml.includes('<description>Plain &lt;product&gt; &amp; description</description>'))
+
+  // Item 2.0.0 emits exact CDATA HTML matching Go server.
+  const wantHTML =
+    '<h3>What&#39;s New</h3>\n<ul><li><strong>Faster</strong> <code>sync</code></li><li>Safe ]]&gt; &amp; &lt;script&gt;alert(1)&lt;/script&gt;</li></ul>\n<p>Line 1<br/>Line 2</p>'
+  assert.ok(xml.includes(`<description><![CDATA[${wantHTML}]]></description>`), xml)
+  assert.ok(!xml.includes('<script>'), 'raw script tag must not appear in XML')
+
+  // Only channel + 2.0.0 item should have <description>; whitespace & empty releases omit it.
+  const descMatches = xml.match(/<description>/g) || []
+  assert.equal(descMatches.length, 2)
+
+  // Conditional 304 ETag check still works.
+  const resp304 = await worker.fetch(
+    new Request('https://ota.example.com/sparkle/notes-app/appcast.xml', { headers: { 'If-None-Match': etag } }),
+    env,
+    ctx,
+  )
+  assert.equal(resp304.status, 304)
+
+  // Stored changelog remains plain text/Markdown for web install page.
+  const row = db.db.prepare('SELECT changelog FROM releases WHERE id = ?').get('rel_md') as { changelog: string }
+  assert.equal(row.changelog, mdChangelog)
 })

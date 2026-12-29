@@ -2672,8 +2672,12 @@ func AdminTelemetryTrace(db *gorm.DB) gin.HandlerFunc {
 			}
 		}
 
-		// Enrich labels for products, variants, and releases referenced in the timeline.
-		productIDs, variantIDs, releaseIDs := map[string]struct{}{}, map[string]struct{}{}, map[string]struct{}{}
+		// Enrich labels for products, variants, releases, and live device names referenced in the timeline.
+		productIDs, variantIDs, releaseIDs, extraDeviceIDs := map[string]struct{}{}, map[string]struct{}{}, map[string]struct{}{}, map[string]struct{}{}
+		deviceNames := map[string]string{}
+		if hasDev && dev.ID != "" {
+			deviceNames[dev.ID] = dev.DeviceName
+		}
 		for _, e := range evs {
 			if e.ProductID != "" {
 				productIDs[e.ProductID] = struct{}{}
@@ -2683,6 +2687,16 @@ func AdminTelemetryTrace(db *gorm.DB) gin.HandlerFunc {
 			}
 			if e.ReleaseID != "" {
 				releaseIDs[e.ReleaseID] = struct{}{}
+			}
+			if e.DeviceID != "" {
+				if _, ok := deviceNames[e.DeviceID]; !ok {
+					extraDeviceIDs[e.DeviceID] = struct{}{}
+				}
+			}
+		}
+		if len(extraDeviceIDs) > 0 {
+			for id, meta := range loadTelemetryDeviceMeta(qdb, mapKeys(extraDeviceIDs)) {
+				deviceNames[id] = meta.DeviceName
 			}
 		}
 		chunk := telemetryInChunkSize(qdb)
@@ -2757,6 +2771,7 @@ func AdminTelemetryTrace(db *gorm.DB) gin.HandlerFunc {
 				"release_label": releaseLabels[e.ReleaseID],
 				"session_id":    e.SessionID,
 				"device_id":     e.DeviceID,
+				"device_name":   deviceNames[e.DeviceID],
 				"status":        e.Status,
 				"error_code":    e.ErrorCode,
 				"duration_ms":   e.DurationMs,

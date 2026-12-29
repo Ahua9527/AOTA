@@ -217,6 +217,21 @@ func TestUploadAcceptsDesktopVariantFileAndPersistsRelease(t *testing.T) {
 	if uploadEvent.VariantID != variant.ID {
 		t.Fatalf("expected upload event variant_id %q, got %q", variant.ID, uploadEvent.VariantID)
 	}
+	payload := decodeJSON(t, rr)
+	urls := payload["data"].(map[string]any)["urls"].(map[string]any)
+	wantPage := "http://example.com/products/windows-product"
+	wantRelease := wantPage + "?r=" + release.ID
+	if urls["page"] != wantPage || urls["release_page"] != wantRelease {
+		t.Fatalf("unexpected upload urls: %+v", urls)
+	}
+	for _, forbidden := range []string{"download", "ios_manifest", "ios_install"} {
+		if _, exists := urls[forbidden]; exists {
+			t.Fatalf("upload urls must not contain %q: %+v", forbidden, urls)
+		}
+	}
+	if strings.Contains(rr.Body.String(), "/d/") || strings.Contains(rr.Body.String(), "itms-services://") || strings.Contains(rr.Body.String(), "manifest.plist") {
+		t.Fatalf("upload response must not contain direct download/install links: %s", rr.Body.String())
+	}
 }
 
 func TestSmartUploadAcceptsDesktopVariantWithoutParsing(t *testing.T) {
@@ -252,5 +267,15 @@ func TestSmartUploadAcceptsDesktopVariantWithoutParsing(t *testing.T) {
 	}
 	if release.Changelog != "linux release" {
 		t.Fatalf("expected changelog to be preserved, got %q", release.Changelog)
+	}
+	payload := decodeJSON(t, rr)
+	urls := payload["data"].(map[string]any)["urls"].(map[string]any)
+	wantPage := "http://example.com/products/linux-product"
+	wantRelease := wantPage + "?r=" + release.ID
+	if urls["page"] != wantPage || urls["release_page"] != wantRelease {
+		t.Fatalf("unexpected smart-upload urls: %+v", urls)
+	}
+	if strings.Contains(rr.Body.String(), "/d/") || strings.Contains(rr.Body.String(), "itms-services://") || strings.Contains(rr.Body.String(), "manifest.plist") {
+		t.Fatalf("smart-upload response must not contain direct download/install links: %s", rr.Body.String())
 	}
 }

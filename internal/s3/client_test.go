@@ -679,13 +679,26 @@ func TestDeleteObjectsBatchPartialAndFallback(t *testing.T) {
 		tr := newSharedTransport()
 		resetClientCacheForTest(t, &http.Client{Transport: tr})
 
-		var batchCalls atomic.Int64
+		var (
+			mu          sync.Mutex
+			invocations = make(map[string]int) // Amz-Sdk-Invocation-Id -> object count
+			batchSizes  []int
+		)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method == http.MethodPost && r.URL.Query().Has("delete") {
-				batchCalls.Add(1)
 				body, _ := io.ReadAll(r.Body)
 				var req deleteObjectsReqXML
 				_ = xml.Unmarshal(body, &req)
+				invID := r.Header.Get("Amz-Sdk-Invocation-Id")
+				mu.Lock()
+				if invID == "" {
+					invID = fmt.Sprintf("call-%d", len(invocations)+1)
+				}
+				if _, seen := invocations[invID]; !seen {
+					invocations[invID] = len(req.Objects)
+					batchSizes = append(batchSizes, len(req.Objects))
+				}
+				mu.Unlock()
 				var b strings.Builder
 				b.WriteString(`<?xml version="1.0" encoding="UTF-8"?><DeleteResult>`)
 				for _, obj := range req.Objects {
@@ -700,10 +713,14 @@ func TestDeleteObjectsBatchPartialAndFallback(t *testing.T) {
 					b.WriteString(`</Key></Deleted>`)
 				}
 				b.WriteString(`</DeleteResult>`)
+				respXML := b.String()
 				w.Header().Set("Content-Type", "application/xml")
-				_, _ = io.WriteString(w, b.String())
+				w.Header().Set("Content-Length", strconv.Itoa(len(respXML)))
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, respXML)
 				return
 			}
+			_, _ = io.Copy(io.Discard, r.Body)
 			w.WriteHeader(http.StatusMethodNotAllowed)
 		}))
 		defer srv.Close()
@@ -724,8 +741,12 @@ func TestDeleteObjectsBatchPartialAndFallback(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected partial error for denied keys")
 		}
-		if batchCalls.Load() != 2 {
-			t.Fatalf("batchCalls = %d, want 2", batchCalls.Load())
+		mu.Lock()
+		gotBatches := len(invocations)
+		gotSizes := append([]int(nil), batchSizes...)
+		mu.Unlock()
+		if gotBatches != 2 || len(gotSizes) != 2 || gotSizes[0] != 1000 || gotSizes[1] != 50 {
+			t.Fatalf("batch calls = %d (sizes=%v), want 2 calls with sizes [1000 50]", gotBatches, gotSizes)
 		}
 		if len(deleted) != 1048 {
 			t.Fatalf("deleted = %d, want 1048", len(deleted))

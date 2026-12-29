@@ -67,6 +67,15 @@ export interface AdminVariant {
 
 export type AccessMode = 'public' | 'password' | 'link'
 
+export type SparkleFeedState = 'available' | 'access_restricted' | 'unpublished' | 'no_macos_variant'
+
+export interface SparkleFeedStatus {
+  public_available: boolean
+  status: SparkleFeedState
+  feed_url?: string
+  reason?: string
+}
+
 export interface AdminProduct {
   id: string
   slug: string
@@ -99,12 +108,14 @@ export interface ProductSummary extends AdminProduct {
   latest_version?: string
   latest_build?: number
   latest_release_at?: string
+  sparkle_feed?: SparkleFeedStatus
 }
 
 export interface ProductDetail {
   product: AdminProduct
   variants: AdminVariant[]
   usage?: { size_bytes: number; release_count: number }
+  sparkle_feed?: SparkleFeedStatus
 }
 
 export interface ProductIconResult {
@@ -157,6 +168,7 @@ export interface EventItem {
   release_id: string
   session_id?: string
   device_id?: string
+  device_name?: string
   status?: string
   error_code?: string
   duration_ms?: number
@@ -350,6 +362,7 @@ export interface TelemetryTraceEvent {
   release_label?: string
   session_id?: string
   device_id?: string
+  device_name?: string
   status?: string
   error_code?: string
   duration_ms?: number

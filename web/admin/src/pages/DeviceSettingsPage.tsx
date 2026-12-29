@@ -253,11 +253,11 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
   async function saveName(e: FormEvent) {
     e.preventDefault(); if (!renaming || busy) return
     const next = name.trim()
-    if (!next || [...next].length > 128) { setRenameError(t('devices.errDeviceNameLen')); return }
+    if (!next || [...next].length > 128 || /\p{Cc}/u.test(next)) { setRenameError(t('devices.errDeviceNameLen')); return }
     setBusy(true); setRenameError('')
     try {
       const u = await renameIOSDevice(renaming.id, next)
-      setDevices((cur) => cur.map((x) => (x.id === renaming.id ? { ...x, ...u } : x)))
+      setDevices((cur) => cur.map((x) => (x.id === renaming.id ? { ...x, device_name: u.device_name } : x)))
       setRenaming(null)
       notify(t('devices.deviceRenamed'), 'success')
       if (query.trim()) await load(page)
@@ -382,8 +382,8 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
       {renaming ? (
         <Modal title={t('devices.renameModalTitle')} subtitle={t('devices.renameModalSub')} onClose={() => { if (!busy) setRenaming(null) }}>
           <form className="form-stack" onSubmit={saveName}>
-            <Field label={t('devices.deviceNameLabel')}>
-              <input className="input" value={name} onChange={(e) => setName(e.target.value)} autoFocus required disabled={busy} />
+            <Field label={t('devices.deviceNameLabel')} hint={t('devices.renamePortalHint')}>
+              <input className="input" value={name} onChange={(e) => setName(e.target.value)} maxLength={128} autoFocus required disabled={busy} />
             </Field>
             {renameError ? <p className="form-error" role="alert">{renameError}</p> : null}
             <div className="modal-actions">
@@ -615,6 +615,7 @@ function RecordsPanel() {
                   <span className={eventBadgeClass(ev)}>{eventTypeLabel(ev.type)}</span>
                   <span className="event-target">
                     <span>{variantNames.get(ev.variant_id) || ev.variant_id || ev.release_id || ev.product_id || '—'}</span>
+                    {ev.device_name ? <span className="mini-tag">{ev.device_name}</span> : null}
                     {ev.error_code ? <span className="mini-tag mini-tag--danger">{ev.error_code}</span> : null}
                   </span>
                   <span className="event-ip tabular">{ev.ip || '—'}</span>
@@ -631,7 +632,7 @@ function RecordsPanel() {
                         onClick={() => setTraceTarget({
                           sessionID: ev.session_id,
                           deviceID: ev.device_id,
-                          title: ev.device_id || ev.session_id,
+                          title: ev.device_name || ev.device_id || ev.session_id,
                         })}
                       >
                         {t('records.traceAction')}
@@ -833,7 +834,7 @@ function SettingsPanel() {
                   { value: 's3', label: t('settings.s3R2'), icon: <Icon name="cloud" size={14} /> },
                 ]}
               />
-              <Field label={t('settings.s3EndpointLabel')}><input className="input input--mono" value={f.s3Endpoint} onChange={(e) => set('s3Endpoint', e.target.value)} placeholder="https://r2.cloudflarestorage.com" /></Field>
+              <Field label={t('settings.s3EndpointLabel')}><input className="input input--mono" value={f.s3Endpoint} onChange={(e) => set('s3Endpoint', e.target.value)} placeholder={t('settings.s3EndpointPh')} /></Field>
               <Field label={t('settings.s3BucketLabel')}><input className="input input--mono" value={f.s3Bucket} onChange={(e) => set('s3Bucket', e.target.value)} placeholder="aota-releases" /></Field>
               <div className="field-row">
                 <Field label={t('settings.s3AccessKeyLabel')}>
@@ -843,7 +844,7 @@ function SettingsPanel() {
                   <input className="input" type="password" value={f.s3SecretKey} onChange={(e) => set('s3SecretKey', e.target.value)} placeholder={flags.s3Configured ? t('signing.configuredKeep') : 'Secret Access Key'} autoComplete="new-password" />
                 </Field>
               </div>
-              <Field label={t('settings.s3PublicUrlLabel')}><input className="input" value={f.s3PublicURL} onChange={(e) => set('s3PublicURL', e.target.value)} placeholder="https://cdn.example.com" /></Field>
+              <Field label={t('settings.s3PublicUrlLabel')}><input className="input" value={f.s3PublicURL} onChange={(e) => set('s3PublicURL', e.target.value)} placeholder={t('settings.s3PublicUrlPh')} /></Field>
               <p className="hint-line">{f.storageType === 's3' ? t('settings.s3ActiveHint') : t('settings.localActiveHint')}</p>
             </div>
           </section>

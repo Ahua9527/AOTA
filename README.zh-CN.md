@@ -67,7 +67,7 @@ aota release publish \
   dist/MyApp-macos-arm64.dmg
 ```
 
-发布清单也可以在单个 artifact 上设置 `sparkle_ed_signature`。没有提供签名时仍允许正常发布，但 Sparkle 客户端无法验证该更新，直到发布者补充签名。
+发布清单也可以在单个 artifact 上设置 `sparkle_ed_signature`。没有提供签名时仍允许正常发布，但 Sparkle 客户端无法验证该更新，直到发布者补充签名。公开的 `/sparkle/<product-slug>/appcast.xml` 仅在产品已发布且 `access_mode=public` 时可用；启用密码或分享链接保护后会刻意返回 `404`，CI 与 Agent 请改用已授权的 `aota product inspect --json`、`aota release list --json` 或 MCP `aota_inspect_product` 读取 `access_mode`、`sparkle_feed` 及版本签名元数据。
 
 ---
 

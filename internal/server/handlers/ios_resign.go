@@ -279,15 +279,29 @@ func resignForNewDevices(db *gorm.DB, cfg *config.Config, devices []store.IOSDev
 
 // ManualResignResult describes a manually queued iOS re-signing request.
 type ManualResignResult struct {
-	ReleaseID string `json:"release_id"`
-	VariantID string `json:"variant_id"`
-	ProductID string `json:"product_id"`
-	Version   string `json:"version"`
-	Build     int64  `json:"build"`
-	Status    string `json:"status"`
-	Via       string `json:"via"`
-	SHA256    string `json:"sha256"`
-	JobID     string `json:"job_id,omitempty"`
+	ReleaseID  string `json:"release_id"`
+	VariantID  string `json:"variant_id"`
+	ProductID  string `json:"product_id"`
+	Version    string `json:"version"`
+	Build      int64  `json:"build"`
+	Status     string `json:"status"`
+	Via        string `json:"via"`
+	SHA256     string `json:"sha256"`
+	JobID      string `json:"job_id,omitempty"`
+	PageURL    string `json:"page_url,omitempty"`
+	ReleaseURL string `json:"release_url,omitempty"`
+}
+
+func attachResignInstallURLs(db *gorm.DB, domains publicDomains, res *ManualResignResult) {
+	if res == nil || res.ProductID == "" || res.ReleaseID == "" {
+		return
+	}
+	var p store.Product
+	if err := db.Select("id, slug").Where("id = ?", res.ProductID).First(&p).Error; err != nil {
+		return
+	}
+	res.PageURL = productPageURL(domains, p)
+	res.ReleaseURL = releasePageURL(domains, p, res.ReleaseID)
 }
 
 type manualResignError struct {
@@ -388,6 +402,11 @@ func AdminResignRelease(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			errJSON(c, http.StatusInternalServerError, "RESIGN_FAILED", err.Error())
 			return
 		}
+		effectiveCfg := cfg
+		if effectiveCfg == nil {
+			effectiveCfg = config.Default()
+		}
+		attachResignInstallURLs(db, resolvePublicDomains(c, db, effectiveCfg), &res)
 		okJSON(c, http.StatusOK, res)
 	}
 }

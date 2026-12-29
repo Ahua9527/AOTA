@@ -194,9 +194,15 @@ test('standalone Cloudflare mode supports Admin Web CRUD, multipart icon, direct
       ctx,
     )
     assert.equal(completeResp.status, 202)
-    const completeJSON = (await completeResp.json()) as { data: { status: string; result: { release: { id: string } } } }
+    const completeJSON = (await completeResp.json()) as {
+      data: { status: string; result: { release: { id: string }; urls: Record<string, unknown> } }
+    }
     assert.equal(completeJSON.data.status, 'done')
     const relID = completeJSON.data.result.release.id
+    assert.deepEqual(completeJSON.data.result.urls, {
+      page: 'https://ota.example.com/products/console-app',
+      release_page: `https://ota.example.com/products/console-app?r=${relID}`,
+    })
 
     // Repeat complete must be idempotent without calling R2 complete again
     const repeatResp = await worker.fetch(
@@ -266,7 +272,15 @@ test('standalone Cloudflare mode supports Admin Web CRUD, multipart icon, direct
       ctx,
     )
     assert.equal(relPut.status, 200)
-    assert.equal(((await relPut.json()) as { data: { release: { channel: string } } }).data.release.channel, 'beta')
+    const relPutText = await relPut.text()
+    assert.equal(relPutText.includes('/d/'), false)
+    const relPutJSON = JSON.parse(relPutText) as {
+      data: { page_url: string; release_url: string; release: { channel: string; release_url: string } }
+    }
+    assert.equal(relPutJSON.data.release.channel, 'beta')
+    assert.equal(relPutJSON.data.page_url, 'https://ota.example.com/products/console-app')
+    assert.equal(relPutJSON.data.release_url, `https://ota.example.com/products/console-app?r=${relID}`)
+    assert.equal(relPutJSON.data.release.release_url, `https://ota.example.com/products/console-app?r=${relID}`)
   } finally {
     globalThis.fetch = origFetch
   }
@@ -901,4 +915,220 @@ test('failing R2 delete during DELETE product and pruneRetention queues failed k
   assert.equal(bucket.objects.has('uploads/prd_retf/old.dmg'), false)
   const remTasks = db.db.prepare('SELECT COUNT(*) AS cnt FROM object_cleanup_tasks').get() as { cnt: number }
   assert.equal(remTasks.cnt, 0)
+})
+
+test('PATCH and PUT /admin/api/devices/:id rename registered devices, enforce admin RBAC, and reflect in device list, events, and CSV export', async () => {
+  const { env, db, ctx } = createMockEnv()
+  const auth = { 'X-Auth-Token': 'admin-token-secret', 'Content-Type': 'application/json' }
+  const now = '2026-12-24T08:00:00.000Z'
+
+  db.db
+    .prepare(
+      "INSERT INTO ios_devices (id, ud_id, device_name, model, os_version, created_at, verified_at, last_ip, apple_registered, apple_device_id) VALUES ('dev_cf1', '00008140-0011223344556677', 'Old Device', 'iPhone16,1', '18.2', ?, ?, '10.0.0.1', 1, 'APPLE_CF_1')",
+    )
+    .run(now, now)
+  db.db
+    .prepare(
+      "INSERT INTO events (ts, type, product_id, app_id, variant_id, release_id, session_id, device_id, status, error_code, duration_ms, ip, ua, extra) VALUES (?, 'apple.register_ok', 'prd_1', '', 'var_1', 'rel_1', 'ses_1', 'dev_cf1', 'ok', '', 100, '10.0.0.1', 'Mozilla/5.0', '{\"device_name\":\"Old Device\"}')",
+    )
+    .run(now)
+
+  // Personal token gets 403 FORBIDDEN on both /admin/api/devices/:id and /admin/api/ios_devices/:id
+  const tokResp = await worker.fetch(
+    new Request('https://ota.example.com/admin/api/tokens', {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ name: 'Member', product_ids: [] }),
+    }),
+    env,
+    ctx,
+  )
+  assert.equal(tokResp.status, 201)
+  const memberToken = ((await tokResp.json()) as { data: { token: { token: string } } }).data.token.token
+  for (const method of ['PATCH', 'PUT']) {
+    for (const p of ['/admin/api/devices/dev_cf1', '/admin/api/ios_devices/dev_cf1']) {
+      const denied = await worker.fetch(
+        new Request(`https://ota.example.com${p}`, {
+          method,
+          headers: { 'X-Auth-Token': memberToken, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ device_name: 'Blocked' }),
+        }),
+        env,
+        ctx,
+      )
+      assert.equal(denied.status, 403, `${method} ${p}`)
+    }
+  }
+
+  // Validation 400 and missing 404
+  for (const badBody of ['{}', '{"device_name":"   "}', `{"device_name":"${'a'.repeat(129)}"}`, '{"device_name":"a\\nb"}', '{"device_name":"","name":"Fallback"}']) {
+    const bad = await worker.fetch(
+      new Request('https://ota.example.com/admin/api/devices/dev_cf1', { method: 'PATCH', headers: auth, body: badBody }),
+      env,
+      ctx,
+    )
+    assert.equal(bad.status, 400, badBody)
+  }
+  const notFound = await worker.fetch(
+    new Request('https://ota.example.com/admin/api/devices/dev_missing', {
+      method: 'PATCH',
+      headers: auth,
+      body: JSON.stringify({ device_name: 'Ghost' }),
+    }),
+    env,
+    ctx,
+  )
+  assert.equal(notFound.status, 404)
+  assert.equal(((await notFound.json()) as { error: { code: string } }).error.code, 'NOT_FOUND')
+
+  // PATCH /admin/api/devices/:id returns full device + Apple portal note
+  const patchResp = await worker.fetch(
+    new Request('https://ota.example.com/admin/api/devices/dev_cf1', {
+      method: 'PATCH',
+      headers: auth,
+      body: JSON.stringify({ device_name: '  测试成员的 iPhone  ' }),
+    }),
+    env,
+    ctx,
+  )
+  assert.equal(patchResp.status, 200)
+  const patchData = ((await patchResp.json()) as { data: Record<string, unknown> }).data
+  assert.equal(patchData.id, 'dev_cf1')
+  assert.equal(patchData.udid, '00008140-0011223344556677')
+  assert.equal(patchData.device_name, '测试成员的 iPhone')
+  assert.equal(patchData.apple_device_id, 'APPLE_CF_1')
+  assert.equal(patchData.apple_portal_synced, false)
+  assert.ok(String(patchData.note).includes('Apple Developer Portal'))
+
+  // PUT /admin/api/devices/:id accepts fallback "name" alias
+  const putResp = await worker.fetch(
+    new Request('https://ota.example.com/admin/api/devices/dev_cf1', {
+      method: 'PUT',
+      headers: auth,
+      body: JSON.stringify({ name: 'Team iPhone Final' }),
+    }),
+    env,
+    ctx,
+  )
+  assert.equal(putResp.status, 200)
+  assert.equal(((await putResp.json()) as { data: { device_name: string } }).data.device_name, 'Team iPhone Final')
+
+  // Device list, events, and CSV export all show the renamed device_name
+  const listResp = await worker.fetch(new Request('https://ota.example.com/admin/api/ios_devices?q=Final', { headers: auth }), env, ctx)
+  assert.equal(listResp.status, 200)
+  const listItems = ((await listResp.json()) as { data: { items: Array<{ device_name: string }> } }).data.items
+  assert.equal(listItems.length, 1)
+  assert.equal(listItems[0].device_name, 'Team iPhone Final')
+
+  const evResp = await worker.fetch(new Request('https://ota.example.com/admin/api/events?device_id=dev_cf1', { headers: auth }), env, ctx)
+  assert.equal(evResp.status, 200)
+  const evItems = ((await evResp.json()) as { data: { items: Array<{ device_name: string }> } }).data.items
+  assert.equal(evItems.length, 1)
+  assert.equal(evItems[0].device_name, 'Team iPhone Final')
+
+  const csvResp = await worker.fetch(new Request('https://ota.example.com/admin/exports/ios_devices.csv', { headers: auth }), env, ctx)
+  assert.equal(csvResp.status, 200)
+  assert.ok((await csvResp.text()).includes('Team iPhone Final'))
+})
+
+test('standalone admin product responses expose access_mode and sparkle_feed across all 4 states while public appcast enforces 404 on protected products', async () => {
+  const { env, db, ctx } = createMockEnv()
+  const auth = { 'X-Auth-Token': 'admin-token-secret', 'Content-Type': 'application/json' }
+  const now = '2026-12-30T00:00:00.000Z'
+
+  const seedProducts: Array<[string, string, string, number, string, string]> = [
+    ['prd_sp_avail', 'sp-avail', 'Sparkle Avail', 1, '', ''],
+    ['prd_sp_pw', 'sp-pw', 'Sparkle Password', 1, 'password', 'pbkdf2-sha256$600000$s$h'],
+    ['prd_sp_link', 'sp-link', 'Sparkle Link', 1, 'link', ''],
+    ['prd_sp_unpub', 'sp-unpub', 'Sparkle Draft', 0, 'public', ''],
+    ['prd_sp_ios', 'sp-ios', 'iOS Only', 1, 'public', ''],
+    ['prd_sp_unpub_var', 'sp-unpub-var', 'Mac Unlisted Variant', 1, 'public', ''],
+  ]
+  for (const [id, slug, name, pub, mode, hash] of seedProducts) {
+    db.db
+      .prepare(
+        'INSERT INTO products (id, slug, name, published, created_at, updated_at, access_mode, password_hash, access_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)',
+      )
+      .run(id, slug, name, pub, now, now, mode, hash)
+  }
+  const seedVariants: Array<[string, string, string, number]> = [
+    ['var_sp_avail', 'prd_sp_avail', 'macos', 1],
+    ['var_sp_pw', 'prd_sp_pw', 'macos', 1],
+    ['var_sp_link', 'prd_sp_link', 'macos', 1],
+    ['var_sp_unpub', 'prd_sp_unpub', 'macos', 1],
+    ['var_sp_ios', 'prd_sp_ios', 'ios', 1],
+    ['var_sp_unpub_var', 'prd_sp_unpub_var', 'macos', 0],
+  ]
+  for (const [id, pid, plat, pub] of seedVariants) {
+    db.db
+      .prepare(
+        "INSERT INTO variants (id, product_id, platform, arch, installer_type, published, sort_order, created_at, updated_at) VALUES (?, ?, ?, 'arm64', 'dmg', ?, 0, ?, ?)",
+      )
+      .run(id, pid, plat, pub, now, now)
+  }
+  for (const [rid, vid] of [
+    ['rel_sp_avail', 'var_sp_avail'],
+    ['rel_sp_pw', 'var_sp_pw'],
+    ['rel_sp_link', 'var_sp_link'],
+  ]) {
+    db.db
+      .prepare(
+        "INSERT INTO releases (id, app_id, variant_id, version, build, storage_path, file_name, file_ext, mime_type, sparkle_ed_signature, lan_only, created_at) VALUES (?, '', ?, '1.0.0', 10, 's3://uploads/a.dmg', 'a.dmg', '.dmg', 'application/x-apple-diskimage', 'sig', 0, ?)",
+      )
+      .run(rid, vid, now)
+  }
+
+  type FeedShape = { public_available: boolean; status: string; feed_url?: string; reason?: string }
+  const expected: Record<string, { access_mode: string; status: string; available: boolean; feed_url?: string }> = {
+    prd_sp_avail: { access_mode: 'public', status: 'available', available: true, feed_url: '/sparkle/sp-avail/appcast.xml' },
+    prd_sp_pw: { access_mode: 'password', status: 'access_restricted', available: false },
+    prd_sp_link: { access_mode: 'link', status: 'access_restricted', available: false },
+    prd_sp_unpub: { access_mode: 'public', status: 'unpublished', available: false },
+    prd_sp_ios: { access_mode: 'public', status: 'no_macos_variant', available: false },
+    prd_sp_unpub_var: { access_mode: 'public', status: 'no_macos_variant', available: false },
+  }
+
+  for (const [id, want] of Object.entries(expected)) {
+    const resp = await worker.fetch(new Request(`https://ota.example.com/admin/api/products/${id}`, { headers: auth }), env, ctx)
+    assert.equal(resp.status, 200, id)
+    const body = (await resp.json()) as { data: { product: { access_mode: string }; sparkle_feed: FeedShape } }
+    assert.equal(body.data.product.access_mode, want.access_mode, `${id} access_mode`)
+    assert.equal(body.data.sparkle_feed.public_available, want.available, `${id} public_available`)
+    assert.equal(body.data.sparkle_feed.status, want.status, `${id} status`)
+    if (want.feed_url) {
+      assert.equal(body.data.sparkle_feed.feed_url, want.feed_url)
+      assert.equal(body.data.sparkle_feed.reason, undefined)
+    } else {
+      assert.equal(body.data.sparkle_feed.feed_url, undefined)
+      assert.ok(body.data.sparkle_feed.reason && body.data.sparkle_feed.reason.length > 0, `${id} missing reason`)
+    }
+  }
+
+  // List endpoint parity
+  const listResp = await worker.fetch(new Request('https://ota.example.com/admin/api/products?limit=200', { headers: auth }), env, ctx)
+  assert.equal(listResp.status, 200)
+  const listItems = ((await listResp.json()) as {
+    data: { items: Array<{ id: string; access_mode: string; sparkle_feed: FeedShape }> }
+  }).data.items
+  for (const item of listItems) {
+    const want = expected[item.id]
+    assert.ok(want, `unexpected item ${item.id}`)
+    assert.equal(item.access_mode, want.access_mode)
+    assert.equal(item.sparkle_feed.status, want.status)
+    assert.equal(item.sparkle_feed.public_available, want.available)
+  }
+
+  // Public appcast: 200 for available, 404 for password / link / unpublished (never leaks release IDs)
+  const availFeed = await worker.fetch(new Request('https://ota.example.com/sparkle/sp-avail/appcast.xml'), env, ctx)
+  assert.equal(availFeed.status, 200)
+  assert.match(await availFeed.text(), /rel_sp_avail/)
+
+  for (const slug of ['sp-pw', 'sp-link', 'sp-unpub', 'sp-ios', 'sp-unpub-var']) {
+    for (const q of ['', '?arch=arm64', '?arch=arm64&limit=100']) {
+      const r = await worker.fetch(new Request(`https://ota.example.com/sparkle/${slug}/appcast.xml${q}`), env, ctx)
+      assert.equal(r.status, 404, `${slug}${q}`)
+      const txt = await r.text()
+      assert.doesNotMatch(txt, /rel_sp_/)
+    }
+  }
 })

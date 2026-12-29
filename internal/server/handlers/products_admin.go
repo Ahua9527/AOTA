@@ -207,6 +207,7 @@ func listAdminProducts(db *gorm.DB, principal *middleware.Principal, f productLi
 		VariantID          string     `gorm:"column:variant_id"`
 		ProductID          string     `gorm:"column:product_id"`
 		Platform           string     `gorm:"column:platform"`
+		Published          bool       `gorm:"column:published"`
 		TotalDownloads     int64      `gorm:"column:total_downloads"`
 		HasDeviceFamily    int        `gorm:"column:has_device_family"`
 		LatestID           string     `gorm:"column:latest_id"`
@@ -229,6 +230,8 @@ func listAdminProducts(db *gorm.DB, principal *middleware.Principal, f productLi
 	variantCountByProd := make(map[string]int, len(products))
 	platformsByProd := make(map[string][]string, len(products))
 	seenPlatformByProd := make(map[string]map[string]bool, len(products))
+	hasAnyMacOSByProd := make(map[string]bool, len(products))
+	hasPubMacOSByProd := make(map[string]bool, len(products))
 	downloadsByProd := make(map[string]int64, len(products))
 	latestByProd := make(map[string]latestMeta, len(products))
 	iosFamilyByProd := make(map[string]familyMeta, len(products)) // from the newest build that recorded it
@@ -236,7 +239,7 @@ func listAdminProducts(db *gorm.DB, principal *middleware.Principal, f productLi
 
 	const variantSummarySQL = `
 		WITH target_variants AS (
-			SELECT id, product_id, platform, sort_order, created_at,
+			SELECT id, product_id, platform, published, sort_order, created_at,
 			       (
 			           SELECT r2.id
 			           FROM releases r2
@@ -258,6 +261,7 @@ func listAdminProducts(db *gorm.DB, principal *middleware.Principal, f productLi
 		SELECT tv.id AS variant_id,
 		       tv.product_id,
 		       tv.platform,
+		       tv.published,
 		       COALESCE(vs.total_downloads, 0) AS total_downloads,
 		       COALESCE(vs.has_device_family, 0) AS has_device_family,
 		       COALESCE(r.id, '') AS latest_id,
@@ -286,6 +290,12 @@ func listAdminProducts(db *gorm.DB, principal *middleware.Principal, f productLi
 			if !seen[row.Platform] {
 				seen[row.Platform] = true
 				platformsByProd[pid] = append(platformsByProd[pid], row.Platform)
+			}
+			if strings.EqualFold(row.Platform, "macos") {
+				hasAnyMacOSByProd[pid] = true
+				if row.Published {
+					hasPubMacOSByProd[pid] = true
+				}
 			}
 			downloadsByProd[pid] += row.TotalDownloads
 			if row.LatestID == "" {
@@ -363,6 +373,7 @@ func listAdminProducts(db *gorm.DB, principal *middleware.Principal, f productLi
 		item := adminProductPayload(p)
 		item["variant_count"], item["platforms"], item["downloads"] = variantCountByProd[p.ID], platforms, downloadsByProd[p.ID]
 		item["ios_device_family"] = iosFamilyByProd[p.ID].family
+		item["sparkle_feed"] = buildSparkleFeedStatus(p, hasAnyMacOSByProd[p.ID], hasPubMacOSByProd[p.ID], "")
 		if lat, ok := latestByProd[p.ID]; ok {
 			item["latest_version"], item["latest_build"], item["latest_release_at"] = lat.version, lat.build, lat.createdAt
 		}
@@ -435,7 +446,12 @@ func AdminGetProduct(db *gorm.DB) gin.HandlerFunc {
 			vp["releases"] = rels
 			items = append(items, vp)
 		}
-		okJSON(c, http.StatusOK, gin.H{"product": adminProductPayload(p), "variants": items, "usage": gin.H{"size_bytes": usedBytes, "release_count": releaseCount}})
+		okJSON(c, http.StatusOK, gin.H{
+			"product":      adminProductPayload(p),
+			"variants":     items,
+			"usage":        gin.H{"size_bytes": usedBytes, "release_count": releaseCount},
+			"sparkle_feed": productSparkleFeedStatus(p, variants, ""),
+		})
 	}
 }
 
@@ -709,24 +725,13 @@ func nextAdminProductSlug(db *gorm.DB, base string) (string, error) {
 }
 
 func deleteReleaseFiles(db *gorm.DB, releases []store.Release) {
-	var s3c *s3client.Client
-	s3Init := false
+	var s3Keys []string
 	for _, r := range releases {
 		if r.StoragePath == "" {
 			continue
 		}
-		if strings.HasPrefix(r.StoragePath, "s3://") {
-			if !s3Init {
-				s3Init = true
-				if s, ok := getCachedSettings(db); ok && s.S3Endpoint != "" && s.S3Bucket != "" && s.S3AccessKey != "" && s.S3SecretKey != "" {
-					s3c = s3client.NewClient(s.S3Endpoint, s.S3Bucket, s.S3AccessKey, s.S3SecretKey)
-				}
-			}
-			if s3c != nil {
-				if err := s3c.Delete(context.Background(), strings.TrimPrefix(r.StoragePath, "s3://")); err != nil {
-					log.Printf("WARN: failed to delete s3 object %s: %v", r.StoragePath, err)
-				}
-			}
+		if key, isS3 := strings.CutPrefix(r.StoragePath, "s3://"); isS3 {
+			s3Keys = append(s3Keys, key)
 			continue
 		}
 		if err := os.Remove(r.StoragePath); err != nil && !os.IsNotExist(err) {
@@ -736,6 +741,17 @@ func deleteReleaseFiles(db *gorm.DB, releases []store.Release) {
 			_ = os.Remove(filepath.Join(dir, "meta.json"))
 			_ = os.Remove(dir)
 		}
+	}
+	if len(s3Keys) == 0 {
+		return
+	}
+	s, ok := getCachedSettings(db)
+	if !ok || s.S3Endpoint == "" || s.S3Bucket == "" || s.S3AccessKey == "" || s.S3SecretKey == "" {
+		return
+	}
+	s3c := s3client.NewClient(s.S3Endpoint, s.S3Bucket, s.S3AccessKey, s.S3SecretKey)
+	if _, err := s3c.DeleteObjects(context.Background(), s3Keys); err != nil {
+		log.Printf("WARN: failed to delete %d s3 release object(s): %v", len(s3Keys), err)
 	}
 }
 
@@ -981,7 +997,7 @@ func releaseFieldUpdates(input adminReleaseUpdateInput) (map[string]any, error) 
 }
 
 // AdminUpdateRelease partially updates release metadata: omitted fields are kept, "" clears a field.
-func AdminUpdateRelease(db *gorm.DB) gin.HandlerFunc {
+func AdminUpdateRelease(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var input adminReleaseUpdateInput
 		if err := c.ShouldBindJSON(&input); err != nil {
@@ -1012,6 +1028,21 @@ func AdminUpdateRelease(db *gorm.DB) gin.HandlerFunc {
 		}
 		item := adminReleaseItem(r)
 		item["variant_id"] = r.VariantID
+		var p store.Product
+		if err := db.Select("products.id, products.slug").
+			Joins("INNER JOIN variants ON variants.product_id = products.id").
+			Where("variants.id = ?", r.VariantID).First(&p).Error; err == nil {
+			effectiveCfg := cfg
+			if effectiveCfg == nil {
+				effectiveCfg = config.Default()
+			}
+			domains := resolvePublicDomains(c, db, effectiveCfg)
+			pageURL := productPageURL(domains, p)
+			releaseURL := releasePageURL(domains, p, r.ID)
+			item["release_url"] = releaseURL
+			okJSON(c, http.StatusOK, gin.H{"release": item, "page_url": pageURL, "release_url": releaseURL})
+			return
+		}
 		okJSON(c, http.StatusOK, gin.H{"release": item})
 	}
 }
