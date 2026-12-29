@@ -48,11 +48,7 @@ func openAsyncTelemetryWALFixture(tb testing.TB) *asyncTelemetryFixture {
 	if err != nil {
 		tb.Fatalf("open WAL db: %v", err)
 	}
-	sqlDB, err := db.DB()
-	if err != nil {
-		tb.Fatalf("sql db: %v", err)
-	}
-	tb.Cleanup(func() { _ = sqlDB.Close() })
+	tb.Cleanup(func() { _ = store.CloseDB(db) })
 
 	if err := store.AutoMigrate(db); err != nil {
 		tb.Fatalf("auto migrate: %v", err)
@@ -217,7 +213,10 @@ func TestAsyncTelemetryBatchesEventsCoalescesDownloadsAndPreservesCache(t *testi
 		t.Fatal("expected dbReadCache")
 	}
 	dc.mu.RLock()
-	genBefore := dc.gen
+	var gensBefore [cacheDomainCount]uint64
+	for d := cacheDomain(0); d < cacheDomainCount; d++ {
+		gensBefore[d] = dc.domains[d].gen
+	}
 	dc.mu.RUnlock()
 
 	flush := StartAsyncTelemetryWriter(f.db, AsyncTelemetryOptions{
@@ -275,11 +274,13 @@ func TestAsyncTelemetryBatchesEventsCoalescesDownloadsAndPreservesCache(t *testi
 
 	// Neither event inserts nor coalesced raw-SQL download_count updates may invalidate dbReadCache.
 	dc.mu.RLock()
-	genAfter := dc.gen
-	dc.mu.RUnlock()
-	if genAfter != genBefore {
-		t.Fatalf("dbReadCache was invalidated by async telemetry flush: gen %d -> %d", genBefore, genAfter)
+	for d := cacheDomain(0); d < cacheDomainCount; d++ {
+		if dc.domains[d].gen != gensBefore[d] {
+			dc.mu.RUnlock()
+			t.Fatalf("dbReadCache domain %d was invalidated by async telemetry flush: gen %d -> %d", d, gensBefore[d], dc.domains[d].gen)
+		}
 	}
+	dc.mu.RUnlock()
 }
 
 func TestAsyncTelemetryDeferredResolutionMatchesSync(t *testing.T) {

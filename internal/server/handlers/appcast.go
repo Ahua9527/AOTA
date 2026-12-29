@@ -84,6 +84,18 @@ func appcastLimit(raw string) (int, error) {
 	return n, nil
 }
 
+type cachedAppcast struct {
+	body []byte
+	etag string
+}
+
+type appcastLoadResult struct {
+	status  int
+	errCode string
+	errMsg  string
+	data    cachedAppcast
+}
+
 // SparkleAppcast serves a public Sparkle 2 appcast. The optional variant or
 // arch query selects a macOS variant, and channel filters releases by channel.
 // The server emits publisher-provided EdDSA signatures and never creates them.
@@ -94,108 +106,133 @@ func SparkleAppcast(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			errJSON(c, http.StatusBadRequest, "BAD_REQUEST", err.Error())
 			return
 		}
-		product, err := findProductForKey(db, c.Param("productID"))
-		if err != nil || !product.Published || productAccessMode(product) != "public" {
-			errJSON(c, http.StatusNotFound, "NOT_FOUND", "product not found")
-			return
-		}
-
-		variantsQuery := db.Where("product_id = ? AND platform = ? AND published = ?", product.ID, "macos", true)
-		if variantID := strings.TrimSpace(c.Query("variant")); variantID != "" {
-			variantsQuery = variantsQuery.Where("id = ?", variantID)
-		}
-		if arch := strings.TrimSpace(c.Query("arch")); arch != "" {
-			variantsQuery = variantsQuery.Where("arch = ?", arch)
-		}
-		var variants []store.Variant
-		if err := variantsQuery.Order("sort_order asc, created_at asc").Find(&variants).Error; err != nil {
-			errJSON(c, http.StatusInternalServerError, "DB", "failed to load macOS variants")
-			return
-		}
-		if len(variants) == 0 {
-			errJSON(c, http.StatusNotFound, "NOT_FOUND", "no matching macOS variant")
-			return
-		}
-		variantIDs := make([]string, len(variants))
-		variantByID := make(map[string]store.Variant, len(variants))
-		for i, variant := range variants {
-			variantIDs[i] = variant.ID
-			variantByID[variant.ID] = variant
-		}
-
-		releasesQuery := db.Where("variant_id IN ? AND lan_only = ?", variantIDs, false)
-		if channel := strings.TrimSpace(c.Query("channel")); channel != "" {
-			releasesQuery = releasesQuery.Where("channel = ?", channel)
-		}
-		var releases []store.Release
-		if err := releasesQuery.Order("build desc, created_at desc, id desc").Limit(limit).Find(&releases).Error; err != nil {
-			errJSON(c, http.StatusInternalServerError, "DB", "failed to load Sparkle releases")
-			return
-		}
-
+		productParam := c.Param("productID")
+		variantID := strings.TrimSpace(c.Query("variant"))
+		arch := strings.TrimSpace(c.Query("arch"))
+		channel := strings.TrimSpace(c.Query("channel"))
+		rawQuery := c.Request.URL.RawQuery
 		domains := resolvePublicDomains(c, db, cfg)
-		productKey := productPathKey(product)
-		feedURL := domains.Primary + "/sparkle/" + productKey + "/appcast.xml"
-		if rawQuery := c.Request.URL.RawQuery; rawQuery != "" {
-			feedURL += "?" + rawQuery
-		}
-		items := make([]appcastItem, 0, len(releases))
-		for _, release := range releases {
-			variant := variantByID[release.VariantID]
-			version := release.Version
-			if version == "" && release.Build > 0 {
-				version = strconv.FormatInt(release.Build, 10)
+		cacheKey := "appcast:" + productParam + "\x00" + domains.Primary + "\x00" + domains.DownloadBase + "\x00" + rawQuery
+
+		writeAppcast := func(ca cachedAppcast) {
+			c.Header("Content-Type", "application/rss+xml; charset=utf-8")
+			c.Header("Cache-Control", "public, max-age=60, must-revalidate")
+			c.Header("ETag", ca.etag)
+			if c.GetHeader("If-None-Match") == ca.etag {
+				c.AbortWithStatus(http.StatusNotModified)
+				return
 			}
-			machineVersion := version
-			if release.Build > 0 {
-				machineVersion = strconv.FormatInt(release.Build, 10)
-			}
-			downloadURL := domains.DownloadBase + "/d/" + release.ID
-			item := appcastItem{
-				Title:                release.Version,
-				Link:                 domains.Primary + "/products/" + productKey + "?r=" + release.ID + "&variant=" + variant.ID,
-				Description:          release.Changelog,
-				PubDate:              release.CreatedAt.UTC().Format(http.TimeFormat),
-				Version:              machineVersion,
-				ShortVersion:         version,
-				MinimumSystemVersion: release.MinOS,
-				Channel:              release.Channel,
-				Enclosure: appcastEnclosure{
-					URL: downloadURL, Length: release.SizeBytes, Type: release.MimeType,
-					EdSignature: release.SparkleEdSignature, Version: machineVersion, ShortVersion: version,
-				},
-			}
-			if strings.EqualFold(release.FileExt, ".pkg") || strings.EqualFold(variant.InstallerType, "pkg") {
-				item.Enclosure.InstallationType = "package"
-			}
-			if item.Title == "" {
-				item.Title = "Version " + version
-			}
-			if variant.Arch == "arm64" {
-				item.HardwareRequirements = "arm64"
-			}
-			items = append(items, item)
+			c.Data(http.StatusOK, "application/rss+xml; charset=utf-8", ca.body)
 		}
 
-		feed := appcastRSS{
-			Version: "2.0", Sparkle: sparkleNamespace, DublinCore: "http://purl.org/dc/elements/1.1/",
-			Channel: appcastChannel{Title: product.Name, Link: feedURL, Description: product.Description, Language: "en-us", Items: items},
-		}
-		body, err := xml.MarshalIndent(feed, "", "  ")
-		if err != nil {
-			errJSON(c, http.StatusInternalServerError, "ENCODE", "failed to encode appcast")
+		ca, gen, ok := cacheGet[cachedAppcast](db, cacheKey)
+		if ok {
+			writeAppcast(ca)
 			return
 		}
-		body = append([]byte(xml.Header), body...)
-		hash := sha256.Sum256(body)
-		etag := `"` + hex.EncodeToString(hash[:]) + `"`
-		c.Header("Content-Type", "application/rss+xml; charset=utf-8")
-		c.Header("Cache-Control", "public, max-age=60, must-revalidate")
-		c.Header("ETag", etag)
-		if c.GetHeader("If-None-Match") == etag {
-			c.AbortWithStatus(http.StatusNotModified)
+
+		res, _ := cacheDo(db, cacheKey, gen, func() (appcastLoadResult, error) {
+			if cached, _, hit := cacheGet[cachedAppcast](db, cacheKey); hit {
+				return appcastLoadResult{status: http.StatusOK, data: cached}, nil
+			}
+			product, err := findProductForKey(db, productParam)
+			if err != nil || !product.Published || productAccessMode(product) != "public" {
+				return appcastLoadResult{status: http.StatusNotFound, errCode: "NOT_FOUND", errMsg: "product not found"}, nil
+			}
+
+			variantsQuery := db.Where("product_id = ? AND platform = ? AND published = ?", product.ID, "macos", true)
+			if variantID != "" {
+				variantsQuery = variantsQuery.Where("id = ?", variantID)
+			}
+			if arch != "" {
+				variantsQuery = variantsQuery.Where("arch = ?", arch)
+			}
+			var variants []store.Variant
+			if err := variantsQuery.Order("sort_order asc, created_at asc").Find(&variants).Error; err != nil {
+				return appcastLoadResult{status: http.StatusInternalServerError, errCode: "DB", errMsg: "failed to load macOS variants"}, nil
+			}
+			if len(variants) == 0 {
+				return appcastLoadResult{status: http.StatusNotFound, errCode: "NOT_FOUND", errMsg: "no matching macOS variant"}, nil
+			}
+			variantIDs := make([]string, len(variants))
+			variantByID := make(map[string]store.Variant, len(variants))
+			for i, variant := range variants {
+				variantIDs[i] = variant.ID
+				variantByID[variant.ID] = variant
+			}
+
+			// Unary + disqualifies idx_releases_lan_only so SQLite indexes by variant_id.
+			releasesQuery := db.Where("variant_id IN ? AND (+lan_only = 0)", variantIDs)
+			if channel != "" {
+				releasesQuery = releasesQuery.Where("channel = ?", channel)
+			}
+			var releases []store.Release
+			if err := releasesQuery.Order("build desc, created_at desc, id desc").Limit(limit).Find(&releases).Error; err != nil {
+				return appcastLoadResult{status: http.StatusInternalServerError, errCode: "DB", errMsg: "failed to load Sparkle releases"}, nil
+			}
+
+			productKey := productPathKey(product)
+			feedURL := domains.Primary + "/sparkle/" + productKey + "/appcast.xml"
+			if rawQuery != "" {
+				feedURL += "?" + rawQuery
+			}
+			items := make([]appcastItem, 0, len(releases))
+			for _, release := range releases {
+				variant := variantByID[release.VariantID]
+				version := release.Version
+				if version == "" && release.Build > 0 {
+					version = strconv.FormatInt(release.Build, 10)
+				}
+				machineVersion := version
+				if release.Build > 0 {
+					machineVersion = strconv.FormatInt(release.Build, 10)
+				}
+				downloadURL := domains.DownloadBase + "/d/" + release.ID
+				item := appcastItem{
+					Title:                release.Version,
+					Link:                 domains.Primary + "/products/" + productKey + "?r=" + release.ID + "&variant=" + variant.ID,
+					Description:          release.Changelog,
+					PubDate:              release.CreatedAt.UTC().Format(http.TimeFormat),
+					Version:              machineVersion,
+					ShortVersion:         version,
+					MinimumSystemVersion: release.MinOS,
+					Channel:              release.Channel,
+					Enclosure: appcastEnclosure{
+						URL: downloadURL, Length: release.SizeBytes, Type: release.MimeType,
+						EdSignature: release.SparkleEdSignature, Version: machineVersion, ShortVersion: version,
+					},
+				}
+				if strings.EqualFold(release.FileExt, ".pkg") || strings.EqualFold(variant.InstallerType, "pkg") {
+					item.Enclosure.InstallationType = "package"
+				}
+				if item.Title == "" {
+					item.Title = "Version " + version
+				}
+				if variant.Arch == "arm64" {
+					item.HardwareRequirements = "arm64"
+				}
+				items = append(items, item)
+			}
+
+			feed := appcastRSS{
+				Version: "2.0", Sparkle: sparkleNamespace, DublinCore: "http://purl.org/dc/elements/1.1/",
+				Channel: appcastChannel{Title: product.Name, Link: feedURL, Description: product.Description, Language: "en-us", Items: items},
+			}
+			body, err := xml.MarshalIndent(feed, "", "  ")
+			if err != nil {
+				return appcastLoadResult{status: http.StatusInternalServerError, errCode: "ENCODE", errMsg: "failed to encode appcast"}, nil
+			}
+			body = append([]byte(xml.Header), body...)
+			hash := sha256.Sum256(body)
+			etag := `"` + hex.EncodeToString(hash[:]) + `"`
+			built := cachedAppcast{body: body, etag: etag}
+			cachePut(db, cacheKey, gen, built)
+			return appcastLoadResult{status: http.StatusOK, data: built}, nil
+		})
+		if res.status != http.StatusOK {
+			errJSON(c, res.status, res.errCode, res.errMsg)
 			return
 		}
-		c.Data(http.StatusOK, "application/rss+xml; charset=utf-8", body)
+		writeAppcast(res.data)
 	}
 }

@@ -98,6 +98,7 @@ func main() {
 	}
 	handlers.ConfigureDBReadCache(db, cfg.ReadCacheTTL())
 
+	configureGinMode()
 	g := gin.New()
 	g.Use(gin.LoggerWithConfig(gin.LoggerConfig{SkipQueryString: true}), gin.Recovery())
 	if cfg.Server.LANCache.Origin != "" || cfg.Server.Serverless || len(cfg.Server.LANCache.TrustedProxies) > 0 {
@@ -105,8 +106,7 @@ func main() {
 			log.Fatalf("configure trusted proxies: %v", err)
 		}
 	}
-	g.StaticFS("/static/front", http.FS(web.Front()))
-	g.StaticFS("/static/admin", http.FS(web.Admin()))
+	mountStaticAssets(g)
 	server.RegisterRoutes(g, db, cfg)
 	var flushTelemetry func(context.Context) error
 	if !cfg.Server.Serverless {
@@ -147,6 +147,21 @@ func main() {
 		log.Fatal(err)
 	}
 	<-shutdownDone
+}
+
+func configureGinMode() {
+	if os.Getenv("GIN_MODE") == "" {
+		gin.SetMode(gin.ReleaseMode)
+	}
+}
+
+func mountStaticAssets(g *gin.Engine) {
+	frontStatic := server.StaticAssets(web.Front())
+	g.GET("/static/front/*filepath", frontStatic)
+	g.HEAD("/static/front/*filepath", frontStatic)
+	adminStatic := server.StaticAssets(web.Admin())
+	g.GET("/static/admin/*filepath", adminStatic)
+	g.HEAD("/static/admin/*filepath", adminStatic)
 }
 
 // defaultDBPath returns <dataDir>/aota.db. It refuses to start when the data

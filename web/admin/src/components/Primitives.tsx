@@ -1,13 +1,9 @@
 import {
-  useCallback, useEffect, useLayoutEffect, useRef, useState,
+  useEffect, useRef, useState,
   type CSSProperties, type ReactNode,
 } from 'react'
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
-import * as SelectPrimitive from '@radix-ui/react-select'
-import * as SwitchPrimitive from '@radix-ui/react-switch'
-import * as TabsPrimitive from '@radix-ui/react-tabs'
 import * as TooltipPrimitive from '@radix-ui/react-tooltip'
-import QRCode from 'qrcode'
 import { useTranslation } from 'react-i18next'
 import { CheckDrawIcon, Icon, type IconName } from './Icon'
 import { getLocale, setLocale, type Locale } from '../i18n'
@@ -15,150 +11,6 @@ import { copyText } from '../lib/api'
 import { joinClasses } from '../lib/format'
 import { useIconTone } from '../lib/iconTone'
 import { useTheme, type ThemeMode } from '../lib/theme'
-
-/**
- * Continuous sliding pill segmented control powered by Radix Tabs.
- * Gives full WAI-ARIA Tabs + Arrow-key roving focus while gliding a GPU indicator smoothly.
- */
-export interface SegOption<T extends string> {
-  value: T
-  label: string
-  count?: number
-  icon?: ReactNode
-}
-
-export function SegmentedControl<T extends string>({
-  options, value, onChange, ariaLabel, variant = 'soft', size = 'md', className,
-}: {
-  options: SegOption<T>[]
-  value: T
-  onChange: (next: T) => void
-  ariaLabel: string
-  variant?: 'soft' | 'obsidian'
-  size?: 'sm' | 'md'
-  className?: string
-}) {
-  const trackRef = useRef<HTMLDivElement>(null)
-  const btnRefs = useRef<Map<string, HTMLButtonElement>>(new Map())
-  const [pill, setPill] = useState<{ left: number; width: number; ready: boolean }>({ left: 0, width: 0, ready: false })
-  const animatedRef = useRef(false)
-  const labelsSig = options.map((o) => `${o.value}:${o.label}:${o.count ?? ''}`).join('|')
-
-  const measure = useCallback(() => {
-    const track = trackRef.current
-    const active = btnRefs.current.get(value)
-    if (!track || !active) return
-    const left = active.offsetLeft
-    const width = active.offsetWidth
-    setPill((prev) => (prev.left === left && prev.width === width && prev.ready ? prev : { left, width, ready: true }))
-  }, [value])
-
-  useLayoutEffect(() => {
-    measure()
-    const id = window.requestAnimationFrame(() => { animatedRef.current = true })
-    return () => window.cancelAnimationFrame(id)
-  }, [measure, labelsSig])
-
-  useEffect(() => {
-    const track = trackRef.current
-    if (!track || typeof ResizeObserver === 'undefined') return
-    const ro = new ResizeObserver(measure)
-    ro.observe(track)
-    return () => ro.disconnect()
-  }, [measure])
-
-  return (
-    <TabsPrimitive.Root value={value} onValueChange={(v) => onChange(v as T)} className="seg-root">
-      <TabsPrimitive.List
-        ref={trackRef}
-        className={joinClasses('seg-track', `seg-track--${variant}`, `seg-track--${size}`, className)}
-        aria-label={ariaLabel}
-      >
-        {pill.ready ? (
-          <span
-            className={joinClasses('seg-indicator', animatedRef.current && 'seg-indicator--animated')}
-            style={{ width: `${pill.width}px`, transform: `translate3d(${pill.left}px, 0, 0)` }}
-            aria-hidden="true"
-          />
-        ) : null}
-        {options.map((opt) => {
-          const active = opt.value === value
-          return (
-            <TabsPrimitive.Trigger
-              key={opt.value}
-              value={opt.value}
-              ref={(el) => { if (el) btnRefs.current.set(opt.value, el); else btnRefs.current.delete(opt.value) }}
-              className={joinClasses('seg-item', active && 'seg-item--on')}
-            >
-              {opt.icon ? <span className="seg-icon">{opt.icon}</span> : null}
-              <span>{opt.label}</span>
-              {opt.count !== undefined ? <span className="seg-count">{opt.count}</span> : null}
-            </TabsPrimitive.Trigger>
-          )
-        })}
-      </TabsPrimitive.List>
-    </TabsPrimitive.Root>
-  )
-}
-
-/**
- * Accessible Select dropdown powered by Radix Select (replaces native OS <select>).
- */
-const EMPTY_SENTINEL = '__aota_empty__'
-
-export interface SelectOption {
-  value: string
-  label: string
-}
-
-export function SelectField({
-  value, onChange, options, placeholder, ariaLabel, disabled, compact = false, className,
-}: {
-  value: string
-  onChange: (next: string) => void
-  options: SelectOption[]
-  placeholder?: string
-  ariaLabel?: string
-  disabled?: boolean
-  compact?: boolean
-  className?: string
-}) {
-  const encoded = value === '' ? EMPTY_SENTINEL : value
-  return (
-    <SelectPrimitive.Root
-      value={encoded}
-      disabled={disabled}
-      onValueChange={(next) => onChange(next === EMPTY_SENTINEL ? '' : next)}
-    >
-      <SelectPrimitive.Trigger
-        aria-label={ariaLabel}
-        className={joinClasses('radix-select-trigger', compact && 'radix-select-trigger--compact', className)}
-      >
-        <SelectPrimitive.Value placeholder={placeholder} />
-        <SelectPrimitive.Icon className="radix-select-icon">
-          <Icon name="chevron-down" size={14} />
-        </SelectPrimitive.Icon>
-      </SelectPrimitive.Trigger>
-      <SelectPrimitive.Portal>
-        <SelectPrimitive.Content className="radix-select-content" position="popper" sideOffset={6} align="start">
-          <SelectPrimitive.Viewport className="radix-select-viewport">
-            {options.map((opt) => {
-              const itemVal = opt.value === '' ? EMPTY_SENTINEL : opt.value
-              return (
-                <SelectPrimitive.Item key={itemVal} value={itemVal} className="radix-select-item">
-                  <SelectPrimitive.ItemText>{opt.label}</SelectPrimitive.ItemText>
-                  <SelectPrimitive.ItemIndicator className="radix-select-check">
-                    <Icon name="check" size={14} />
-                  </SelectPrimitive.ItemIndicator>
-                </SelectPrimitive.Item>
-              )
-            })}
-          </SelectPrimitive.Viewport>
-        </SelectPrimitive.Content>
-      </SelectPrimitive.Portal>
-    </SelectPrimitive.Root>
-  )
-}
 
 /**
  * Language dropdown menu powered by Radix DropdownMenu (shared `aota_locale` key across admin & front).
@@ -181,7 +33,7 @@ export function LanguageMenu({ compact = false }: { compact?: boolean }) {
       </DropdownMenu.Trigger>
       <DropdownMenu.Portal>
         <DropdownMenu.Content className="radix-menu-content" align="end" sideOffset={6}>
-          <DropdownMenu.RadioGroup value={current} onValueChange={(v) => setLocale(v as Locale)}>
+          <DropdownMenu.RadioGroup value={current} onValueChange={(v) => void setLocale(v as Locale)}>
             <DropdownMenu.RadioItem value="zh-CN" className="radix-menu-item">
               <span>{t('common.langZh')}</span>
               <DropdownMenu.ItemIndicator className="radix-menu-check">
@@ -259,7 +111,7 @@ export function RailPreferences() {
     const order: ThemeMode[] = ['system', 'light', 'dark']
     setMode(order[(order.indexOf(mode) + 1) % order.length])
   }
-  const toggleLocale = () => setLocale(currentLocale === 'en' ? 'zh-CN' : 'en')
+  const toggleLocale = () => void setLocale(currentLocale === 'en' ? 'zh-CN' : 'en')
 
   return (
     <>
@@ -292,7 +144,7 @@ export function RailPreferences() {
               aria-checked={currentLocale === 'zh-CN'}
               aria-label={t('common.langZh')}
               className={joinClasses('rail-pref-btn rail-pref-btn--text', currentLocale === 'zh-CN' && 'rail-pref-btn--active')}
-              onClick={() => setLocale('zh-CN')}
+              onClick={() => void setLocale('zh-CN')}
             >
               中
             </button>
@@ -304,7 +156,7 @@ export function RailPreferences() {
               aria-checked={currentLocale === 'en'}
               aria-label={t('common.langEn')}
               className={joinClasses('rail-pref-btn rail-pref-btn--text', currentLocale === 'en' && 'rail-pref-btn--active')}
-              onClick={() => setLocale('en')}
+              onClick={() => void setLocale('en')}
             >
               EN
             </button>
@@ -452,6 +304,8 @@ export function ProductIcon({
           ref={imgRef}
           src={effectiveSrc}
           alt={alt ?? name}
+          loading="lazy"
+          decoding="async"
           onLoad={(e) => onLoad(e.currentTarget)}
           onError={onError}
         />
@@ -566,55 +420,6 @@ export function StatusPill({
       </span>
       <span>{label}</span>
     </span>
-  )
-}
-
-/** Accessible tactile switch powered by Radix Switch. */
-export function Switch({
-  checked, onChange, disabled, label, description,
-}: {
-  checked: boolean
-  onChange: (next: boolean) => void
-  disabled?: boolean
-  label: string
-  description?: string
-}) {
-  return (
-    <div className={joinClasses('switch-row', disabled && 'switch-row--disabled')}>
-      <span className="switch-copy" onClick={() => { if (!disabled) onChange(!checked) }}>
-        <span className="switch-label">{label}</span>
-        {description ? <span className="switch-desc">{description}</span> : null}
-      </span>
-      <SwitchPrimitive.Root
-        checked={checked}
-        disabled={disabled}
-        aria-label={label}
-        onCheckedChange={onChange}
-        className={joinClasses('switch-track', checked && 'switch-track--on')}
-      >
-        <SwitchPrimitive.Thumb className="switch-thumb" />
-      </SwitchPrimitive.Root>
-    </div>
-  )
-}
-
-/** Crisp framed QR code rendered locally via `qrcode`. */
-export function QrCodeImage({ value, size = 148, alt }: { value: string; size?: number; alt?: string }) {
-  const { t } = useTranslation()
-  const [url, setUrl] = useState('')
-  useEffect(() => {
-    let cancelled = false
-    if (!value) { setUrl(''); return }
-    QRCode.toDataURL(value, { width: size * 2, margin: 1, errorCorrectionLevel: 'M', color: { dark: '#111318', light: '#ffffff' } })
-      .then((u) => { if (!cancelled) setUrl(u) })
-      .catch(() => { if (!cancelled) setUrl('') })
-    return () => { cancelled = true }
-  }, [value, size])
-
-  return (
-    <div className="qr-frame" style={{ width: size + 20, height: size + 20 }}>
-      {url ? <img src={url} width={size} height={size} alt={alt || t('library.qrImgAlt', { name: 'AOTA' })} /> : <div className="qr-skeleton" style={{ width: size, height: size }} />}
-    </div>
   )
 }
 

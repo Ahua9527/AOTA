@@ -14,7 +14,6 @@ import (
 	"github.com/Ahua9527/AOTA/internal/lancache"
 	"github.com/Ahua9527/AOTA/internal/server/handlers"
 	"github.com/Ahua9527/AOTA/internal/server/middleware"
-	"github.com/Ahua9527/AOTA/internal/store"
 	web "github.com/Ahua9527/AOTA/internal/web"
 )
 
@@ -29,8 +28,7 @@ func isAllowedUploadOrigin(origin string, db *gorm.DB, cfg *config.Config, reqHo
 	}
 	candidates := []string{cfg.GetPrimaryDomain(), cfg.Server.DevProxyAdmin, cfg.Server.DevProxyFront}
 	candidates = append(candidates, cfg.GetSecondaryDomains()...)
-	var s store.SystemSettings
-	if err := db.Where("id = ?", "default").First(&s).Error; err == nil {
+	if s, ok := handlers.CachedSystemSettings(db); ok {
 		candidates = append(candidates, s.PrimaryDomain, s.UploadDomain)
 		var sec []string
 		if json.Unmarshal([]byte(s.SecondaryDomains), &sec) == nil {
@@ -90,8 +88,8 @@ func RegisterRoutes(g *gin.Engine, db *gorm.DB, cfg *config.Config) {
 	g.POST("/api/products/:productID/unlock", handlers.ProductUnlock(db, cfg))
 	g.GET("/api/products/:productID/latest", handlers.ProductLatestRelease(db, cfg))
 	g.GET("/sparkle/:productID/appcast.xml", handlers.SparkleAppcast(db, cfg))
-	g.GET("/icon/:appID", handlers.AppIcon(db))
-	g.GET("/icon/products/:productID", handlers.ProductIcon(db))
+	g.GET("/icon/:appID", handlers.SingleflightIcon(db, "icon:a:", "appID", handlers.AppIcon(db)))
+	g.GET("/icon/products/:productID", handlers.SingleflightIcon(db, "icon:p:", "productID", handlers.ProductIcon(db)))
 	g.GET("/ios/:releaseID/manifest.plist", handlers.IOSManifest(db, cfg))
 	g.GET("/d/:releaseID", handlers.Download(db, cfg))
 	if cfg.Server.LANCache.Origin != "" {

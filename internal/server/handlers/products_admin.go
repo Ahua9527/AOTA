@@ -148,6 +148,30 @@ func productScope(q *gorm.DB, col string, p *middleware.Principal) *gorm.DB {
 	return q.Where(col+" IN ?", ids)
 }
 
+const sqlInChunkSize = 80 // Keeps IN (...) clauses safely under Cloudflare D1's 100-parameter limit.
+
+func chunkStrings(items []string, size int) [][]string {
+	if len(items) == 0 {
+		return nil
+	}
+	if size <= 0 || len(items) <= size {
+		return [][]string{items}
+	}
+	chunks := make([][]string, 0, (len(items)+size-1)/size)
+	for start := 0; start < len(items); start += size {
+		end := min(start+size, len(items))
+		chunks = append(chunks, items[start:end])
+	}
+	return chunks
+}
+
+func isNewerReleaseOrder(build int64, createdAt time.Time, curBuild int64, curCreatedAt time.Time) bool {
+	if build != curBuild {
+		return build > curBuild
+	}
+	return createdAt.After(curCreatedAt)
+}
+
 type productListFilter struct {
 	Query, Published string
 	Limit, Offset    int
@@ -177,57 +201,169 @@ func listAdminProducts(db *gorm.DB, principal *middleware.Principal, f productLi
 	for i, p := range products {
 		productIDs[i] = p.ID
 	}
-	variantsByProd := make(map[string][]store.Variant, len(products))
-	var allVariantIDs []string
-	variantToProd := make(map[string]string)
-	if len(productIDs) > 0 {
-		var allVariants []store.Variant
-		if err := db.Where("product_id IN ?", productIDs).Order("sort_order asc, created_at asc").Find(&allVariants).Error; err != nil {
+
+	type variantSummaryRow struct {
+		VariantID          string     `gorm:"column:variant_id"`
+		ProductID          string     `gorm:"column:product_id"`
+		Platform           string     `gorm:"column:platform"`
+		TotalDownloads     int64      `gorm:"column:total_downloads"`
+		HasDeviceFamily    int        `gorm:"column:has_device_family"`
+		LatestID           string     `gorm:"column:latest_id"`
+		LatestVersion      string     `gorm:"column:latest_version"`
+		LatestBuild        int64      `gorm:"column:latest_build"`
+		LatestCreatedAt    *time.Time `gorm:"column:latest_created_at"`
+		LatestDeviceFamily string     `gorm:"column:latest_device_family"`
+	}
+	type latestMeta struct {
+		version   string
+		build     int64
+		createdAt time.Time
+	}
+	type familyMeta struct {
+		family    string
+		build     int64
+		createdAt time.Time
+	}
+
+	variantCountByProd := make(map[string]int, len(products))
+	platformsByProd := make(map[string][]string, len(products))
+	seenPlatformByProd := make(map[string]map[string]bool, len(products))
+	downloadsByProd := make(map[string]int64, len(products))
+	latestByProd := make(map[string]latestMeta, len(products))
+	iosFamilyByProd := make(map[string]familyMeta, len(products)) // from the newest build that recorded it
+	var fallbackFamilyVariantIDs []string
+
+	const variantSummarySQL = `
+		WITH target_variants AS (
+			SELECT id, product_id, platform, sort_order, created_at,
+			       (
+			           SELECT r2.id
+			           FROM releases r2
+			           WHERE r2.variant_id = variants.id
+			           ORDER BY r2.build DESC, r2.created_at DESC
+			           LIMIT 1
+			       ) AS latest_release_id
+			FROM variants
+			WHERE product_id IN ?
+		),
+		variant_stats AS (
+			SELECT r.variant_id,
+			       COALESCE(SUM(r.download_count), 0) AS total_downloads,
+			       MAX(CASE WHEN r.device_family <> '' THEN 1 ELSE 0 END) AS has_device_family
+			FROM target_variants tv
+			JOIN releases r ON r.variant_id = tv.id
+			GROUP BY r.variant_id
+		)
+		SELECT tv.id AS variant_id,
+		       tv.product_id,
+		       tv.platform,
+		       COALESCE(vs.total_downloads, 0) AS total_downloads,
+		       COALESCE(vs.has_device_family, 0) AS has_device_family,
+		       COALESCE(r.id, '') AS latest_id,
+		       COALESCE(r.version, '') AS latest_version,
+		       COALESCE(r.build, 0) AS latest_build,
+		       r.created_at AS latest_created_at,
+		       COALESCE(r.device_family, '') AS latest_device_family
+		FROM target_variants tv
+		LEFT JOIN variant_stats vs ON vs.variant_id = tv.id
+		LEFT JOIN releases r ON r.id = tv.latest_release_id
+		ORDER BY tv.sort_order ASC, tv.created_at ASC`
+
+	for _, chunk := range chunkStrings(productIDs, sqlInChunkSize) {
+		var rows []variantSummaryRow
+		if err := db.Raw(variantSummarySQL, chunk).Scan(&rows).Error; err != nil {
 			return nil, 0, err
 		}
-		for _, v := range allVariants {
-			variantsByProd[v.ProductID] = append(variantsByProd[v.ProductID], v)
-			allVariantIDs = append(allVariantIDs, v.ID)
-			variantToProd[v.ID] = v.ProductID
+		for _, row := range rows {
+			pid := row.ProductID
+			variantCountByProd[pid]++
+			seen := seenPlatformByProd[pid]
+			if seen == nil {
+				seen = make(map[string]bool, 4)
+				seenPlatformByProd[pid] = seen
+			}
+			if !seen[row.Platform] {
+				seen[row.Platform] = true
+				platformsByProd[pid] = append(platformsByProd[pid], row.Platform)
+			}
+			downloadsByProd[pid] += row.TotalDownloads
+			if row.LatestID == "" {
+				continue
+			}
+			var createdAt time.Time
+			if row.LatestCreatedAt != nil {
+				createdAt = *row.LatestCreatedAt
+			}
+			if cur, exists := latestByProd[pid]; !exists || isNewerReleaseOrder(row.LatestBuild, createdAt, cur.build, cur.createdAt) {
+				latestByProd[pid] = latestMeta{version: row.LatestVersion, build: row.LatestBuild, createdAt: createdAt}
+			}
+			if row.LatestDeviceFamily != "" {
+				if cur, exists := iosFamilyByProd[pid]; !exists || isNewerReleaseOrder(row.LatestBuild, createdAt, cur.build, cur.createdAt) {
+					iosFamilyByProd[pid] = familyMeta{family: row.LatestDeviceFamily, build: row.LatestBuild, createdAt: createdAt}
+				}
+			} else if row.HasDeviceFamily != 0 {
+				fallbackFamilyVariantIDs = append(fallbackFamilyVariantIDs, row.VariantID)
+			}
 		}
 	}
 
-	downloadsByProd := make(map[string]int64, len(products))
-	latestByProd := make(map[string]store.Release, len(products))
-	iosFamilyByProd := make(map[string]string, len(products)) // from the newest iOS build that recorded it
-	if len(allVariantIDs) > 0 {
-		var rels []store.Release
-		if err := db.Select("id, variant_id, version, build, download_count, created_at, device_family").
-			Where("variant_id IN ?", allVariantIDs).Order("build desc, created_at desc").Find(&rels).Error; err != nil {
-			return nil, 0, err
+	if len(fallbackFamilyVariantIDs) > 0 {
+		type familyFallbackRow struct {
+			ProductID    string     `gorm:"column:product_id"`
+			Build        int64      `gorm:"column:build"`
+			CreatedAt    *time.Time `gorm:"column:created_at"`
+			DeviceFamily string     `gorm:"column:device_family"`
 		}
-		for _, r := range rels {
-			pid := variantToProd[r.VariantID]
-			downloadsByProd[pid] += r.DownloadCount
-			if _, exists := latestByProd[pid]; !exists {
-				latestByProd[pid] = r
+		const familyFallbackSQL = `
+			WITH latest_family AS (
+				SELECT v.product_id,
+				       (
+				           SELECT r2.id
+				           FROM releases r2
+				           WHERE r2.variant_id = v.id AND r2.device_family <> ''
+				           ORDER BY r2.build DESC, r2.created_at DESC
+				           LIMIT 1
+				       ) AS release_id
+				FROM variants v
+				WHERE v.id IN ?
+			)
+			SELECT lf.product_id,
+			       r.build,
+			       r.created_at,
+			       r.device_family
+			FROM latest_family lf
+			JOIN releases r ON r.id = lf.release_id`
+		for _, chunk := range chunkStrings(fallbackFamilyVariantIDs, sqlInChunkSize) {
+			var rows []familyFallbackRow
+			if err := db.Raw(familyFallbackSQL, chunk).Scan(&rows).Error; err != nil {
+				return nil, 0, err
 			}
-			if _, exists := iosFamilyByProd[pid]; !exists && r.DeviceFamily != "" {
-				iosFamilyByProd[pid] = r.DeviceFamily
+			for _, row := range rows {
+				if row.DeviceFamily == "" {
+					continue
+				}
+				var createdAt time.Time
+				if row.CreatedAt != nil {
+					createdAt = *row.CreatedAt
+				}
+				if cur, exists := iosFamilyByProd[row.ProductID]; !exists || isNewerReleaseOrder(row.Build, createdAt, cur.build, cur.createdAt) {
+					iosFamilyByProd[row.ProductID] = familyMeta{family: row.DeviceFamily, build: row.Build, createdAt: createdAt}
+				}
 			}
 		}
 	}
 
 	items := make([]gin.H, 0, len(products))
 	for _, p := range products {
-		vs := variantsByProd[p.ID]
-		platforms, seen := make([]string, 0, len(vs)), make(map[string]bool, len(vs))
-		for _, v := range vs {
-			if !seen[v.Platform] {
-				seen[v.Platform] = true
-				platforms = append(platforms, v.Platform)
-			}
+		platforms := platformsByProd[p.ID]
+		if platforms == nil {
+			platforms = make([]string, 0)
 		}
 		item := adminProductPayload(p)
-		item["variant_count"], item["platforms"], item["downloads"] = len(vs), platforms, downloadsByProd[p.ID]
-		item["ios_device_family"] = iosFamilyByProd[p.ID]
+		item["variant_count"], item["platforms"], item["downloads"] = variantCountByProd[p.ID], platforms, downloadsByProd[p.ID]
+		item["ios_device_family"] = iosFamilyByProd[p.ID].family
 		if lat, ok := latestByProd[p.ID]; ok {
-			item["latest_version"], item["latest_build"], item["latest_release_at"] = lat.Version, lat.Build, lat.CreatedAt
+			item["latest_version"], item["latest_build"], item["latest_release_at"] = lat.version, lat.build, lat.createdAt
 		}
 		items = append(items, item)
 	}
@@ -573,14 +709,18 @@ func nextAdminProductSlug(db *gorm.DB, base string) (string, error) {
 
 func deleteReleaseFiles(db *gorm.DB, releases []store.Release) {
 	var s3c *s3client.Client
-	if s, ok := getCachedSettings(db); ok && s.S3Endpoint != "" && s.S3Bucket != "" && s.S3AccessKey != "" && s.S3SecretKey != "" {
-		s3c = s3client.NewClient(s.S3Endpoint, s.S3Bucket, s.S3AccessKey, s.S3SecretKey)
-	}
+	s3Init := false
 	for _, r := range releases {
 		if r.StoragePath == "" {
 			continue
 		}
 		if strings.HasPrefix(r.StoragePath, "s3://") {
+			if !s3Init {
+				s3Init = true
+				if s, ok := getCachedSettings(db); ok && s.S3Endpoint != "" && s.S3Bucket != "" && s.S3AccessKey != "" && s.S3SecretKey != "" {
+					s3c = s3client.NewClient(s.S3Endpoint, s.S3Bucket, s.S3AccessKey, s.S3SecretKey)
+				}
+			}
 			if s3c != nil {
 				if err := s3c.Delete(context.Background(), strings.TrimPrefix(r.StoragePath, "s3://")); err != nil {
 					log.Printf("WARN: failed to delete s3 object %s: %v", r.StoragePath, err)
@@ -603,21 +743,29 @@ func deleteVariantsCascadeTx(tx *gorm.DB, vids []string) ([]store.Release, error
 		return nil, nil
 	}
 	var releases []store.Release
-	if err := tx.Where("variant_id IN ?", vids).Find(&releases).Error; err != nil {
-		return nil, err
+	for _, vchunk := range chunkStrings(vids, sqlInChunkSize) {
+		var batch []store.Release
+		if err := tx.Where("variant_id IN ?", vchunk).Find(&batch).Error; err != nil {
+			return nil, err
+		}
+		releases = append(releases, batch...)
 	}
 	if len(releases) > 0 {
 		rids := make([]string, len(releases))
 		for i, r := range releases {
 			rids[i] = r.ID
 		}
-		if err := tx.Where("release_id IN ?", rids).Delete(&store.ProvisioningProfile{}).Error; err != nil {
-			return nil, err
+		for _, rchunk := range chunkStrings(rids, sqlInChunkSize) {
+			if err := tx.Where("release_id IN ?", rchunk).Delete(&store.ProvisioningProfile{}).Error; err != nil {
+				return nil, err
+			}
 		}
 	}
-	for _, m := range []any{&store.DeviceAppBinding{}, &store.UDIDNonce{}, &store.Release{}} {
-		if err := tx.Where("variant_id IN ?", vids).Delete(m).Error; err != nil {
-			return nil, err
+	for _, vchunk := range chunkStrings(vids, sqlInChunkSize) {
+		for _, m := range []any{&store.DeviceAppBinding{}, &store.UDIDNonce{}, &store.Release{}} {
+			if err := tx.Where("variant_id IN ?", vchunk).Delete(m).Error; err != nil {
+				return nil, err
+			}
 		}
 	}
 	return releases, nil
@@ -684,18 +832,36 @@ func deleteVariantCascade(db *gorm.DB, v store.Variant) error {
 	return nil
 }
 
-// deleteReleaseCascade removes a release, its provisioning profile, and its file.
-func deleteReleaseCascade(db *gorm.DB, r store.Release) error {
+// deleteReleasesCascade removes releases, their provisioning profiles, and
+// their files in one batched transaction while reusing a single S3 client.
+func deleteReleasesCascade(db *gorm.DB, releases []store.Release) error {
+	if len(releases) == 0 {
+		return nil
+	}
+	ids := make([]string, len(releases))
+	for i, r := range releases {
+		ids[i] = r.ID
+	}
 	if err := db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Where("release_id = ?", r.ID).Delete(&store.ProvisioningProfile{}).Error; err != nil {
-			return err
+		for _, chunk := range chunkStrings(ids, sqlInChunkSize) {
+			if err := tx.Where("release_id IN ?", chunk).Delete(&store.ProvisioningProfile{}).Error; err != nil {
+				return err
+			}
+			if err := tx.Where("id IN ?", chunk).Delete(&store.Release{}).Error; err != nil {
+				return err
+			}
 		}
-		return tx.Delete(&r).Error
+		return nil
 	}); err != nil {
 		return err
 	}
-	deleteReleaseFiles(db, []store.Release{r})
+	deleteReleaseFiles(db, releases)
 	return nil
+}
+
+// deleteReleaseCascade removes a release, its provisioning profile, and its file.
+func deleteReleaseCascade(db *gorm.DB, r store.Release) error {
+	return deleteReleasesCascade(db, []store.Release{r})
 }
 
 const maxRetainReleases = 1000
@@ -708,18 +874,16 @@ func pruneVariantReleases(db *gorm.DB, variantID, keepID string, keep int) error
 		return nil
 	}
 	var releases []store.Release
-	if err := db.Where("variant_id = ? AND id <> ?", variantID, keepID).Order("build desc, created_at desc").Find(&releases).Error; err != nil {
+	if err := db.Select("id, storage_path").
+		Where("variant_id = ? AND id <> ?", variantID, keepID).
+		Order("build desc, created_at desc").
+		Find(&releases).Error; err != nil {
 		return err
 	}
 	if len(releases) < keep {
 		return nil
 	}
-	for _, r := range releases[keep-1:] {
-		if err := deleteReleaseCascade(db, r); err != nil {
-			return err
-		}
-	}
-	return nil
+	return deleteReleasesCascade(db, releases[keep-1:])
 }
 
 func AdminDeleteProduct(db *gorm.DB) gin.HandlerFunc {
