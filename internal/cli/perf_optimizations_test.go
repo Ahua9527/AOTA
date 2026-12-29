@@ -519,7 +519,7 @@ func TestReleasePublishParallelVariantCreationAndDeduplication(t *testing.T) {
 		case r.URL.Path == "/upload" || r.URL.Path == "/smart-upload":
 			_, _ = io.Copy(io.Discard, r.Body)
 			id := fmt.Sprintf("rel_%d", relSeq.Add(1))
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "data": map[string]any{"release": map[string]any{"id": id, "version": "1.0.0", "build": 1}, "urls": map[string]any{"download": "http://dl/" + id}}})
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "data": map[string]any{"release": map[string]any{"id": id, "version": "1.0.0", "build": 1}, "urls": map[string]any{"page": "http://ota.example.com/products/orbit", "release_page": "http://ota.example.com/products/orbit?r=" + id}}})
 		default:
 			http.NotFound(w, r)
 		}

@@ -113,6 +113,29 @@ func resolveSparkleFeed(p client.ProductSummary, variants []client.Variant, serv
 	}
 }
 
+func productPageURL(serverURL string, p client.ProductSummary) string {
+	key := firstNonEmpty(p.Slug, p.ID)
+	if serverURL == "" || key == "" {
+		return ""
+	}
+	return strings.TrimRight(serverURL, "/") + "/products/" + key
+}
+
+func releasePageURL(serverURL string, p client.ProductSummary, releaseID string) string {
+	page := productPageURL(serverURL, p)
+	if page == "" || releaseID == "" {
+		return ""
+	}
+	return page + "?r=" + releaseID
+}
+
+func pageURLFromReleaseURL(releaseURL string) string {
+	if i := strings.IndexByte(releaseURL, '?'); i >= 0 {
+		return releaseURL[:i]
+	}
+	return releaseURL
+}
+
 func (a *App) runProduct(ctx context.Context, args []string) error {
 	return a.dispatch(args, "product", "aota product <list|get|inspect|create|update|icon|publish|unpublish|delete> [flags]", map[string]func([]string) error{
 		"list":      func(r []string) error { return a.runProductList(ctx, r) },
@@ -156,6 +179,7 @@ func (a *App) runProductList(ctx context.Context, args []string) error {
 	rows := make([][]any, 0, len(data.Items))
 	for i := range data.Items {
 		data.Items[i].AccessMode = normalizeAccessMode(data.Items[i].AccessMode)
+		data.Items[i].PageURL = productPageURL(res.Server, data.Items[i])
 		if sf := data.Items[i].SparkleFeed; sf != nil && sf.PublicAvailable && strings.HasPrefix(sf.FeedURL, "/") && base != "" {
 			sf.FeedURL = base + sf.FeedURL
 		}
@@ -164,9 +188,9 @@ func (a *App) runProductList(ctx context.Context, args []string) error {
 		if p.LatestVersion != "" && p.LatestBuild > 0 {
 			latest = fmt.Sprintf("%s (%d)", p.LatestVersion, p.LatestBuild)
 		}
-		rows = append(rows, []any{p.ID, p.Slug, p.Name, p.Published, p.AccessMode, valueOrDash(strings.Join(p.Platforms, ",")), latest, p.Downloads})
+		rows = append(rows, []any{p.ID, p.Slug, p.Name, p.Published, p.AccessMode, valueOrDash(strings.Join(p.Platforms, ",")), latest, p.Downloads, valueOrDash(p.PageURL)})
 	}
-	return a.emitTable(data, "No products found.", "ID\tSLUG\tNAME\tPUBLISHED\tACCESS\tPLATFORMS\tLATEST\tDOWNLOADS", rows, "%s\t%s\t%s\t%v\t%s\t%s\t%s\t%d")
+	return a.emitTable(data, "No products found.", "ID\tSLUG\tNAME\tPUBLISHED\tACCESS\tPLATFORMS\tLATEST\tDOWNLOADS\tPAGE URL", rows, "%s\t%s\t%s\t%v\t%s\t%s\t%s\t%d\t%s")
 }
 
 func (a *App) runProductGet(ctx context.Context, args []string) error {
@@ -191,7 +215,13 @@ func (a *App) runProductGet(ctx context.Context, args []string) error {
 	}
 	detail.Product.AccessMode = normalizeAccessMode(detail.Product.AccessMode)
 	sparkleFeed := resolveSparkleFeed(detail.Product, detail.Variants, detail.SparkleFeed, res.Server)
-	pageURL := res.Server + "/products/" + detail.Product.Slug
+	pageURL := productPageURL(res.Server, detail.Product)
+	detail.Product.PageURL = pageURL
+	for i := range detail.Variants {
+		for j := range detail.Variants[i].Releases {
+			detail.Variants[i].Releases[j].ReleaseURL = releasePageURL(res.Server, detail.Product, detail.Variants[i].Releases[j].ID)
+		}
+	}
 	if a.Global.JSON {
 		a.writeJSON(map[string]any{
 			"product":      detail.Product,
@@ -217,13 +247,14 @@ func (a *App) runProductGet(ctx context.Context, args []string) error {
 	fmt.Fprintf(a.Stdout, "\nVariants (%d):\n", len(detail.Variants))
 	rows := make([][]any, 0, len(detail.Variants))
 	for _, v := range detail.Variants {
-		latest := "-"
+		latest, latestURL := "-", "-"
 		if len(v.Releases) > 0 {
 			latest = fmt.Sprintf("%s (%d) [%s]", valueOrDash(v.Releases[0].Version), v.Releases[0].Build, v.Releases[0].ID)
+			latestURL = valueOrDash(v.Releases[0].ReleaseURL)
 		}
-		rows = append(rows, []any{v.ID, v.Platform, valueOrDash(v.Arch), valueOrDash(v.InstallerType), len(v.Releases), latest})
+		rows = append(rows, []any{v.ID, v.Platform, valueOrDash(v.Arch), valueOrDash(v.InstallerType), len(v.Releases), latest, latestURL})
 	}
-	return a.emitTable(nil, "  (none)", "VARIANT ID\tPLATFORM\tARCH\tTYPE\tRELEASES\tLATEST", rows, "%s\t%s\t%s\t%s\t%d\t%s")
+	return a.emitTable(nil, "  (none)", "VARIANT ID\tPLATFORM\tARCH\tTYPE\tRELEASES\tLATEST\tRELEASE URL", rows, "%s\t%s\t%s\t%s\t%d\t%s\t%s")
 }
 
 func (a *App) runProductCreate(ctx context.Context, args []string) error {
@@ -251,7 +282,7 @@ func (a *App) runProductCreate(ctx context.Context, args []string) error {
 	}
 	if *ifNotExists && strings.TrimSpace(*slug) != "" {
 		if ex, err := c.GetProduct(ctx, strings.TrimSpace(*slug)); err == nil {
-			u := res.Server + "/products/" + ex.Product.Slug
+			u := productPageURL(res.Server, ex.Product)
 			return a.emit(map[string]any{"created": false, "product": ex.Product, "page_url": u}, "Product already exists: %s (%s) — %s\n", ex.Product.ID, ex.Product.Slug, u)
 		}
 	}
@@ -264,7 +295,7 @@ func (a *App) runProductCreate(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	u := res.Server + "/products/" + p.Slug
+	u := productPageURL(res.Server, *p)
 	return a.emit(map[string]any{"created": true, "product": p, "page_url": u}, "Created product %s (%s)\nPage URL: %s\n", p.ID, p.Slug, u)
 }
 
@@ -308,7 +339,7 @@ func (a *App) runProductUpdate(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	return a.emit(map[string]any{"product": p, "page_url": res.Server + "/products/" + p.Slug}, "Updated product %s (%s) — published=%v\n", p.ID, p.Slug, p.Published)
+	return a.emit(map[string]any{"product": p, "page_url": productPageURL(res.Server, *p)}, "Updated product %s (%s) — published=%v\n", p.ID, p.Slug, p.Published)
 }
 
 func (a *App) runProductSetPublished(ctx context.Context, args []string, published bool) error {
@@ -339,7 +370,7 @@ func (a *App) runProductSetPublished(ctx context.Context, args []string, publish
 	if err != nil {
 		return err
 	}
-	u := res.Server + "/products/" + p.Slug
+	u := productPageURL(res.Server, *p)
 	return a.emit(map[string]any{"product": p, "page_url": u}, "Product %s (%s) published=%v\nPage URL: %s\n", p.ID, p.Slug, p.Published, u)
 }
 

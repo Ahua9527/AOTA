@@ -194,9 +194,15 @@ test('standalone Cloudflare mode supports Admin Web CRUD, multipart icon, direct
       ctx,
     )
     assert.equal(completeResp.status, 202)
-    const completeJSON = (await completeResp.json()) as { data: { status: string; result: { release: { id: string } } } }
+    const completeJSON = (await completeResp.json()) as {
+      data: { status: string; result: { release: { id: string }; urls: Record<string, unknown> } }
+    }
     assert.equal(completeJSON.data.status, 'done')
     const relID = completeJSON.data.result.release.id
+    assert.deepEqual(completeJSON.data.result.urls, {
+      page: 'https://ota.example.com/products/console-app',
+      release_page: `https://ota.example.com/products/console-app?r=${relID}`,
+    })
 
     // Repeat complete must be idempotent without calling R2 complete again
     const repeatResp = await worker.fetch(
@@ -266,7 +272,15 @@ test('standalone Cloudflare mode supports Admin Web CRUD, multipart icon, direct
       ctx,
     )
     assert.equal(relPut.status, 200)
-    assert.equal(((await relPut.json()) as { data: { release: { channel: string } } }).data.release.channel, 'beta')
+    const relPutText = await relPut.text()
+    assert.equal(relPutText.includes('/d/'), false)
+    const relPutJSON = JSON.parse(relPutText) as {
+      data: { page_url: string; release_url: string; release: { channel: string; release_url: string } }
+    }
+    assert.equal(relPutJSON.data.release.channel, 'beta')
+    assert.equal(relPutJSON.data.page_url, 'https://ota.example.com/products/console-app')
+    assert.equal(relPutJSON.data.release_url, `https://ota.example.com/products/console-app?r=${relID}`)
+    assert.equal(relPutJSON.data.release.release_url, `https://ota.example.com/products/console-app?r=${relID}`)
   } finally {
     globalThis.fetch = origFetch
   }

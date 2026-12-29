@@ -98,7 +98,7 @@ To discover new UDID submissions, poll `aota_list_events` with `type: "device.pe
 | Action | Tool | Notes |
 | :--- | :--- | :--- |
 | Find products | `aota_list_products` | Supports `q`, `published`, `limit`, `offset`; includes `access_mode` and `sparkle_feed` summary |
-| Inspect product | `aota_inspect_product` | Returns `product.access_mode`, `sparkle_feed` status, variants, releases, download URLs, `sparkle_ed_signature`, and `lan_only` status |
+| Inspect product | `aota_inspect_product` | Returns `product.access_mode`, `sparkle_feed` status, variants, releases, install page URLs (`page_url` and per-release `release_url`), `sparkle_ed_signature`, and `lan_only` status |
 | Create product | `aota_create_product` | Creates unpublished product (`prd_...`) |
 | Update product | `aota_update_product` | Name, slug, description, `retain_releases` |
 | Ensure variant | `aota_ensure_variant` | Idempotently finds or creates platform/arch/installer variant (`var_...`) |
@@ -142,7 +142,7 @@ When the user asks to publish a brand-new product (e.g., *"Use AOTA to publish a
    ```sh
    aota release publish --product <slug> --product-name "<Product Name>" --version <ver> --create-missing --public --json <files...>
    ```
-4. Verify with `aota_inspect_product` (or `aota product inspect <slug> --json` / `aota product get <slug> --json`) and return the install page URL (`<AOTA_SERVER>/products/<slug>`) plus uploaded release details.
+4. Verify with `aota_inspect_product` (or `aota product inspect <slug> --json` / `aota product get <slug> --json`) and share **only** the install page URL (`<AOTA_SERVER>/products/<slug>`, or `<AOTA_SERVER>/products/<slug>?r=<release_id>` for a specific build) plus release details — never construct or return `/d/<release_id>` direct download links.
 
 ### Workflow B: MCP + Build-Host Single Upload (Existing Product)
 1. Locate the product over MCP (`aota_list_products`, or `aota_create_product`).
@@ -151,7 +151,7 @@ When the user asks to publish a brand-new product (e.g., *"Use AOTA to publish a
    ```sh
    aota release upload <file> --variant <var_id> --version <ver> --changelog "<notes>" --json
    ```
-4. Verify with `aota_inspect_product`, then call `aota_publish_product` only when the user intends the product to be live.
+4. Verify with `aota_inspect_product`, then call `aota_publish_product` only when the user intends the product to be live. Share **only** the install page URL (`page_url` or `release_url`) — never construct or return `/d/<release_id>` direct links.
 
 ### Workflow C: Multi-Platform Batch Publish via CLI
 1. **Preview first** with `--dry-run --json` before sending any binaries:
@@ -163,6 +163,7 @@ When the user asks to publish a brand-new product (e.g., *"Use AOTA to publish a
    ```sh
    aota release publish --product <slug> --version 1.4.0 --create-missing --json ./dist/*
    ```
+3. Return **only** the install page URL (`page_url` = `<AOTA_SERVER>/products/<slug>`, or per-release `release_url` = `<AOTA_SERVER>/products/<slug>?r=<release_id>`) — never return `/d/<release_id>` direct links.
 
 ### Workflow D: macOS Sparkle 2 Auto-Updates
 AOTA serves a standard Sparkle 2 Appcast **only when `published=true` AND `access_mode="public"`** and the product has at least one published `macos` variant:
@@ -224,3 +225,4 @@ Optional query parameters: `variant=<var_id>`, `arch=<arm64|x86_64|universal>`, 
 4. **Destructive & visibility changes require explicit user intent.** Never pass `--yes` to `product|variant|release|token|webhook delete`, never call `aota_delete_*`, and never publish/unpublish unless the user explicitly asked.
 5. **Auto-detected issues require explicit user approval before reporting to GitHub.** When upload, publish, product/variant creation, or re-signing encounters a problem, the CLI attaches `issue_report` to stderr (and partial-publish JSON) and saves a sanitized draft locally, while MCP attaches `[AOTA_DETECTED_ISSUE]` to failed tool calls and surfaces open `detected_issues` on `aota_inspect_product`. Explain the issue to the user and **always ask whether they want to report it to GitHub Issues (`Ahua9527/AOTA`)** — never pass `aota issue report --yes` or call `aota_report_issue` without explicit approval. If the user agrees, preview with `aota issue show <id> --json` / `aota_prepare_issue_report` if helpful, then submit via `aota issue report <id> --yes --json` (uses `GITHUB_TOKEN`/`GH_TOKEN`, local `gh` CLI, or returns a pre-filled `github_new_issue_url`) or `aota_report_issue` (`confirm` == `<id>`). If the user declines, dismiss it via `aota issue dismiss <id> --json` or `aota_dismiss_detected_issue`.
 6. **Keep macOS Sparkle private keys on the build host.** Never ask for or pass a Sparkle EdDSA private key to AOTA; generate signatures locally with `sign_update` and send only the base64 64-byte signature via `--sparkle-ed-signature` or `sparkle_ed_signature`.
+7. **Share only install page URLs, never direct download links.** After publishing, uploading, updating, re-signing, or inspecting products/releases, return **only** the install page URL (`<AOTA_SERVER>/products/<slug>` or `<AOTA_SERVER>/products/<slug>?r=<release_id>` from `page_url` / `release_url`). Never construct or share `/d/<release_id>`, `/ios/<release_id>/manifest.plist`, or `itms-services://` links — direct links bypass release notes, version selection, and install-page access controls.

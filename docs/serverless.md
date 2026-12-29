@@ -9,7 +9,7 @@ AOTA supports two independent serverless deployment modes designed to stay insid
 | Mode | Stack | Cost Target | Feature Parity | Best For |
 | :--- | :--- | :--- | :--- | :--- |
 | **1. Pure Cloudflare Serverless (Primary)** | **Cloudflare** (Workers + Static Assets + D1 + R2 + Cron) | **$0/mo** (no GCP account needed) | Desktop + pre-signed mobile CRUD, direct R2 multipart uploads, R2 icons, Sparkle, UDID, webhooks, share links, password gates, personal tokens, CSV exports | Teams without server-side signing/parsing needs |
-| **2. Standalone Google Cloud Run** | **Google Cloud Run** (`min-instances=0`) + **Cloudflare D1 REST API** + **Cloudflare R2** (+ optional Cloud Tasks & Cloud Scheduler) | **$0/mo** within Always Free | **100%** (incl. auto iOS re-signing, APK signing, package parsing, MCP) | Teams needing full native features with scale-to-zero |
+| **2. Standalone Google Cloud Run** | **Google Cloud Run** (`min-instances=0`) + **Cloudflare D1 REST API** + **Cloudflare R2 or Google Cloud Storage (S3 HMAC)** (+ optional Cloud Tasks & Cloud Scheduler) | **$0/mo** within Always Free | **100%** (incl. auto iOS re-signing, APK signing, package parsing, MCP) | Teams needing full native features with scale-to-zero |
 
 ---
 
@@ -121,6 +121,25 @@ When using `--with-cloud-tasks`, grant the Cloud Run runtime service account the
 ```sh
 curl -fsS https://<cloud-run-service-url>/healthz
 ```
+
+### Using Google Cloud Storage (S3 HMAC) Instead of R2
+
+For GCP-centric Cloud Run deployments, you can store installers directly in **Google Cloud Storage** in the same region as your Cloud Run service (avoiding cross-cloud transfers when Cloud Run downloads, parses, or re-signs IPAs):
+
+1. Create a GCS bucket in the same region as Cloud Run (e.g., `us-central1`) and generate a **Service Account HMAC key** in **Cloud Storage → Settings → Interoperability → Access keys for service accounts** (with `roles/storage.objectAdmin` on the bucket).
+2. Point the standard `AOTA_S3_*` variables to GCS before running [`deploy/gcp/deploy.sh`](../deploy/gcp/deploy.sh):
+   ```sh
+   export AOTA_S3_ENDPOINT="https://storage.googleapis.com"
+   export AOTA_S3_BUCKET="<your-gcs-bucket>"
+   export AOTA_S3_ACCESS_KEY="<gcs-hmac-access-key>"
+   export AOTA_S3_SECRET_KEY="<gcs-hmac-secret-key>"
+   export AOTA_S3_REGION="auto" # or your bucket region, e.g. us-central1
+   ```
+3. Choose **Private bucket mode** (`AOTA_PRIVATE_S3=true`, default in `deploy/gcp/deploy.sh`, no `allUsers` permission, downloads redirect `302` to 15-minute SigV4 presigned URLs) or **Public bucket mode** (`AOTA_PRIVATE_S3=false`, grant `allUsers` `roles/storage.objectViewer`, and set `AOTA_S3_PUBLIC_URL="https://storage.googleapis.com/<your-gcs-bucket>"` or your Cloud CDN domain).
+4. Configure bucket CORS with `gcloud storage buckets update gs://<your-gcs-bucket> --cors-file=cors.json` (allowing `PUT` and exposing `ETag`) if using browser direct uploads. See the [Google Cloud Storage (S3 HMAC)](deployment.md#google-cloud-storage-s3-hmac) section in [`docs/deployment.md`](deployment.md) for the full CORS template and GCS compatibility details.
+
+> [!NOTE]
+> Traffic between Cloud Run and a GCS bucket in the same GCP region stays inside Google's network with $0 inter-region transfer cost, while end-user downloads still incur standard GCS internet egress (whereas Cloudflare R2 offers $0 internet egress).
 
 ---
 

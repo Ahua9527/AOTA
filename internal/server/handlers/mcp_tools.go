@@ -74,9 +74,8 @@ type mcpReleaseOutput struct {
 	DownloadCount      int64     `json:"download_count"`
 	SizeBytes          int64     `json:"size_bytes"`
 	CreatedAt          time.Time `json:"created_at"`
-	DownloadURL        string    `json:"download_url,omitempty"`
+	PageURL            string    `json:"page_url,omitempty"`
 	ReleaseURL         string    `json:"release_url,omitempty"`
-	IOSInstallURL      string    `json:"ios_install_url,omitempty"`
 	LANOnly            bool      `json:"lan_only,omitempty" jsonschema:"Published through the office cache and still uploading to S3: only office networks can download it until it turns false on its own. Do not upload it again"`
 }
 
@@ -193,6 +192,9 @@ When the build host can reach the office cache, the CLI publishes through it: th
 lan_only true, office networks can install it, and it becomes public by itself when the cache finishes uploading it
 to S3. Do not upload such a release again.
 Publishing, unpublishing, and deleting change what testers see; do them only when the user asks.
+Sharing links: after publishing, updating, re-signing, or inspecting products/releases, share only the install page
+URL (<server>/products/<slug> or <server>/products/<slug>?r=<release_id>, returned as page_url / release_url).
+Never construct or return /d/<release_id>, /ios/<release_id>/manifest.plist, or itms-services:// direct links.
 Public macOS Sparkle feeds (/sparkle/<slug>/appcast.xml) are served only when a product is published with
 access_mode "public" and has a published macOS variant. When access_mode is "password" or "link", unauthenticated
 appcast.xml intentionally returns HTTP 404 to protect artifacts and metadata: inspect product.access_mode and
@@ -224,7 +226,8 @@ const releaseWorkflowPrompt = `Publish a new build of the AOTA product %q%s.
    can download it for now, and do not upload it again.
    If any step returns an auto-detected issue ([AOTA_DETECTED_ISSUE], CLI issue_report, or detected_issues), explain
    the failure and ask the user whether they want to report it to GitHub Issues before submitting.
-5. Ask the user before calling aota_publish_product; report the page URL it returns.`
+5. Ask the user before calling aota_publish_product; share only the install page URL it returns (<server>/products/<slug>,
+   or <server>/products/<slug>?r=<release_id> for a specific release) — never construct or return /d/<release_id> direct links.`
 
 // mcpCreateMu serializes find-or-create so concurrent calls cannot create
 // duplicate variants.
@@ -260,7 +263,7 @@ func NewMCPServer(db *gorm.DB, cfg *config.Config, principal *middleware.Princip
 	isDestructive := true
 	destructive := &mcp.ToolAnnotations{DestructiveHint: &isDestructive}
 	mcp.AddTool(srv, &mcp.Tool{Name: "aota_list_products", Description: "List or search products you can access, with access_mode, Sparkle feed status, variant counts, platforms, downloads, and the latest version.", Annotations: readOnly}, t.list)
-	mcp.AddTool(srv, &mcp.Tool{Name: "aota_inspect_product", Description: "Inspect a product, including access_mode, public Sparkle appcast availability (sparkle_feed), empty variants, and every release with download counts, channel, changelog, Sparkle EdDSA signatures, and links.", Annotations: readOnly}, t.inspect)
+	mcp.AddTool(srv, &mcp.Tool{Name: "aota_inspect_product", Description: "Inspect a product, including access_mode, public Sparkle appcast availability (sparkle_feed), empty variants, and every release with download counts, channel, changelog, Sparkle EdDSA signatures, and install page links (page_url and release_url).", Annotations: readOnly}, t.inspect)
 	mcp.AddTool(srv, &mcp.Tool{Name: "aota_create_product", Description: "Create a new unpublished product. An occupied slug receives a numeric suffix; use the returned slug."}, t.create)
 	mcp.AddTool(srv, &mcp.Tool{Name: "aota_ensure_variant", Description: "Find or create a platform variant keyed by platform, architecture, installer type, and identifier. Use the returned ID to upload an artifact with the AOTA CLI.", Annotations: &mcp.ToolAnnotations{IdempotentHint: true}}, t.ensureVariant)
 	mcp.AddTool(srv, &mcp.Tool{Name: "aota_update_product", Description: "Change a product's name, slug, description, or release retention. Omitted fields are kept.", Annotations: &mcp.ToolAnnotations{IdempotentHint: true}}, t.updateProduct)
@@ -491,9 +494,8 @@ func (t *mcpProductTools) inspect(ctx context.Context, _ *mcp.CallToolRequest, i
 	for _, v := range variants {
 		item := mcpInspectVariant{mcpVariantOutput: variantOutput(v), Releases: []mcpReleaseOutput{}}
 		for _, r := range releases[v.ID] {
-			a := releaseActions(productPathKey(p), v.Platform, domains, r.ID, "")
 			rel := releaseOutput(r)
-			rel.DownloadURL, rel.ReleaseURL, rel.IOSInstallURL = a.Download, a.ReleasePage, a.IOSInstall
+			rel.ReleaseURL = releasePageURL(domains, p, r.ID)
 			item.Releases = append(item.Releases, rel)
 		}
 		out.Variants = append(out.Variants, item)
@@ -579,7 +581,16 @@ func (t *mcpProductTools) updateRelease(ctx context.Context, _ *mcp.CallToolRequ
 	if err := db.Where("id = ?", r.ID).First(&r).Error; err != nil {
 		return nil, mcpReleaseOutput{}, err
 	}
-	return nil, releaseOutput(r), nil
+	rel := releaseOutput(r)
+	var p store.Product
+	if err := db.Select("products.id, products.slug").
+		Joins("INNER JOIN variants ON variants.product_id = products.id").
+		Where("variants.id = ?", r.VariantID).First(&p).Error; err == nil {
+		domains := t.domains()
+		rel.PageURL = productPageURL(domains, p)
+		rel.ReleaseURL = releasePageURL(domains, p, r.ID)
+	}
+	return nil, rel, nil
 }
 
 type mcpResignReleaseInput struct {
@@ -605,6 +616,7 @@ func (t *mcpProductTools) resignRelease(ctx context.Context, _ *mcp.CallToolRequ
 	if err != nil {
 		return nil, ManualResignResult{}, err
 	}
+	attachResignInstallURLs(db, t.domains(), &res)
 	return nil, res, nil
 }
 
@@ -913,7 +925,7 @@ func productReceipt(domains publicDomains, p store.Product) mcpProductReceipt {
 		Name:       p.Name,
 		Published:  p.Published,
 		AccessMode: productAccessMode(p),
-		PageURL:    domains.Primary + "/products/" + productPathKey(p),
+		PageURL:    productPageURL(domains, p),
 	}
 }
 

@@ -39,7 +39,7 @@ func (a *App) runVariantList(ctx context.Context, args []string) error {
 	if len(pos) > 1 {
 		return &UsageError{Code: "INVALID_ARGS", Message: "usage: aota variant list [product-id-or-slug]"}
 	}
-	c, _, err := a.newClient(true)
+	c, res, err := a.newClient(true)
 	if err != nil {
 		return err
 	}
@@ -51,6 +51,9 @@ func (a *App) runVariantList(ctx context.Context, args []string) error {
 		}
 		for i := range d.Variants {
 			d.Variants[i].ProductID, d.Variants[i].ProductName = d.Product.ID, d.Product.Name
+			for j := range d.Variants[i].Releases {
+				d.Variants[i].Releases[j].ReleaseURL = releasePageURL(res.Server, d.Product, d.Variants[i].Releases[j].ID)
+			}
 		}
 		items = d.Variants
 	} else if items, err = c.ListVariants(ctx); err != nil {
@@ -172,7 +175,7 @@ func (a *App) runVariantStats(ctx context.Context, args []string) error {
 	if len(pos) != 1 {
 		return &UsageError{Code: "INVALID_ARGS", Message: "usage: aota variant stats <variant-id>"}
 	}
-	c, _, err := a.newClient(true)
+	c, res, err := a.newClient(true)
 	if err != nil {
 		return err
 	}
@@ -180,14 +183,21 @@ func (a *App) runVariantStats(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	stats.PageURL = productPageURL(res.Server, stats.Product)
+	for i := range stats.Releases {
+		stats.Releases[i].ReleaseURL = releasePageURL(res.Server, stats.Product, stats.Releases[i].ID)
+	}
 	if a.Global.JSON {
 		a.writeJSON(stats)
 		return nil
 	}
 	fmt.Fprintf(a.Stdout, "%s / %s (%s %s)\n", stats.Product.Name, stats.Variant.DisplayName, stats.Variant.Platform, stats.Variant.Arch)
+	if stats.PageURL != "" {
+		fmt.Fprintf(a.Stdout, "Page URL: %s\n", stats.PageURL)
+	}
 	rows := make([][]any, 0, len(stats.Releases))
 	for _, r := range stats.Releases {
-		rows = append(rows, []any{r.ID, valueOrDash(r.Version), r.Build, valueOrDash(r.Channel), r.DownloadCount, r.CreatedAt.Format("2006-01-02 15:04")})
+		rows = append(rows, []any{r.ID, valueOrDash(r.Version), r.Build, valueOrDash(r.Channel), r.DownloadCount, r.CreatedAt.Format("2006-01-02 15:04"), valueOrDash(r.ReleaseURL)})
 	}
-	return a.emitTable(nil, "No releases found.", "RELEASE ID\tVERSION\tBUILD\tCHANNEL\tDOWNLOADS\tCREATED", rows, "%s\t%s\t%d\t%s\t%d\t%s")
+	return a.emitTable(nil, "No releases found.", "RELEASE ID\tVERSION\tBUILD\tCHANNEL\tDOWNLOADS\tCREATED\tRELEASE URL", rows, "%s\t%s\t%d\t%s\t%d\t%s\t%s")
 }

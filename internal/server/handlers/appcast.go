@@ -112,17 +112,21 @@ type appcastChannel struct {
 	Items       []appcastItem `xml:"item"`
 }
 
+type appcastDescription struct {
+	HTML string `xml:",cdata"`
+}
+
 type appcastItem struct {
-	Title                string           `xml:"title"`
-	Link                 string           `xml:"link"`
-	Description          string           `xml:"description,omitempty"`
-	PubDate              string           `xml:"pubDate"`
-	Version              string           `xml:"sparkle:version"`
-	ShortVersion         string           `xml:"sparkle:shortVersionString,omitempty"`
-	MinimumSystemVersion string           `xml:"sparkle:minimumSystemVersion,omitempty"`
-	Channel              string           `xml:"sparkle:channel,omitempty"`
-	HardwareRequirements string           `xml:"sparkle:hardwareRequirements,omitempty"`
-	Enclosure            appcastEnclosure `xml:"enclosure"`
+	Title                string              `xml:"title"`
+	Link                 string              `xml:"link"`
+	Description          *appcastDescription `xml:"description,omitempty"`
+	PubDate              string              `xml:"pubDate"`
+	Version              string              `xml:"sparkle:version"`
+	ShortVersion         string              `xml:"sparkle:shortVersionString,omitempty"`
+	MinimumSystemVersion string              `xml:"sparkle:minimumSystemVersion,omitempty"`
+	Channel              string              `xml:"sparkle:channel,omitempty"`
+	HardwareRequirements string              `xml:"sparkle:hardwareRequirements,omitempty"`
+	Enclosure            appcastEnclosure    `xml:"enclosure"`
 }
 
 type appcastEnclosure struct {
@@ -159,6 +163,258 @@ func appcastLimit(raw string) (int, error) {
 		return 0, fmt.Errorf("limit must be an integer from 1 to 100")
 	}
 	return n, nil
+}
+
+var appcastHTMLReplacer = strings.NewReplacer(
+	"&", "&amp;",
+	"<", "&lt;",
+	">", "&gt;",
+	`"`, "&quot;",
+	"'", "&#39;",
+)
+
+func stripInvalidXMLChars(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if (r < 0x20 && r != '\t' && r != '\n' && r != '\r') || r == 0xFFFE || r == 0xFFFF {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func escapeAppcastHTML(s string) string {
+	return appcastHTMLReplacer.Replace(s)
+}
+
+func parseAppcastHeading(line string) (int, string, bool) {
+	n := 0
+	for n < len(line) && line[n] == '#' {
+		n++
+	}
+	if n < 1 || n > 6 || n >= len(line) || (line[n] != ' ' && line[n] != '\t') {
+		return 0, "", false
+	}
+	content := strings.TrimSpace(line[n:])
+	if content == "" {
+		return 0, "", false
+	}
+	return n, content, true
+}
+
+func parseAppcastBullet(line string) (string, bool) {
+	if strings.HasPrefix(line, "-") || strings.HasPrefix(line, "*") {
+		if len(line) > 1 && (line[1] == ' ' || line[1] == '\t') {
+			if content := strings.TrimSpace(line[1:]); content != "" {
+				return content, true
+			}
+		}
+		return "", false
+	}
+	if strings.HasPrefix(line, "•") {
+		if content := strings.TrimSpace(strings.TrimPrefix(line, "•")); content != "" {
+			return content, true
+		}
+		return "", false
+	}
+	return "", false
+}
+
+func parseAppcastOrderedItem(line string) (string, bool) {
+	i := 0
+	for i < len(line) && line[i] >= '0' && line[i] <= '9' {
+		i++
+	}
+	if i == 0 || i > 9 || i+1 >= len(line) || line[i] != '.' || (line[i+1] != ' ' && line[i+1] != '\t') {
+		return "", false
+	}
+	content := strings.TrimSpace(line[i+1:])
+	if content == "" {
+		return "", false
+	}
+	return content, true
+}
+
+func formatAppcastCodeOnly(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] == '`' {
+			rel := strings.IndexByte(s[i+1:], '`')
+			if rel == 0 {
+				b.WriteString("``")
+				i += 2
+				continue
+			}
+			if rel > 0 {
+				end := i + 1 + rel
+				b.WriteString("<code>")
+				b.WriteString(s[i+1 : end])
+				b.WriteString("</code>")
+				i = end + 1
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
+}
+
+func formatAppcastInline(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] == '`' {
+			rel := strings.IndexByte(s[i+1:], '`')
+			if rel == 0 {
+				b.WriteString("``")
+				i += 2
+				continue
+			}
+			if rel > 0 {
+				end := i + 1 + rel
+				b.WriteString("<code>")
+				b.WriteString(s[i+1 : end])
+				b.WriteString("</code>")
+				i = end + 1
+				continue
+			}
+		}
+		if i+1 < len(s) && s[i] == '*' && s[i+1] == '*' {
+			k := i + 2
+			closeIdx := -1
+			for k < len(s) {
+				if s[k] == '`' {
+					rel := strings.IndexByte(s[k+1:], '`')
+					if rel == 0 {
+						k += 2
+						continue
+					}
+					if rel > 0 {
+						k = k + 1 + rel + 1
+						continue
+					}
+				}
+				if k+1 < len(s) && s[k] == '*' && s[k+1] == '*' {
+					closeIdx = k
+					break
+				}
+				k++
+			}
+			if closeIdx >= i+2 {
+				if strings.TrimSpace(s[i+2:closeIdx]) != "" {
+					b.WriteString("<strong>")
+					b.WriteString(formatAppcastCodeOnly(s[i+2 : closeIdx]))
+					b.WriteString("</strong>")
+				} else {
+					b.WriteString(s[i : closeIdx+2])
+				}
+				i = closeIdx + 2
+				continue
+			}
+			b.WriteString("**")
+			i += 2
+			continue
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
+}
+
+// renderAppcastChangelogHTML converts a plain-text or lightweight Markdown
+// release changelog into XSS-safe HTML suitable for Sparkle <description> CDATA.
+// Stored changelogs remain untouched for web pages; empty/whitespace-only input returns "".
+func renderAppcastChangelogHTML(raw string) string {
+	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+	normalized = stripInvalidXMLChars(normalized)
+	if strings.TrimSpace(normalized) == "" {
+		return ""
+	}
+
+	escaped := escapeAppcastHTML(normalized)
+	lines := strings.Split(escaped, "\n")
+
+	var blocks []string
+	var paraLines []string
+	var listItems []string
+	listTag := ""
+
+	flushPara := func() {
+		if len(paraLines) == 0 {
+			return
+		}
+		blocks = append(blocks, "<p>"+strings.Join(paraLines, "<br/>")+"</p>")
+		paraLines = nil
+	}
+	flushList := func() {
+		if len(listItems) == 0 {
+			listTag = ""
+			return
+		}
+		var sb strings.Builder
+		sb.WriteString("<")
+		sb.WriteString(listTag)
+		sb.WriteString(">")
+		for _, item := range listItems {
+			sb.WriteString("<li>")
+			sb.WriteString(item)
+			sb.WriteString("</li>")
+		}
+		sb.WriteString("</")
+		sb.WriteString(listTag)
+		sb.WriteString(">")
+		blocks = append(blocks, sb.String())
+		listItems = nil
+		listTag = ""
+	}
+
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			flushPara()
+			flushList()
+			continue
+		}
+		if level, content, ok := parseAppcastHeading(trimmed); ok {
+			flushPara()
+			flushList()
+			tag := "h4"
+			if level <= 2 {
+				tag = "h3"
+			}
+			blocks = append(blocks, "<"+tag+">"+formatAppcastInline(content)+"</"+tag+">")
+			continue
+		}
+		if content, ok := parseAppcastBullet(trimmed); ok {
+			flushPara()
+			if listTag != "" && listTag != "ul" {
+				flushList()
+			}
+			listTag = "ul"
+			listItems = append(listItems, formatAppcastInline(content))
+			continue
+		}
+		if content, ok := parseAppcastOrderedItem(trimmed); ok {
+			flushPara()
+			if listTag != "" && listTag != "ol" {
+				flushList()
+			}
+			listTag = "ol"
+			listItems = append(listItems, formatAppcastInline(content))
+			continue
+		}
+		flushList()
+		paraLines = append(paraLines, formatAppcastInline(trimmed))
+	}
+	flushPara()
+	flushList()
+
+	return strings.Join(blocks, "\n")
 }
 
 type cachedAppcast struct {
@@ -268,7 +524,6 @@ func SparkleAppcast(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 				item := appcastItem{
 					Title:                release.Version,
 					Link:                 domains.Primary + "/products/" + productKey + "?r=" + release.ID + "&variant=" + variant.ID,
-					Description:          release.Changelog,
 					PubDate:              release.CreatedAt.UTC().Format(http.TimeFormat),
 					Version:              machineVersion,
 					ShortVersion:         version,
@@ -278,6 +533,9 @@ func SparkleAppcast(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 						URL: downloadURL, Length: release.SizeBytes, Type: release.MimeType,
 						EdSignature: release.SparkleEdSignature, Version: machineVersion, ShortVersion: version,
 					},
+				}
+				if descHTML := renderAppcastChangelogHTML(release.Changelog); descHTML != "" {
+					item.Description = &appcastDescription{HTML: descHTML}
 				}
 				if strings.EqualFold(release.FileExt, ".pkg") || strings.EqualFold(variant.InstallerType, "pkg") {
 					item.Enclosure.InstallationType = "package"

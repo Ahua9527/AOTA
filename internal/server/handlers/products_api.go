@@ -840,15 +840,14 @@ func findProductForKey(db *gorm.DB, key string) (store.Product, error) {
 	return p, nil
 }
 
-// releaseActions builds a release's links. A non-empty grant is appended to
-// the download and manifest URLs, which iOS fetches without cookies.
-func releaseActions(productKey, platform string, domains publicDomains, releaseID, grant string) releaseActionLinks {
-	a := releaseActionLinks{Download: withGrantParam(domains.DownloadBase+"/d/"+releaseID, grant), ReleasePage: domains.Primary + "/products/" + productKey + "?r=" + releaseID}
-	if strings.EqualFold(platform, "ios") {
-		a.IOSManifest = withGrantParam(domains.Primary+"/ios/"+releaseID+"/manifest.plist", grant)
-		a.IOSInstall = "itms-services://?action=download-manifest&url=" + url.QueryEscape(a.IOSManifest)
-	}
-	return a
+// productPageURL builds the public install page URL for a product.
+func productPageURL(domains publicDomains, p store.Product) string {
+	return domains.Primary + "/products/" + productPathKey(p)
+}
+
+// releasePageURL builds the install page URL pinned to a specific release.
+func releasePageURL(domains publicDomains, p store.Product, releaseID string) string {
+	return productPageURL(domains, p) + "?r=" + releaseID
 }
 
 const defaultPrimaryDomain = "http://localhost:8000"
