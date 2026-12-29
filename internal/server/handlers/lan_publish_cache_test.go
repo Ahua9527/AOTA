@@ -1,9 +1,14 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -182,7 +187,8 @@ func TestLANPublishCachePassesOnRequest(t *testing.T) {
 	// A server without receipts gets no request and the package is not checked.
 	f.reset()
 	f.receipts = false
-	if rr := cacheUpload(t, h, "/upload", keyed(map[string]string{"source_sha256": receiptSHA([]byte("other"))}), receiptPackage); rr.Code != http.StatusCreated {
+	hNoReceipts := LANPublishHandler(t.TempDir(), origin.URL, []byte("key"), make(chan struct{}, 1), http.NotFoundHandler())
+	if rr := cacheUpload(t, hNoReceipts, "/upload", keyed(map[string]string{"source_sha256": receiptSHA([]byte("other"))}), receiptPackage); rr.Code != http.StatusCreated {
 		t.Fatalf("upload to a server without receipts: %d %s", rr.Code, rr.Body)
 	}
 	_, inPrepare := f.request("/admin/api/lan-publish/prepare")
@@ -408,4 +414,238 @@ func hasPending(t *testing.T, dir, id, sha string) bool {
 		t.Fatal(err)
 	}
 	return len(pending) == 1 && pending[0].ReleaseID == id && pending[0].SHA256 == sha
+}
+
+// Single-pass multipart streaming works regardless of part order (including
+// app_file before form fields), writes zero spool files to TMPDIR, and cleans
+// up temp workspaces on validation errors.
+func TestLANPublishCacheStreamsSinglePassAnyFieldOrder(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	emptyTmp := t.TempDir()
+	t.Setenv("TMPDIR", emptyTmp)
+
+	f := &fakeLANOrigin{receipts: true}
+	f.reset()
+	origin := f.start(t)
+	dir := t.TempDir()
+	h := LANPublishHandler(dir, origin.URL, []byte("key"), make(chan struct{}, 2), http.NotFoundHandler())
+
+	payload := bytes.Repeat([]byte("single-pass-stream-data-"), 4096) // ~96KB
+	sha := receiptSHA(payload)
+
+	// Put app_file FIRST, before variant_id / request_key / source_sha256 / version.
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	fw, err := mw.CreateFormFile("app_file", "release.tar.gz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fw.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	for _, kv := range [][2]string{
+		{"variant_id", "var_linux"},
+		{"version", "2.1.0"},
+		{"version", "ignored-duplicate"},
+		{"build", "42"},
+		{"channel", "stable"},
+		{"request_key", "stream-order-1"},
+		{"source_sha256", sha},
+	} {
+		if err := mw.WriteField(kv[0], kv[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/upload", &body)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("X-Auth-Token", "token")
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("file-first upload failed: %d %s", rr.Code, rr.Body)
+	}
+	if gotReq, ok := f.request("/admin/api/lan-publish/commit"); !ok || gotReq["version"] != "2.1.0" || gotReq["build"] != float64(42) || gotReq["source_sha256"] != sha {
+		t.Fatalf("unexpected commit request: %v", gotReq)
+	}
+	if commitBody := f.bodies["/admin/api/lan-publish/commit"]; commitBody["sha256"] != sha || commitBody["size"] != float64(len(payload)) {
+		t.Fatalf("unexpected commit sha/size: %v", commitBody)
+	}
+	if stored, err := os.ReadFile(filepath.Join(dir, sha)); err != nil || !bytes.Equal(stored, payload) {
+		t.Fatalf("cached artifact mismatch: err=%v len=%d", err, len(stored))
+	}
+	if tmpEntries, err := os.ReadDir(emptyTmp); err != nil || len(tmpEntries) != 0 {
+		t.Fatalf("TMPDIR should remain unused, got entries=%v err=%v", tmpEntries, err)
+	}
+
+	// Verify cleanup on source_sha256 mismatch leaves no .publish-* dirs.
+	badRR := cacheUpload(t, h, "/upload", map[string]string{
+		"variant_id":    "var_linux",
+		"request_key":   "stream-bad-1",
+		"source_sha256": receiptSHA([]byte("mismatch")),
+	}, payload)
+	if badRR.Code != http.StatusBadRequest || errorCode(t, badRR) != "SOURCE_SHA256_MISMATCH" {
+		t.Fatalf("mismatch upload: %d %s", badRR.Code, badRR.Body)
+	}
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".publish-") {
+			t.Fatalf("leftover temp dir %s after mismatch", e.Name())
+		}
+	}
+}
+
+func TestLANPublishCacheUploadConfigCachingAndExpiry(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	origNow := lanPublishNow
+	origTTL := lanPublishUploadConfigTTL
+	cur := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	lanPublishNow = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return cur
+	}
+	lanPublishUploadConfigTTL = 5 * time.Minute
+	t.Cleanup(func() {
+		lanPublishNow = origNow
+		lanPublishUploadConfigTTL = origTTL
+	})
+
+	f := &fakeLANOrigin{receipts: true}
+	f.reset()
+	origin := f.start(t)
+	h := LANPublishHandler(t.TempDir(), origin.URL, []byte("key"), make(chan struct{}, 4), http.NotFoundHandler())
+
+	sha := receiptSHA(receiptPackage)
+	fields := func(key string) map[string]string {
+		return map[string]string{"variant_id": "var_linux", "request_key": key, "source_sha256": sha}
+	}
+	countConfigCalls := func() int {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		n := 0
+		for _, p := range f.paths {
+			if p == "/admin/api/upload-config" {
+				n++
+			}
+		}
+		return n
+	}
+
+	// First keyed upload fetches /admin/api/upload-config once.
+	if rr := cacheUpload(t, h, "/upload", fields("k1"), receiptPackage); rr.Code != http.StatusCreated {
+		t.Fatalf("upload 1: %d %s", rr.Code, rr.Body)
+	}
+	if n := countConfigCalls(); n != 1 {
+		t.Fatalf("config calls after upload 1 = %d, want 1", n)
+	}
+
+	// Subsequent keyed uploads within 5 minutes use the cached flag (0 origin calls).
+	mu.Lock()
+	cur = cur.Add(4 * time.Minute)
+	mu.Unlock()
+	if rr := cacheUpload(t, h, "/upload", fields("k2"), receiptPackage); rr.Code != http.StatusCreated {
+		t.Fatalf("upload 2: %d %s", rr.Code, rr.Body)
+	}
+	if n := countConfigCalls(); n != 1 {
+		t.Fatalf("config calls after cached upload 2 = %d, want 1", n)
+	}
+
+	// After 5-minute TTL expires, the cache refreshes and picks up updated config.
+	f.mu.Lock()
+	f.receipts = false
+	f.mu.Unlock()
+	mu.Lock()
+	cur = cur.Add(2 * time.Minute)
+	mu.Unlock()
+	badFields := map[string]string{"variant_id": "var_linux", "request_key": "k3", "source_sha256": receiptSHA([]byte("other"))}
+	if rr := cacheUpload(t, h, "/upload", badFields, receiptPackage); rr.Code != http.StatusCreated {
+		t.Fatalf("upload 3 after TTL expiry: %d %s", rr.Code, rr.Body)
+	}
+	if n := countConfigCalls(); n != 2 {
+		t.Fatalf("config calls after TTL expiry = %d, want 2", n)
+	}
+}
+
+func TestAfterBenchmarksLANPublish(t *testing.T) {
+	if os.Getenv("RUN_10WH_BENCH") != "1" {
+		t.Skip("set RUN_10WH_BENCH=1 to run")
+	}
+	gin.SetMode(gin.TestMode)
+
+	const size = 100 << 20 // 100MB
+	payload := make([]byte, size)
+	_, _ = rand.Read(payload)
+	sum := sha256.Sum256(payload)
+	sha := hex.EncodeToString(sum[:])
+
+	emptyTmp := t.TempDir()
+	t.Setenv("TMPDIR", emptyTmp)
+
+	product := store.Product{ID: "prd_linux", Slug: "linux"}
+	variant := store.Variant{ID: "var_linux", ProductID: product.ID, Platform: "linux"}
+	var uploadConfigCalls atomic.Int64
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(30 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/admin/api/upload-config":
+			uploadConfigCalls.Add(1)
+			_, _ = io.WriteString(w, `{"ok":true,"data":{"storage_type":"s3","upload_receipts":true}}`)
+		case "/admin/api/lan-publish/prepare":
+			_ = json.NewEncoder(w).Encode(gin.H{"ok": true, "data": lanPublishPrepared{Target: uploadTarget{Product: product, Variant: variant}}})
+		case "/admin/api/lan-publish/commit":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = io.WriteString(w, `{"ok":true,"data":{"release":{"id":"rel_bench","lan_only":true}}}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer origin.Close()
+
+	dir := t.TempDir()
+	cacheSrv := httptest.NewServer(LANPublishHandler(dir, origin.URL, []byte("key"), make(chan struct{}, 4), http.NotFoundHandler()))
+	defer cacheSrv.Close()
+
+	sendUpload := func(reqKey string) time.Duration {
+		pr, pw := io.Pipe()
+		mw := multipart.NewWriter(pw)
+		go func() {
+			_ = mw.WriteField("variant_id", "var_linux")
+			_ = mw.WriteField("version", "1.0.0")
+			_ = mw.WriteField("request_key", reqKey)
+			_ = mw.WriteField("source_sha256", sha)
+			fw, err := mw.CreateFormFile("app_file", "big.tar.gz")
+			if err == nil {
+				_, _ = io.Copy(fw, bytes.NewReader(payload))
+			}
+			_ = mw.Close()
+			_ = pw.Close()
+		}()
+		req, _ := http.NewRequest(http.MethodPost, cacheSrv.URL+"/upload", pr)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		req.Header.Set("X-Auth-Token", "token")
+		t0 := time.Now()
+		resp, err := http.DefaultClient.Do(req)
+		dur := time.Since(t0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("upload failed: %d %s", resp.StatusCode, body)
+		}
+		return dur
+	}
+
+	d1 := sendUpload("req-1")
+	c1 := uploadConfigCalls.Load()
+	d2 := sendUpload("req-2")
+	c2 := uploadConfigCalls.Load() - c1
+	tmpEntries, _ := os.ReadDir(emptyTmp)
+	t.Logf("BENCH LANPublish_100MB: run1=%v (upload_config_calls=%d) run2=%v (upload_config_calls=%d) tmp_files=%d", d1, c1, d2, c2, len(tmpEntries))
 }

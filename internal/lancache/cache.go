@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"time"
 )
 
@@ -66,14 +67,33 @@ func Handler(dir, origin string, key []byte) http.Handler {
 	return mux
 }
 
-func RunSync(ctx context.Context, dir, origin string, key []byte, keep int) {
-	// No overall timeout: large builds on slow links must be able to finish.
-	// The feed request has its own deadline and file downloads stop when stalled.
-	client := &http.Client{
+// syncWorkers bounds concurrent S3 file downloads during a sync cycle.
+var syncWorkers = 6
+
+// syncTimeBudget caps how long a single sync cycle spends downloading missing
+// S3 releases, staying well below the 1-hour presigned URL TTL so stale URLs
+// do not cascade-fail and cache eviction still runs on schedule.
+var syncTimeBudget = 35 * time.Minute
+
+func newSyncHTTPClient() *http.Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.MaxIdleConns = 16
+	tr.MaxIdleConnsPerHost = 8
+	tr.IdleConnTimeout = 90 * time.Second
+	tr.ResponseHeaderTimeout = 60 * time.Second
+	return &http.Client{
+		Transport: tr,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
+}
+
+func RunSync(ctx context.Context, dir, origin string, key []byte, keep int) {
+	// No overall timeout: large builds on slow links must be able to finish.
+	// The feed request has its own deadline, each sync cycle enforces a
+	// download time budget, and individual file downloads stop when stalled.
+	client := newSyncHTTPClient()
 	for {
 		if err := syncFiles(ctx, client, dir, origin, key, keep); err != nil {
 			log.Printf("[lan-cache] %v", err)
@@ -126,7 +146,13 @@ func syncFiles(ctx context.Context, client *http.Client, dir, origin string, key
 	if _, err := queueLANOnly(ctx, client, dir, origin, key); err != nil && !errors.Is(err, errNoLANOnlyList) {
 		log.Printf("[lan-cache] list LAN-only releases: %v", err)
 	}
+	missing := make([]File, 0, len(files))
+	seen := make(map[string]bool, len(files))
 	for _, file := range files {
+		if seen[file.SHA256] {
+			continue
+		}
+		seen[file.SHA256] = true
 		dst := filepath.Join(dir, file.SHA256)
 		if info, err := os.Stat(dst); err == nil && info.Mode().IsRegular() && info.Size() == file.Size {
 			continue
@@ -135,9 +161,48 @@ func syncFiles(ctx context.Context, client *http.Client, dir, origin string, key
 			log.Printf("[lan-cache] LAN-only file %s is missing from the cache", file.SHA256)
 			continue
 		}
-		if err := syncFile(ctx, client, dir, dst, file); err != nil {
-			log.Printf("[lan-cache] sync %s: %v", file.SHA256, err)
+		missing = append(missing, file)
+	}
+	if len(missing) > 0 {
+		budget := syncTimeBudget
+		dlCtx := ctx
+		var cancelBudget context.CancelFunc
+		if budget > 0 {
+			dlCtx, cancelBudget = context.WithTimeout(ctx, budget)
+		} else {
+			dlCtx, cancelBudget = context.WithCancel(ctx)
 		}
+		workers := max(syncWorkers, 1)
+		if workers > len(missing) {
+			workers = len(missing)
+		}
+		jobs := make(chan File, len(missing))
+		for _, file := range missing {
+			jobs <- file
+		}
+		close(jobs)
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for file := range jobs {
+					if dlCtx.Err() != nil {
+						return
+					}
+					dst := filepath.Join(dir, file.SHA256)
+					if err := syncFile(dlCtx, client, dir, dst, file); err != nil {
+						if dlCtx.Err() != nil && ctx.Err() == nil {
+							log.Printf("[lan-cache] sync %s: download time budget reached; resuming next cycle", file.SHA256)
+							return
+						}
+						log.Printf("[lan-cache] sync %s: %v", file.SHA256, err)
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		cancelBudget()
 	}
 	// The files to keep are read after the downloads, as releases may have been
 	// published here meanwhile. LAN-only releases beyond the list above still
@@ -167,34 +232,38 @@ func syncFiles(ctx context.Context, client *http.Client, dir, origin string, key
 			if info, err := entry.Info(); err != nil || time.Since(info.ModTime()) < time.Hour {
 				continue
 			}
-			if err := os.Remove(filepath.Join(dir, entry.Name())); err != nil {
+			fullPath := filepath.Join(dir, entry.Name())
+			if err := os.Remove(fullPath); err != nil {
 				return err
 			}
+			forgetFileHash(fullPath)
 		}
 	}
 	return nil
 }
 
 // stallTimeout cancels a file download that receives no data for this long.
-const stallTimeout = time.Minute
+var stallTimeout = time.Minute
 
 type stallReader struct {
-	r     io.Reader
-	timer *time.Timer
+	r       io.Reader
+	timer   *time.Timer
+	timeout time.Duration
 }
 
 func (s stallReader) Read(p []byte) (int, error) {
 	n, err := s.r.Read(p)
 	if n > 0 {
-		s.timer.Reset(stallTimeout)
+		s.timer.Reset(s.timeout)
 	}
 	return n, err
 }
 
 func syncFile(ctx context.Context, client *http.Client, dir, dst string, file File) error {
+	timeout := stallTimeout
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	stall := time.AfterFunc(stallTimeout, cancel)
+	stall := time.AfterFunc(timeout, cancel)
 	defer stall.Stop()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, file.URL, nil)
 	if err != nil {
@@ -214,11 +283,20 @@ func syncFile(ctx context.Context, client *http.Client, dir, dst string, file Fi
 	}
 	defer os.Remove(tmp.Name())
 	hash := sha256.New()
-	written, err := io.Copy(io.MultiWriter(tmp, hash), io.LimitReader(stallReader{resp.Body, stall}, file.Size))
-	_, endErr := io.CopyN(io.Discard, resp.Body, 1)
+	sr := stallReader{r: resp.Body, timer: stall, timeout: timeout}
+	buf := make([]byte, 128<<10)
+	written, err := io.CopyBuffer(io.MultiWriter(tmp, hash), io.LimitReader(sr, file.Size), buf)
+	var endErr error
+	if err == nil {
+		_, endErr = io.CopyN(io.Discard, sr, 1)
+	}
 	closeErr := tmp.Close()
 	if err != nil || closeErr != nil || !errors.Is(endErr, io.EOF) || written != file.Size || hex.EncodeToString(hash.Sum(nil)) != file.SHA256 {
 		return errors.New("could not verify the downloaded file size and SHA-256")
 	}
-	return os.Rename(tmp.Name(), dst)
+	if err := os.Rename(tmp.Name(), dst); err != nil {
+		return err
+	}
+	forgetFileHash(dst)
+	return nil
 }
