@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -27,6 +28,11 @@ import (
 
 // iosResignMu runs one background re-signing at a time.
 var iosResignMu sync.Mutex
+
+// iosResignDoneGen increments whenever a re-signing finishes successfully so a
+// queued resignForNewDevices goroutine only re-queries when a concurrent resign
+// completed while it waited for iosResignMu.
+var iosResignDoneGen atomic.Uint64
 
 // resignNotify tracks newly registered iOS devices waiting for a queued
 // auto-resign of a release to complete so the product group can be notified,
@@ -102,51 +108,81 @@ func releasesMissingDevices(db *gorm.DB, udids []string) ([]store.Release, error
 	if err != nil {
 		return nil, err
 	}
-	var variantIDs []string
+	type candidateRow struct {
+		store.Release
+		ProvisionedDevices string `gorm:"column:provisioned_devices"`
+	}
+	var query string
 	if teamReady {
-		if err := db.Model(&store.Variant{}).
-			Joins("LEFT JOIN signing_policies ON signing_policies.variant_id = variants.id").
-			Where("variants.platform = ? AND (signing_policies.variant_id IS NULL OR NOT signing_policies.disabled)", "ios").
-			Pluck("variants.id", &variantIDs).Error; err != nil {
-			return nil, err
-		}
+		query = `
+			WITH latest_ids AS (
+				SELECT r.id,
+				       ROW_NUMBER() OVER (PARTITION BY r.variant_id ORDER BY r.created_at DESC, r.id DESC) AS rn
+				FROM releases r
+				JOIN variants v ON v.id = r.variant_id
+				LEFT JOIN signing_policies sp ON sp.variant_id = v.id
+				WHERE v.platform = ? AND (sp.variant_id IS NULL OR NOT sp.disabled)
+			)
+			SELECT r.*,
+			       COALESCE(pp.provisioned_devices, '') AS provisioned_devices
+			FROM latest_ids l
+			JOIN releases r ON r.id = l.id
+			LEFT JOIN provisioning_profiles pp ON pp.release_id = r.id
+			WHERE l.rn = 1 AND COALESCE(pp.provisions_all_devices, 0) = 0`
 	} else {
-		if err := db.Model(&store.SigningPolicy{}).
-			Joins("JOIN variants ON variants.id = signing_policies.variant_id").
-			Where("variants.platform = ? AND NOT signing_policies.disabled", "ios").
-			Pluck("signing_policies.variant_id", &variantIDs).Error; err != nil {
-			return nil, err
-		}
+		query = `
+			WITH latest_ids AS (
+				SELECT r.id,
+				       ROW_NUMBER() OVER (PARTITION BY r.variant_id ORDER BY r.created_at DESC, r.id DESC) AS rn
+				FROM releases r
+				JOIN variants v ON v.id = r.variant_id
+				JOIN signing_policies sp ON sp.variant_id = v.id
+				WHERE v.platform = ? AND NOT sp.disabled
+			)
+			SELECT r.*,
+			       COALESCE(pp.provisioned_devices, '') AS provisioned_devices
+			FROM latest_ids l
+			JOIN releases r ON r.id = l.id
+			LEFT JOIN provisioning_profiles pp ON pp.release_id = r.id
+			WHERE l.rn = 1 AND COALESCE(pp.provisions_all_devices, 0) = 0`
+	}
+	var rows []candidateRow
+	if err := db.Raw(query, "ios").Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	lowerUDIDs := make([]string, len(udids))
+	for i, u := range udids {
+		lowerUDIDs[i] = strings.ToLower(u)
 	}
 	var out []store.Release
-	for _, vid := range variantIDs {
-		var rel store.Release
-		if err := db.Where("variant_id = ?", vid).Order("created_at DESC").Limit(1).Find(&rel).Error; err != nil {
-			return nil, err
-		}
-		if rel.ID == "" {
-			continue
-		}
-		var p store.ProvisioningProfile
-		if err := db.Where("release_id = ?", rel.ID).Limit(1).Find(&p).Error; err != nil {
-			return nil, err
-		}
-		if !p.ProvisionsAllDevices && !listsUDIDs(p.ProvisionedDevices, udids) {
-			out = append(out, rel)
+	for _, row := range rows {
+		if !listsLowerUDIDs(row.ProvisionedDevices, lowerUDIDs) {
+			out = append(out, row.Release)
 		}
 	}
 	return out, nil
 }
 
 func listsUDIDs(provisioned string, udids []string) bool {
+	lowerUDIDs := make([]string, len(udids))
+	for i, u := range udids {
+		lowerUDIDs[i] = strings.ToLower(u)
+	}
+	return listsLowerUDIDs(provisioned, lowerUDIDs)
+}
+
+func listsLowerUDIDs(provisioned string, lowerUDIDs []string) bool {
+	if len(lowerUDIDs) == 0 {
+		return true
+	}
 	var listed []string
 	_ = json.Unmarshal([]byte(provisioned), &listed)
 	set := make(map[string]bool, len(listed))
 	for _, u := range listed {
 		set[strings.ToLower(u)] = true
 	}
-	for _, u := range udids {
-		if !set[strings.ToLower(u)] {
+	for _, u := range lowerUDIDs {
+		if !set[u] {
 			return false
 		}
 	}
@@ -172,6 +208,7 @@ func resignForNewDevices(db *gorm.DB, cfg *config.Config, devices []store.IOSDev
 	if len(udids) == 0 {
 		return 0
 	}
+	genBefore := iosResignDoneGen.Load()
 	rels, err := releasesMissingDevices(db, udids)
 	if err != nil {
 		log.Printf("[resign] find releases: %v", err)
@@ -210,11 +247,16 @@ func resignForNewDevices(db *gorm.DB, cfg *config.Config, devices []store.IOSDev
 	go func() {
 		iosResignMu.Lock()
 		defer iosResignMu.Unlock()
-		// Look again: a re-signing that waited for the lock may already cover these devices.
-		rels, err := releasesMissingDevices(db, udids)
-		if err != nil {
-			log.Printf("[resign] find releases: %v", err)
-			return
+		rels := origRels
+		if iosResignDoneGen.Load() != genBefore {
+			// Another re-signing finished while we waited for the lock; refresh so
+			// already-covered releases are skipped and notified instead of re-signed.
+			var err error
+			rels, err = releasesMissingDevices(db, udids)
+			if err != nil {
+				log.Printf("[resign] find releases: %v", err)
+				return
+			}
 		}
 		stillMissing := make(map[string]bool, len(rels))
 		for _, rel := range rels {
@@ -406,10 +448,16 @@ func recordResign(db *gorm.DB, cfg *config.Config, rel store.Release, err error)
 		ev.Extra = encodeExtraJSON(extraMap)
 	}
 	_ = db.Create(&ev).Error
+	if err == nil {
+		iosResignDoneGen.Add(1)
+	}
 	if err == nil && len(devs) > 0 {
 		if cfg != nil && cfg.Server.Serverless {
 			notifyDevicesReadyAfterResign(db, cfg, rel, devs)
 		} else {
+			// Ensure GORM read-cache callbacks are registered on the caller
+			// goroutine before spawning the async webhook goroutine.
+			_ = cacheFor(db)
 			go notifyDevicesReadyAfterResign(db, cfg, rel, devs)
 		}
 	}
@@ -528,7 +576,7 @@ func saveResignedRelease(db *gorm.DB, rel store.Release, updates map[string]any,
 		dc.writeMu.Lock()
 		defer dc.writeMu.Unlock()
 	}
-	return db.Transaction(func(tx *gorm.DB) error {
+	err := db.Transaction(func(tx *gorm.DB) error {
 		// lan_only too: a LAN-only build made public meanwhile has the old file in S3.
 		res := tx.Model(&store.Release{}).Where("id = ? AND sha256 = ? AND storage_path = ? AND lan_only = ?", rel.ID, rel.SHA256, rel.StoragePath, rel.LANOnly).Updates(updates)
 		if res.Error != nil {
@@ -548,4 +596,8 @@ func saveResignedRelease(db *gorm.DB, rel store.Release, updates map[string]any,
 		// Inside the transaction, so a failed swap leaves the record as it was.
 		return swap()
 	})
+	if err == nil {
+		iosResignDoneGen.Add(1)
+	}
+	return err
 }

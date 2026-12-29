@@ -98,6 +98,7 @@ func main() {
 	}
 	handlers.ConfigureDBReadCache(db, cfg.ReadCacheTTL())
 
+	configureGinMode()
 	g := gin.New()
 	g.Use(gin.LoggerWithConfig(gin.LoggerConfig{SkipQueryString: true}), gin.Recovery())
 	if cfg.Server.LANCache.Origin != "" || cfg.Server.Serverless || len(cfg.Server.LANCache.TrustedProxies) > 0 {
@@ -105,10 +106,11 @@ func main() {
 			log.Fatalf("configure trusted proxies: %v", err)
 		}
 	}
-	g.StaticFS("/static/front", http.FS(web.Front()))
-	g.StaticFS("/static/admin", http.FS(web.Admin()))
+	mountStaticAssets(g)
 	server.RegisterRoutes(g, db, cfg)
+	var flushTelemetry func(context.Context) error
 	if !cfg.Server.Serverless {
+		flushTelemetry = handlers.ConfigureAsyncTelemetry(db, cfg)
 		go handlers.RunWebhookNotifier(db, cfg)
 		go handlers.RunBackupScheduler(db)
 		go handlers.RunDirectUploads(db, cfg)
@@ -123,18 +125,43 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
 		if err := srv.Shutdown(shutdownCtx); err != nil {
 			log.Printf("graceful shutdown error: %v", err)
 		}
+		if flushTelemetry != nil {
+			flushCtx, flushCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer flushCancel()
+			if err := flushTelemetry(flushCtx); err != nil {
+				log.Printf("telemetry shutdown flush error: %v", err)
+			}
+		}
 	}()
 	log.Printf("aota-server %s (%s) listening on :%s (db=%s serverless=%v)", version, commit, cfg.Server.Port, cfg.Server.Database.Driver, cfg.Server.Serverless)
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
 	}
+	<-shutdownDone
+}
+
+func configureGinMode() {
+	if os.Getenv("GIN_MODE") == "" {
+		gin.SetMode(gin.ReleaseMode)
+	}
+}
+
+func mountStaticAssets(g *gin.Engine) {
+	frontStatic := server.StaticAssets(web.Front())
+	g.GET("/static/front/*filepath", frontStatic)
+	g.HEAD("/static/front/*filepath", frontStatic)
+	adminStatic := server.StaticAssets(web.Admin())
+	g.GET("/static/admin/*filepath", adminStatic)
+	g.HEAD("/static/admin/*filepath", adminStatic)
 }
 
 // defaultDBPath returns <dataDir>/aota.db. It refuses to start when the data

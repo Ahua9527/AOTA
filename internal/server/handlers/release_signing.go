@@ -238,16 +238,45 @@ const (
 // Apple notarization ticket. It never contacts Apple and never modifies the
 // package. A missing or malformed ticket is simply reported as false.
 func detectMacNotarization(filename string) bool {
-	switch detectFileExt(filename) {
+	ext := detectFileExt(filename)
+	if ext != ".dmg" && ext != ".pkg" && ext != ".zip" {
+		return false
+	}
+	f, err := os.Open(filename)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return detectMacNotarizationReaderAt(ext, f, info.Size())
+}
+
+// detectMacNotarizationReaderAt reports whether a macOS package of length size
+// readable via r contains a locally stapled Apple notarization ticket. Passing
+// an S3 RangeReaderAt inspects remote packages with only tail Range reads
+// instead of downloading the entire artifact.
+func detectMacNotarizationReaderAt(ext string, r io.ReaderAt, size int64) bool {
+	if r == nil || size <= 0 {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(ext)) {
 	case ".dmg":
-		return detectDMGNotarization(filename)
+		return detectDMGNotarizationReaderAt(r, size)
 	case ".pkg":
-		return detectXARNotarization(filename)
+		return detectPKGNotarizationReaderAt(r, size)
 	case ".zip":
-		return detectZipNotarization(filename)
+		return detectZipNotarizationReaderAt(r, size)
 	default:
 		return false
 	}
+}
+
+func readFullAt(r io.ReaderAt, p []byte, off int64) bool {
+	n, err := r.ReadAt(p, off)
+	return n == len(p) && (err == nil || errors.Is(err, io.EOF))
 }
 
 func detectDMGNotarization(filename string) bool {
@@ -257,22 +286,29 @@ func detectDMGNotarization(filename string) bool {
 	}
 	defer f.Close()
 	info, err := f.Stat()
-	if err != nil || info.Size() < dmgKolySize {
+	if err != nil {
+		return false
+	}
+	return detectDMGNotarizationReaderAt(f, info.Size())
+}
+
+func detectDMGNotarizationReaderAt(r io.ReaderAt, size int64) bool {
+	if r == nil || size < dmgKolySize {
 		return false
 	}
 
-	footer := make([]byte, dmgKolySize)
-	if _, err := f.ReadAt(footer, info.Size()-dmgKolySize); err != nil || string(footer[:4]) != "koly" {
+	var footer [dmgKolySize]byte
+	if !readFullAt(r, footer[:], size-dmgKolySize) || string(footer[:4]) != "koly" {
 		return false
 	}
 	signatureOffset := int64(binary.BigEndian.Uint64(footer[dmgCodeSignatureOffset : dmgCodeSignatureOffset+8]))
 	signatureSize := int64(binary.BigEndian.Uint64(footer[dmgCodeSignatureSize : dmgCodeSignatureSize+8]))
-	if signatureOffset < 0 || signatureSize < 12 || signatureOffset > info.Size()-signatureSize-dmgKolySize {
+	if signatureOffset < 0 || signatureSize < 12 || signatureOffset > size-signatureSize-dmgKolySize {
 		return false
 	}
 
-	header := make([]byte, 12)
-	if _, err := f.ReadAt(header, signatureOffset); err != nil || binary.BigEndian.Uint32(header[:4]) != codeSignatureSuperBlobMagic {
+	var header [12]byte
+	if !readFullAt(r, header[:], signatureOffset) || binary.BigEndian.Uint32(header[:4]) != codeSignatureSuperBlobMagic {
 		return false
 	}
 	totalSize := int64(binary.BigEndian.Uint32(header[4:8]))
@@ -280,9 +316,11 @@ func detectDMGNotarization(filename string) bool {
 	if totalSize < 12 || totalSize > signatureSize || count < 0 || count > (totalSize-12)/8 {
 		return false
 	}
+	var index [8]byte
+	var blobHeader [8]byte
+	var magic [4]byte
 	for i := int64(0); i < count; i++ {
-		index := make([]byte, 8)
-		if _, err := f.ReadAt(index, signatureOffset+12+i*8); err != nil {
+		if !readFullAt(r, index[:], signatureOffset+12+i*8) {
 			return false
 		}
 		if binary.BigEndian.Uint32(index[:4]) != notarizationTicketSlot {
@@ -292,17 +330,14 @@ func detectDMGNotarization(filename string) bool {
 		if blobOffset < 12 || blobOffset > totalSize-8 {
 			return false
 		}
-		blobHeader := make([]byte, 8)
-		if _, err := f.ReadAt(blobHeader, signatureOffset+blobOffset); err != nil || binary.BigEndian.Uint32(blobHeader[:4]) != codeSignatureBlobWrapperMagic {
+		if !readFullAt(r, blobHeader[:], signatureOffset+blobOffset) || binary.BigEndian.Uint32(blobHeader[:4]) != codeSignatureBlobWrapperMagic {
 			return false
 		}
 		blobSize := int64(binary.BigEndian.Uint32(blobHeader[4:8]))
 		if blobSize < 12 || blobOffset > totalSize-blobSize {
 			return false
 		}
-		magic := make([]byte, 4)
-		_, err := f.ReadAt(magic, signatureOffset+blobOffset+8)
-		return err == nil && string(magic) == notarizationTicketMagic
+		return readFullAt(r, magic[:], signatureOffset+blobOffset+8) && string(magic[:]) == notarizationTicketMagic
 	}
 	return false
 }
@@ -314,38 +349,59 @@ func detectXARNotarization(filename string) bool {
 	}
 	defer f.Close()
 	info, err := f.Stat()
-	if err != nil || info.Size() < 2*xarNotarizationTrailerSize {
+	if err != nil {
+		return false
+	}
+	return detectPKGNotarizationReaderAt(f, info.Size())
+}
+
+func detectPKGNotarizationReaderAt(r io.ReaderAt, size int64) bool {
+	if r == nil || size < 2*xarNotarizationTrailerSize {
 		return false
 	}
 
-	trailer := make([]byte, xarNotarizationTrailerSize)
-	if _, err := f.ReadAt(trailer, info.Size()-xarNotarizationTrailerSize); err != nil || string(trailer[:4]) != xarNotarizationTrailerMagic {
+	var trailer [xarNotarizationTrailerSize]byte
+	if !readFullAt(r, trailer[:], size-xarNotarizationTrailerSize) || string(trailer[:4]) != xarNotarizationTrailerMagic {
 		return false
 	}
 	if binary.LittleEndian.Uint16(trailer[6:8]) != 2 {
 		return false
 	}
 	ticketSize := int64(binary.LittleEndian.Uint32(trailer[8:12]))
-	ticketOffset := info.Size() - xarNotarizationTrailerSize - ticketSize
+	ticketOffset := size - xarNotarizationTrailerSize - ticketSize
 	terminatorOffset := ticketOffset - xarNotarizationTrailerSize
 	if ticketSize < 4 || terminatorOffset < 0 {
 		return false
 	}
-	terminator := make([]byte, xarNotarizationTrailerSize)
-	if _, err := f.ReadAt(terminator, terminatorOffset); err != nil || string(terminator[:4]) != xarNotarizationTrailerMagic || binary.LittleEndian.Uint16(terminator[6:8]) != 1 || binary.LittleEndian.Uint32(terminator[8:12]) != 0 {
+	var terminator [xarNotarizationTrailerSize]byte
+	if !readFullAt(r, terminator[:], terminatorOffset) || string(terminator[:4]) != xarNotarizationTrailerMagic || binary.LittleEndian.Uint16(terminator[6:8]) != 1 || binary.LittleEndian.Uint32(terminator[8:12]) != 0 {
 		return false
 	}
-	ticketMagic := make([]byte, 4)
-	_, err = f.ReadAt(ticketMagic, ticketOffset)
-	return err == nil && string(ticketMagic) == notarizationTicketMagic
+	var ticketMagic [4]byte
+	return readFullAt(r, ticketMagic[:], ticketOffset) && string(ticketMagic[:]) == notarizationTicketMagic
 }
 
 func detectZipNotarization(filename string) bool {
-	zr, err := zip.OpenReader(filename)
+	f, err := os.Open(filename)
 	if err != nil {
 		return false
 	}
-	defer zr.Close()
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return detectZipNotarizationReaderAt(f, info.Size())
+}
+
+func detectZipNotarizationReaderAt(r io.ReaderAt, size int64) bool {
+	if r == nil || size <= 0 {
+		return false
+	}
+	zr, err := zip.NewReader(r, size)
+	if err != nil {
+		return false
+	}
 	for _, entry := range zr.File {
 		name := strings.TrimSuffix(entry.Name, "/")
 		if !strings.HasSuffix(name, "/Contents/CodeResources") && !strings.HasSuffix(name, "/Contents/_CodeSignature/CodeResources") {

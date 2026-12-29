@@ -13,6 +13,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/Ahua9527/AOTA/internal/issuereport"
+	"github.com/Ahua9527/AOTA/internal/server/middleware"
 	"github.com/Ahua9527/AOTA/internal/store"
 )
 
@@ -154,15 +155,21 @@ func (t *mcpProductTools) issueDetectionMiddleware() mcp.Middleware {
 				return res, err
 			}
 
+			principal, pErr := t.requestPrincipal(ctx)
+			if pErr != nil {
+				return res, err
+			}
+
 			db := t.db.WithContext(ctx)
 			op := issuereport.OperationForMCPTool(toolName)
-			productID, variantID, releaseID, extraCtx := t.extractMCPCallContext(db, toolName, callReq.Params.Arguments)
+			productID, variantID, releaseID, extraCtx := t.extractMCPCallContext(db, principal, toolName, callReq.Params.Arguments)
 			var relatedIDs []string
 			if productID != "" {
-				if openItems, _, listErr := listDetectedIssuesForPrincipal(db, t.cfg, t.principal, detectedIssueFilter{
+				if openItems, _, listErr := listDetectedIssuesForPrincipal(db, t.cfg, principal, detectedIssueFilter{
 					ProductID: productID,
 					Status:    issuereport.StatusOpen,
 					Limit:     5,
+					SkipCount: true,
 				}); listErr == nil {
 					for _, it := range openItems {
 						relatedIDs = append(relatedIDs, it.ID)
@@ -180,7 +187,7 @@ func (t *mcpProductTools) issueDetectionMiddleware() mcp.Middleware {
 				ProductID:    productID,
 				VariantID:    variantID,
 				ReleaseID:    releaseID,
-				OwnerTokenID: t.principal.TokenID,
+				OwnerTokenID: principal.TokenID,
 				HasRelated:   len(relatedIDs) > 0,
 				Context:      extraCtx,
 			})
@@ -219,7 +226,7 @@ func extractMCPTextContent(contents []mcp.Content) string {
 	return strings.Join(parts, "\n")
 }
 
-func (t *mcpProductTools) extractMCPCallContext(db *gorm.DB, toolName string, rawArgs json.RawMessage) (productID, variantID, releaseID string, extra map[string]string) {
+func (t *mcpProductTools) extractMCPCallContext(db *gorm.DB, principal *middleware.Principal, toolName string, rawArgs json.RawMessage) (productID, variantID, releaseID string, extra map[string]string) {
 	extra = map[string]string{"mcp_tool": toolName}
 	if len(rawArgs) == 0 {
 		return "", "", "", extra
@@ -242,13 +249,13 @@ func (t *mcpProductTools) extractMCPCallContext(db *gorm.DB, toolName string, ra
 		}
 	}
 	if pRef := strArg("product"); pRef != "" {
-		if p, err := t.product(db, pRef); err == nil {
+		if p, err := t.product(db, principal, pRef); err == nil {
 			productID = p.ID
 			extra["product_slug"] = p.Slug
 		}
 	}
 	if vRef := strArg("variant"); vRef != "" {
-		if v, err := t.variant(db, vRef); err == nil {
+		if v, err := t.variant(db, principal, vRef); err == nil {
 			variantID = v.ID
 			if productID == "" {
 				productID = v.ProductID
@@ -257,13 +264,13 @@ func (t *mcpProductTools) extractMCPCallContext(db *gorm.DB, toolName string, ra
 		}
 	}
 	if rRef := strArg("release"); rRef != "" {
-		if r, err := t.release(db, rRef); err == nil {
+		if r, err := t.release(db, principal, rRef); err == nil {
 			releaseID = r.ID
 			if variantID == "" {
 				variantID = r.VariantID
 			}
 			var v store.Variant
-			if productID == "" && db.Select("product_id, platform").Where("id = ?", r.VariantID).First(&v).Error == nil && t.principal.CanAccessProduct(v.ProductID) {
+			if productID == "" && db.Select("product_id, platform").Where("id = ?", r.VariantID).First(&v).Error == nil && principal.CanAccessProduct(v.ProductID) {
 				productID = v.ProductID
 				extra["platform"] = v.Platform
 			}
@@ -272,9 +279,8 @@ func (t *mcpProductTools) extractMCPCallContext(db *gorm.DB, toolName string, ra
 	return productID, variantID, releaseID, extra
 }
 
-func (t *mcpProductTools) detectedIssueItem(rec issuereport.Record) mcpDetectedIssueItem {
-	repo := t.cfg.GetGitHubIssueRepo()
-	draft := issuereport.BuildDraft(rec, repo, "", "", nil, issuereport.RedactionHints{})
+func detectedIssueItemWithRepo(rec issuereport.Record, resolvedRepo string) mcpDetectedIssueItem {
+	draft := buildStoredIssueDraft(rec, resolvedRepo)
 	return mcpDetectedIssueItem{
 		ID:                rec.ID,
 		Source:            rec.Source,
@@ -299,10 +305,14 @@ func (t *mcpProductTools) detectedIssueItem(rec issuereport.Record) mcpDetectedI
 }
 
 func (t *mcpProductTools) listDetectedIssues(ctx context.Context, _ *mcp.CallToolRequest, in mcpListDetectedIssuesInput) (*mcp.CallToolResult, mcpListDetectedIssuesOutput, error) {
+	principal, err := t.requestPrincipal(ctx)
+	if err != nil {
+		return nil, mcpListDetectedIssuesOutput{}, err
+	}
 	db := t.db.WithContext(ctx)
 	productID := ""
 	if strings.TrimSpace(in.Product) != "" {
-		p, err := t.product(db, in.Product)
+		p, err := t.product(db, principal, in.Product)
 		if err != nil {
 			return nil, mcpListDetectedIssuesOutput{}, err
 		}
@@ -315,7 +325,7 @@ func (t *mcpProductTools) listDetectedIssues(ctx context.Context, _ *mcp.CallToo
 	if limit < 1 || limit > 100 {
 		return nil, mcpListDetectedIssuesOutput{}, errors.New("limit must be 1-100")
 	}
-	items, total, err := listDetectedIssuesForPrincipal(db, t.cfg, t.principal, detectedIssueFilter{
+	items, total, err := listDetectedIssuesForPrincipal(db, t.cfg, principal, detectedIssueFilter{
 		ProductID: productID,
 		Operation: in.Operation,
 		Status:    in.Status,
@@ -324,6 +334,7 @@ func (t *mcpProductTools) listDetectedIssues(ctx context.Context, _ *mcp.CallToo
 	if err != nil {
 		return nil, mcpListDetectedIssuesOutput{}, err
 	}
+	resolvedRepo := issuereport.ResolveRepo(t.cfg.GetGitHubIssueRepo())
 	out := mcpListDetectedIssuesOutput{
 		Items:      make([]mcpDetectedIssueItem, 0, len(items)),
 		Total:      total,
@@ -331,7 +342,7 @@ func (t *mcpProductTools) listDetectedIssues(ctx context.Context, _ *mcp.CallToo
 	}
 	openCount := 0
 	for _, rec := range items {
-		out.Items = append(out.Items, t.detectedIssueItem(rec))
+		out.Items = append(out.Items, detectedIssueItemWithRepo(rec, resolvedRepo))
 		if rec.Status == issuereport.StatusOpen {
 			openCount++
 		}
@@ -345,7 +356,7 @@ func (t *mcpProductTools) listDetectedIssues(ctx context.Context, _ *mcp.CallToo
 	return nil, out, nil
 }
 
-func (t *mcpProductTools) resolveDraftForMCP(db *gorm.DB, issueID, productRef, operation, summary, details, title, note, repo string, labels []string) (issuereport.Record, issuereport.Draft, string, error) {
+func (t *mcpProductTools) resolveDraftForMCP(db *gorm.DB, principal *middleware.Principal, issueID, productRef, operation, summary, details, title, note, repo string, labels []string) (issuereport.Record, issuereport.Draft, string, error) {
 	hints := serverRedactionHints(db, t.cfg)
 	targetRepo := t.cfg.GetGitHubIssueRepo()
 	if strings.TrimSpace(repo) != "" {
@@ -360,7 +371,7 @@ func (t *mcpProductTools) resolveDraftForMCP(db *gorm.DB, issueID, productRef, o
 	confirmVal := adHocIssueConfirmToken
 	if id := strings.TrimSpace(issueID); id != "" {
 		var err error
-		rec, err = getDetectedIssueForPrincipal(db, t.cfg, t.principal, id)
+		rec, err = getDetectedIssueForPrincipal(db, t.cfg, principal, id)
 		if err != nil {
 			return issuereport.Record{}, issuereport.Draft{}, "", err
 		}
@@ -376,7 +387,7 @@ func (t *mcpProductTools) resolveDraftForMCP(db *gorm.DB, issueID, productRef, o
 		}
 		extra := map[string]string{}
 		if strings.TrimSpace(productRef) != "" {
-			p, err := t.product(db, productRef)
+			p, err := t.product(db, principal, productRef)
 			if err != nil {
 				return issuereport.Record{}, issuereport.Draft{}, "", err
 			}
@@ -400,8 +411,12 @@ func (t *mcpProductTools) resolveDraftForMCP(db *gorm.DB, issueID, productRef, o
 }
 
 func (t *mcpProductTools) prepareIssueReport(ctx context.Context, _ *mcp.CallToolRequest, in mcpPrepareIssueReportInput) (*mcp.CallToolResult, mcpPrepareIssueReportOutput, error) {
+	principal, err := t.requestPrincipal(ctx)
+	if err != nil {
+		return nil, mcpPrepareIssueReportOutput{}, err
+	}
 	db := t.db.WithContext(ctx)
-	rec, draft, confirmVal, err := t.resolveDraftForMCP(db, in.IssueID, in.Product, in.Operation, in.Summary, in.Details, in.Title, in.Note, in.Repo, in.Labels)
+	rec, draft, confirmVal, err := t.resolveDraftForMCP(db, principal, in.IssueID, in.Product, in.Operation, in.Summary, in.Details, in.Title, in.Note, in.Repo, in.Labels)
 	if err != nil {
 		return nil, mcpPrepareIssueReportOutput{}, err
 	}
@@ -424,8 +439,12 @@ func (t *mcpProductTools) prepareIssueReport(ctx context.Context, _ *mcp.CallToo
 }
 
 func (t *mcpProductTools) reportIssue(ctx context.Context, _ *mcp.CallToolRequest, in mcpReportIssueInput) (*mcp.CallToolResult, mcpReportIssueOutput, error) {
+	principal, err := t.requestPrincipal(ctx)
+	if err != nil {
+		return nil, mcpReportIssueOutput{}, err
+	}
 	db := t.db.WithContext(ctx)
-	rec, draft, wantConfirm, err := t.resolveDraftForMCP(db, in.IssueID, in.Product, in.Operation, in.Summary, in.Details, in.Title, in.Note, in.Repo, in.Labels)
+	rec, draft, wantConfirm, err := t.resolveDraftForMCP(db, principal, in.IssueID, in.Product, in.Operation, in.Summary, in.Details, in.Title, in.Note, in.Repo, in.Labels)
 	if err != nil {
 		return nil, mcpReportIssueOutput{}, err
 	}
@@ -456,7 +475,7 @@ func (t *mcpProductTools) reportIssue(ctx context.Context, _ *mcp.CallToolReques
 			return nil, mcpReportIssueOutput{}, err
 		}
 		if rec.ID != "" {
-			_, _ = updateDetectedIssueStatusForPrincipal(db, t.principal, rec.ID, issuereport.StatusReported, res.IssueURL)
+			_, _ = updateDetectedIssueStatusForPrincipal(db, principal, rec.ID, issuereport.StatusReported, res.IssueURL)
 		}
 		return nil, mcpReportIssueOutput{
 			Submitted:         true,
@@ -489,11 +508,15 @@ func (t *mcpProductTools) reportIssue(ctx context.Context, _ *mcp.CallToolReques
 }
 
 func (t *mcpProductTools) dismissDetectedIssue(ctx context.Context, _ *mcp.CallToolRequest, in mcpDismissDetectedIssueInput) (*mcp.CallToolResult, mcpDismissDetectedIssueOutput, error) {
+	principal, err := t.requestPrincipal(ctx)
+	if err != nil {
+		return nil, mcpDismissDetectedIssueOutput{}, err
+	}
 	id := strings.TrimSpace(in.IssueID)
 	if id == "" {
 		return nil, mcpDismissDetectedIssueOutput{}, errors.New("issue_id is required")
 	}
-	rec, err := updateDetectedIssueStatusForPrincipal(t.db.WithContext(ctx), t.principal, id, issuereport.StatusDismissed, "")
+	rec, err := updateDetectedIssueStatusForPrincipal(t.db.WithContext(ctx), principal, id, issuereport.StatusDismissed, "")
 	if err != nil {
 		return nil, mcpDismissDetectedIssueOutput{}, err
 	}

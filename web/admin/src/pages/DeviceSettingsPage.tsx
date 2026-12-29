@@ -1,18 +1,30 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Field, Modal, useFeedback } from '../components/Feedback'
+import { Field, useFeedback } from '../components/Feedback'
+import { Modal } from '../components/Modal'
 import { Icon } from '../components/Icon'
-import { CopyButton, EmptyState, SegmentedControl, SelectField, SpecularCard, StatusPill, Switch } from '../components/Primitives'
+import { PaginationBar } from '../components/PaginationBar'
+import { CopyButton, EmptyState, SpecularCard, StatusPill } from '../components/Primitives'
+import { SegmentedControl } from '../components/SegmentedControl'
+import { SelectField } from '../components/SelectField'
+import { Switch } from '../components/Switch'
 import {
   deleteAdminWebhook, downloadWithToken, getAdminWebhook, getAppleStatus, getSettings, listEvents, listIOSDevices,
   listIOSVariants, listVariants, registerDeviceToApple, renameIOSDevice, runBackup, addIOSDevice,
   saveAdminWebhook, testAdminWebhook, translateApiMessage, updateSettings, type AppleStatus,
 } from '../lib/api'
 import { eventTypeLabel, formatDateTime, formatShortDate, joinClasses, platformLabel } from '../lib/format'
-import { SigningPanel } from './Signing'
-import { TelemetryPanel } from './TelemetryPanel'
-import { TelemetryTraceModal, type TraceTarget } from './TelemetryTraceModal'
+import type { TraceTarget } from './TelemetryTraceModal'
 import type { EventItem, IOSDevice, IOSVariantOption, ProductWebhook, SystemSettings, VariantOption, WebhookKind } from '../types'
+
+const SigningPanel = lazy(() => import('./Signing').then((m) => ({ default: m.SigningPanel })))
+const TelemetryPanel = lazy(() => import('./TelemetryPanel').then((m) => ({ default: m.TelemetryPanel })))
+const TelemetryTraceModal = lazy(() => import('./TelemetryTraceModal').then((m) => ({ default: m.TelemetryTraceModal })))
+
+const DEVICES_PAGE_SIZE = 50
+const REGISTERED_SCAN_BATCH = 200
+const REGISTERED_MAX_SCAN_REQUESTS = 5
+const EVENTS_PAGE_SIZE = 50
 
 export type DeviceSettingsView = 'devices' | 'records' | 'settings' | 'signing'
 
@@ -50,7 +62,9 @@ export function DeviceSettingsPage({ view, onDevicesChanged }: { view: DeviceSet
             <p className="page-desc">{t('signing.pageDesc')}</p>
           </div>
         </header>
-        <SigningPanel />
+        <Suspense fallback={<div className="bento-2"><div className="skeleton-card" /></div>}>
+          <SigningPanel />
+        </Suspense>
       </div>
     )
   }
@@ -63,6 +77,12 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
   const { t } = useTranslation()
   const { notify } = useFeedback()
   const [devices, setDevices] = useState<IOSDevice[]>([])
+  const [allTotal, setAllTotal] = useState(0)
+  const [pendingTotal, setPendingTotal] = useState(0)
+  const [page, setPage] = useState(0)
+  const [registeredHasMore, setRegisteredHasMore] = useState(false)
+  const registeredCursorsRef = useRef<number[]>([0])
+  const reqSeqRef = useRef(0)
   const [variants, setVariants] = useState<IOSVariantOption[]>([])
   const [query, setQuery] = useState('')
   const [variantFilter, setVariantFilter] = useState('')
@@ -77,23 +97,90 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
 
   useEffect(() => { listIOSVariants().then(setVariants).catch(() => setVariants([])) }, [])
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (targetPage: number) => {
+    const seq = ++reqSeqRef.current
     setLoading(true); setError('')
+    const q = query.trim()
     try {
-      const data = await listIOSDevices({ q: query.trim(), variantID: variantFilter })
-      const items = data.items || []
-      setDevices(items)
+      if (statusFilter === 'pending') {
+        const [pageRes, allRes] = await Promise.all([
+          listIOSDevices({ q, variantID: variantFilter, unregistered: true, limit: DEVICES_PAGE_SIZE, offset: targetPage * DEVICES_PAGE_SIZE }),
+          listIOSDevices({ q, variantID: variantFilter, limit: 1 }),
+        ])
+        if (seq !== reqSeqRef.current) return
+        setDevices(pageRes.items || [])
+        setPendingTotal(pageRes.total || 0)
+        setAllTotal(allRes.total || 0)
+        setRegisteredHasMore(false)
+      } else if (statusFilter === 'registered') {
+        const pendingPromise = listIOSDevices({ q, variantID: variantFilter, unregistered: true, limit: 1 })
+        const startOffset = registeredCursorsRef.current[targetPage] ?? targetPage * DEVICES_PAGE_SIZE
+        let cursor = startOffset
+        let totalAll = 0
+        const collected: IOSDevice[] = []
+        let scans = 0
+        let exhausted = false
+
+        while (collected.length < DEVICES_PAGE_SIZE && scans < REGISTERED_MAX_SCAN_REQUESTS) {
+          const batchLimit = scans === 0 && startOffset === 0 ? DEVICES_PAGE_SIZE : REGISTERED_SCAN_BATCH
+          const res = await listIOSDevices({ q, variantID: variantFilter, limit: batchLimit, offset: cursor })
+          if (seq !== reqSeqRef.current) return
+          totalAll = res.total || 0
+          const items = res.items || []
+          if (items.length === 0) {
+            exhausted = true
+            break
+          }
+          let consumed = 0
+          for (const item of items) {
+            consumed++
+            if (item.apple_registered) {
+              collected.push(item)
+              if (collected.length >= DEVICES_PAGE_SIZE) break
+            }
+          }
+          cursor += consumed
+          scans++
+          if (cursor >= totalAll || (consumed === items.length && items.length < batchLimit)) {
+            exhausted = true
+            break
+          }
+        }
+        const pendingRes = await pendingPromise
+        if (seq !== reqSeqRef.current) return
+        registeredCursorsRef.current[targetPage + 1] = cursor
+        setDevices(collected)
+        setAllTotal(totalAll)
+        setPendingTotal(pendingRes.total || 0)
+        setRegisteredHasMore(!exhausted && cursor < totalAll)
+      } else {
+        const [pageRes, pendingRes] = await Promise.all([
+          listIOSDevices({ q, variantID: variantFilter, limit: DEVICES_PAGE_SIZE, offset: targetPage * DEVICES_PAGE_SIZE }),
+          listIOSDevices({ q, variantID: variantFilter, unregistered: true, limit: 1 }),
+        ])
+        if (seq !== reqSeqRef.current) return
+        setDevices(pageRes.items || [])
+        setAllTotal(pageRes.total || 0)
+        setPendingTotal(pendingRes.total || 0)
+        setRegisteredHasMore(false)
+      }
     } catch (e) {
+      if (seq !== reqSeqRef.current) return
       setError(e instanceof Error ? e.message : t('common.loadFailed'))
     } finally {
-      setLoading(false)
+      if (seq === reqSeqRef.current) setLoading(false)
     }
-  }, [query, variantFilter, t])
+  }, [query, variantFilter, statusFilter, t])
 
   useEffect(() => {
-    const timer = window.setTimeout(() => void load(), query ? 240 : 0)
+    const timer = window.setTimeout(() => void load(page), query ? 240 : 0)
     return () => window.clearTimeout(timer)
-  }, [load, query])
+  }, [load, page, query])
+
+  const resetToFirstPage = useCallback(() => {
+    registeredCursorsRef.current = [0]
+    setPage(0)
+  }, [])
 
   const variantNames = useMemo(
     () => new Map(variants.map((v) => [v.id, v.display_name && v.display_name !== v.product_name ? `${v.product_name} (${v.display_name})` : v.product_name])),
@@ -108,14 +195,9 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
     [variants, variantNames, t],
   )
 
-  const pendingCount = useMemo(() => devices.filter((d) => !d.apple_registered).length, [devices])
-  const registeredCount = devices.length - pendingCount
-
-  const visible = useMemo(() => {
-    if (statusFilter === 'pending') return devices.filter((d) => !d.apple_registered)
-    if (statusFilter === 'registered') return devices.filter((d) => d.apple_registered)
-    return devices
-  }, [devices, statusFilter])
+  const registeredTotal = Math.max(0, allTotal - pendingTotal)
+  const activeTotal = statusFilter === 'pending' ? pendingTotal : statusFilter === 'registered' ? registeredTotal : allTotal
+  const visible = devices
 
   const resigningNote = (n?: number) => (n ? t('devices.resigningNote', { count: n }) : '')
   const [adding, setAdding] = useState(false)
@@ -128,7 +210,18 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
     setBusy(true)
     try {
       const r = await registerDeviceToApple(d.id)
-      setDevices((cur) => cur.map((x) => (x.id === d.id ? { ...x, apple_registered: true } : x)))
+      setPendingTotal((c) => Math.max(0, c - 1))
+      if (statusFilter === 'pending') {
+        const nextList = devices.filter((x) => x.id !== d.id)
+        setDevices(nextList)
+        if (nextList.length === 0 && page > 0) {
+          setPage((p) => Math.max(0, p - 1))
+        } else if (nextList.length === 0 && pendingTotal > 1) {
+          void load(0)
+        }
+      } else {
+        setDevices((cur) => cur.map((x) => (x.id === d.id ? { ...x, apple_registered: true } : x)))
+      }
       onChanged?.()
       const base = t('devices.registeredOne', { name: d.device_name || d.udid })
       notify(r.resigning ? `${base}. ${resigningNote(r.resigning)}` : base, 'success')
@@ -148,7 +241,11 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
     try {
       const r = await addIOSDevice({ udid, device_name: deviceName, variant_id: addVariant || undefined })
       notify(r.resigning ? t('devices.added') + '. ' + resigningNote(r.resigning) : t('devices.added'), 'success')
-      setAdding(false); setAddUdid(''); setAddName(''); setAddVariant(''); await load(); onChanged?.()
+      setAdding(false); setAddUdid(''); setAddName(''); setAddVariant('')
+      registeredCursorsRef.current = [0]
+      if (page === 0) await load(0)
+      else setPage(0)
+      onChanged?.()
     } catch (e) { setAddError(e instanceof Error ? e.message : t('devices.addFailed')) }
     finally { setBusy(false) }
   }
@@ -163,7 +260,7 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
       setDevices((cur) => cur.map((x) => (x.id === renaming.id ? { ...x, ...u } : x)))
       setRenaming(null)
       notify(t('devices.deviceRenamed'), 'success')
-      if (query.trim()) await load()
+      if (query.trim()) await load(page)
     } catch (err) {
       setRenameError(err instanceof Error ? err.message : t('common.saveFailed'))
     } finally {
@@ -205,12 +302,19 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
         <div className="toolbar-group toolbar-group--wrap">
           <div className="search-wrap">
             <Icon name="search" size={14} className="search-icon" />
-            <input className="input input--search" type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder={t('devices.searchPlaceholder')} aria-label={t('devices.searchAria')} />
+            <input
+              className="input input--search"
+              type="search"
+              value={query}
+              onChange={(e) => { setQuery(e.target.value); resetToFirstPage() }}
+              placeholder={t('devices.searchPlaceholder')}
+              aria-label={t('devices.searchAria')}
+            />
           </div>
           <SelectField
             compact
             value={variantFilter}
-            onChange={setVariantFilter}
+            onChange={(v) => { setVariantFilter(v); resetToFirstPage() }}
             options={variantOptions}
             ariaLabel={t('devices.variantFilterAria')}
           />
@@ -218,11 +322,11 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
         <SegmentedControl<DeviceFilter>
           ariaLabel={t('devices.statusFilterAria')}
           value={statusFilter}
-          onChange={setStatusFilter}
+          onChange={(next) => { setStatusFilter(next); resetToFirstPage() }}
           options={[
-            { value: 'all', label: t('common.all'), count: devices.length },
-            { value: 'pending', label: t('devices.statusPending'), count: pendingCount },
-            { value: 'registered', label: t('devices.statusRegistered'), count: registeredCount },
+            { value: 'all', label: t('common.all'), count: allTotal },
+            { value: 'pending', label: t('devices.statusPending'), count: pendingTotal },
+            { value: 'registered', label: t('devices.statusRegistered'), count: registeredTotal },
           ]}
         />
       </div>
@@ -262,6 +366,16 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
               </div>
             </div>
           ))}
+          <PaginationBar
+            embedded
+            page={page}
+            pageSize={DEVICES_PAGE_SIZE}
+            total={activeTotal}
+            itemCount={visible.length}
+            hasNext={statusFilter === 'registered' ? registeredHasMore && (page + 1) * DEVICES_PAGE_SIZE < activeTotal : undefined}
+            disabled={loading || busy}
+            onPageChange={setPage}
+          />
         </div>
       )}
 
@@ -292,7 +406,11 @@ function DevicesPanel({ onChanged }: { onChanged?: () => void }) {
           </form>
         </Modal>
       ) : null}
-      <TelemetryTraceModal target={traceTarget} onClose={() => setTraceTarget(null)} />
+      {traceTarget ? (
+        <Suspense fallback={null}>
+          <TelemetryTraceModal target={traceTarget} onClose={() => setTraceTarget(null)} />
+        </Suspense>
+      ) : null}
     </div>
   )
 }
@@ -304,27 +422,61 @@ function RecordsPanel() {
   const [traceTarget, setTraceTarget] = useState<TraceTarget | null>(null)
   const [variants, setVariants] = useState<VariantOption[]>([])
   const [f, setF] = useState({ type: '', variantID: '', from: '', to: '' })
+  const [eventsPage, setEventsPage] = useState(0)
   const [events, setEvents] = useState<EventItem[]>([])
   const [total, setTotal] = useState(0)
   const [stats, setStats] = useState<Record<string, number>>({ visit: 0, click: 0, download: 0, upload: 0 })
+  const statsLoadedRef = useRef(false)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
 
   useEffect(() => {
     listVariants().then(setVariants).catch(() => setVariants([]))
-    Promise.all(STAT_META.map(([k]) => listEvents({ type: k, limit: 1 })))
-      .then((res) => setStats(Object.fromEntries(STAT_META.map(([k], i) => [k, res[i].total || 0]))))
-      .catch(() => undefined)
   }, [])
 
   useEffect(() => {
+    if (tab !== 'events' || statsLoadedRef.current) return
+    statsLoadedRef.current = true
+    let cancelled = false
+    Promise.all(STAT_META.map(([k]) => listEvents({ type: k, limit: 1 })))
+      .then((res) => {
+        if (!cancelled) setStats(Object.fromEntries(STAT_META.map(([k], i) => [k, res[i].total || 0])))
+      })
+      .catch(() => { statsLoadedRef.current = false })
+    return () => { cancelled = true }
+  }, [tab])
+
+  useEffect(() => {
     if (tab !== 'events') return
+    let cancelled = false
     setLoading(true); setError('')
-    listEvents({ type: f.type || undefined, variantID: f.variantID || undefined, from: f.from || undefined, to: f.to || undefined, limit: 200 })
-      .then((d) => { setEvents(d.items || []); setTotal(d.total || 0) })
-      .catch((e: unknown) => setError(e instanceof Error ? e.message : t('common.loadFailed')))
-      .finally(() => setLoading(false))
-  }, [tab, f, t])
+    listEvents({
+      type: f.type || undefined,
+      variantID: f.variantID || undefined,
+      from: f.from || undefined,
+      to: f.to || undefined,
+      limit: EVENTS_PAGE_SIZE,
+      offset: eventsPage * EVENTS_PAGE_SIZE,
+    })
+      .then((d) => {
+        if (!cancelled) {
+          setEvents(d.items || [])
+          setTotal(d.total || 0)
+        }
+      })
+      .catch((e: unknown) => {
+        if (!cancelled) setError(e instanceof Error ? e.message : t('common.loadFailed'))
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false)
+      })
+    return () => { cancelled = true }
+  }, [tab, f, eventsPage, t])
+
+  const updateFilter = useCallback((next: typeof f) => {
+    setF(next)
+    setEventsPage(0)
+  }, [])
 
   const variantNames = useMemo(
     () => new Map(variants.map((v) => [v.id, `${v.product_name} (${[platformLabel(v.platform), v.arch, v.installer_type ? `.${v.installer_type}` : ''].filter(Boolean).join(' ')})`])),
@@ -404,7 +556,9 @@ function RecordsPanel() {
       </header>
 
       {tab === 'funnel' ? (
-        <TelemetryPanel variants={variants} onOpenTrace={setTraceTarget} />
+        <Suspense fallback={<div className="skeleton-list" />}>
+          <TelemetryPanel variants={variants} onOpenTrace={setTraceTarget} />
+        </Suspense>
       ) : (
         <>
           <section className="kpi-grid" aria-label={t('records.statsAria')}>
@@ -425,26 +579,25 @@ function RecordsPanel() {
               <SelectField
                 compact
                 value={f.type}
-                onChange={(type) => setF({ ...f, type })}
+                onChange={(type) => updateFilter({ ...f, type })}
                 options={eventTypeOptions}
                 ariaLabel={t('records.filterTypeAria')}
               />
               <SelectField
                 compact
                 value={f.variantID}
-                onChange={(variantID) => setF({ ...f, variantID })}
+                onChange={(variantID) => updateFilter({ ...f, variantID })}
                 options={variantOptions}
                 ariaLabel={t('records.filterVariantAria')}
               />
-              <input className="input input--compact" type="date" value={f.from} onChange={(e) => setF({ ...f, from: e.target.value })} aria-label={t('records.dateFromAria')} />
-              <input className="input input--compact" type="date" value={f.to} onChange={(e) => setF({ ...f, to: e.target.value })} aria-label={t('records.dateToAria')} />
+              <input className="input input--compact" type="date" value={f.from} onChange={(e) => updateFilter({ ...f, from: e.target.value })} aria-label={t('records.dateFromAria')} />
+              <input className="input input--compact" type="date" value={f.to} onChange={(e) => updateFilter({ ...f, to: e.target.value })} aria-label={t('records.dateToAria')} />
               {(f.type || f.variantID || f.from || f.to) ? (
-                <button type="button" className="btn btn--ghost btn--xs" onClick={() => setF({ type: '', variantID: '', from: '', to: '' })}>{t('common.clearFilters')}</button>
+                <button type="button" className="btn btn--ghost btn--xs" onClick={() => updateFilter({ type: '', variantID: '', from: '', to: '' })}>{t('common.clearFilters')}</button>
               ) : null}
             </div>
             <span className="muted-text tabular">
               {t('records.totalCount', { total: total.toLocaleString() })}
-              {events.length ? t('records.recentSuffix', { count: events.length }) : ''}
             </span>
           </div>
 
@@ -487,12 +640,25 @@ function RecordsPanel() {
                   </span>
                 </div>
               ))}
+              <PaginationBar
+                embedded
+                page={eventsPage}
+                pageSize={EVENTS_PAGE_SIZE}
+                total={total}
+                itemCount={events.length}
+                disabled={loading}
+                onPageChange={setEventsPage}
+              />
             </div>
           )}
         </>
       )}
 
-      <TelemetryTraceModal target={traceTarget} onClose={() => setTraceTarget(null)} />
+      {traceTarget ? (
+        <Suspense fallback={null}>
+          <TelemetryTraceModal target={traceTarget} onClose={() => setTraceTarget(null)} />
+        </Suspense>
+      ) : null}
     </div>
   )
 }

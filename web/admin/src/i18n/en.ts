@@ -32,6 +32,11 @@ const en = {
     yesterday: 'Yesterday',
     daysAgo: '{{count}}d ago',
     unnamedDevice: 'Unnamed Device',
+    prevPage: 'Previous',
+    nextPage: 'Next',
+    pageRange: 'Showing {{from}}–{{to}} of {{total}}',
+    pageOf: 'Page {{page}} of {{pages}}',
+    paginationAria: 'Pagination',
   },
   nav: {
     mainAria: 'Main navigation',

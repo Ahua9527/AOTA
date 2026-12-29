@@ -14,8 +14,10 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -29,10 +31,11 @@ import (
 // A product's uploads are announced together once no new release has arrived
 // for webhookQuietPeriod, so one multi-platform release becomes one message.
 const (
-	webhookQuietPeriod  = 2 * time.Minute
-	webhookPollInterval = 30 * time.Second
-	webhookMaxBackoff   = time.Hour
-	webhookChangelogMax = 1500 // runes of each changelog section shown in a DingTalk card
+	webhookQuietPeriod    = 2 * time.Minute
+	webhookPollInterval   = 30 * time.Second
+	webhookMaxBackoff     = time.Hour
+	webhookChangelogMax   = 1500 // runes of each changelog section shown in a DingTalk card
+	webhookDeliverWorkers = 8
 
 	adminDeviceWebhookID = "device_pending"
 
@@ -43,10 +46,22 @@ const (
 	webhookEventTest            = "test"
 )
 
-var webhookHTTP = &http.Client{
-	Timeout: 10 * time.Second,
-	// A redirect could send the message somewhere the admin did not configure.
-	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+var webhookHTTP = newWebhookHTTPClient()
+
+func newWebhookHTTPClient() *http.Client {
+	tr, ok := http.DefaultTransport.(*http.Transport)
+	var transport http.RoundTripper
+	if ok {
+		cloned := tr.Clone()
+		cloned.MaxIdleConnsPerHost = max(cloned.MaxIdleConnsPerHost, webhookDeliverWorkers)
+		transport = cloned
+	}
+	return &http.Client{
+		Timeout:   10 * time.Second,
+		Transport: transport,
+		// A redirect could send the message somewhere the admin did not configure.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 }
 
 type webhookProduct struct {
@@ -121,22 +136,58 @@ type webhookRetry struct {
 }
 
 type webhookNotifier struct {
-	db    *gorm.DB
-	cfg   *config.Config
-	retry map[string]webhookRetry // in memory: a restart retries at once
+	db      *gorm.DB
+	cfg     *config.Config
+	mu      sync.Mutex
+	writeMu sync.Mutex
+	retry   map[string]webhookRetry // in memory: a restart retries at once
 }
 
 func (n *webhookNotifier) deliverPending(ctx context.Context, now time.Time) {
+	// Single-query idle gate: seek idx_releases_created_at past the earliest
+	// webhook cursor and return only webhooks that actually have newer releases.
 	var hooks []store.ProductWebhook
-	if err := n.db.Find(&hooks).Error; err != nil {
+	if err := n.db.Raw(`
+		SELECT DISTINCT pw.product_id, pw.kind, pw.url, pw.secret, pw.notified_at, pw.updated_at
+		FROM releases r
+		JOIN variants v ON v.id = r.variant_id
+		JOIN product_webhooks pw ON pw.product_id = v.product_id
+		WHERE r.created_at > (SELECT MIN(COALESCE(notified_at, '')) FROM product_webhooks)
+		  AND r.created_at > COALESCE(pw.notified_at, '')
+	`).Scan(&hooks).Error; err != nil {
 		log.Printf("[webhook] load webhooks: %v", err)
 		return
 	}
+
+	n.mu.Lock()
+	if n.retry == nil {
+		n.retry = map[string]webhookRetry{}
+	}
+	pendingSet := make(map[string]struct{}, len(hooks))
+	due := make([]store.ProductWebhook, 0, len(hooks))
 	for _, h := range hooks {
+		pendingSet[h.ProductID] = struct{}{}
 		if r, ok := n.retry[h.ProductID]; ok && now.Before(r.next) {
 			continue
 		}
-		if err := n.deliver(ctx, h, now); err != nil {
+		due = append(due, h)
+	}
+	for pid, r := range n.retry {
+		if _, ok := pendingSet[pid]; !ok && !now.Before(r.next) {
+			delete(n.retry, pid)
+		}
+	}
+	n.mu.Unlock()
+
+	if len(due) == 0 {
+		return
+	}
+
+	domains := publicDomainsForRequest(n.db, n.cfg, nil)
+	runOne := func(h store.ProductWebhook) {
+		err := n.deliver(ctx, h, now, domains)
+		n.mu.Lock()
+		if err != nil {
 			r := n.retry[h.ProductID]
 			r.failures++
 			wait := webhookMaxBackoff
@@ -145,17 +196,43 @@ func (n *webhookNotifier) deliverPending(ctx context.Context, now time.Time) {
 			}
 			r.next = now.Add(wait)
 			n.retry[h.ProductID] = r
+			n.mu.Unlock()
 			log.Printf("[webhook] product %s: %v; retrying in %s", h.ProductID, err, wait)
-			continue
+			return
 		}
 		delete(n.retry, h.ProductID)
+		n.mu.Unlock()
 	}
+
+	if len(due) == 1 {
+		runOne(due[0])
+		return
+	}
+
+	workers := min(webhookDeliverWorkers, len(due))
+	jobs := make(chan store.ProductWebhook, len(due))
+	for _, h := range due {
+		jobs <- h
+	}
+	close(jobs)
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for h := range jobs {
+				runOne(h)
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 // deliver sends one message for h's unannounced releases once the newest is
 // older than the quiet period, then moves the cursor past them. Releases on
 // unpublished products or variants are skipped, not saved for later.
-func (n *webhookNotifier) deliver(ctx context.Context, h store.ProductWebhook, now time.Time) error {
+func (n *webhookNotifier) deliver(ctx context.Context, h store.ProductWebhook, now time.Time, domains publicDomains) error {
 	var p store.Product
 	if err := n.db.Where("id = ?", h.ProductID).First(&p).Error; err != nil {
 		return err
@@ -169,8 +246,18 @@ func (n *webhookNotifier) deliver(ctx context.Context, h store.ProductWebhook, n
 		ids = append(ids, id)
 	}
 	var rels []store.Release
-	if err := n.db.Where("variant_id IN ? AND created_at > ?", ids, h.NotifiedAt).Order("created_at").Find(&rels).Error; err != nil {
-		return err
+	chunks := chunkStrings(ids, sqlInChunkSize)
+	for _, chunk := range chunks {
+		var batch []store.Release
+		if err := n.db.Where("variant_id IN ? AND created_at > ?", chunk, h.NotifiedAt).Order("created_at").Find(&batch).Error; err != nil {
+			return err
+		}
+		rels = append(rels, batch...)
+	}
+	if len(chunks) > 1 {
+		slices.SortFunc(rels, func(a, b store.Release) int {
+			return a.CreatedAt.Compare(b.CreatedAt)
+		})
 	}
 	if len(rels) == 0 || now.Sub(rels[len(rels)-1].CreatedAt) < webhookQuietPeriod {
 		return nil
@@ -183,9 +270,13 @@ func (n *webhookNotifier) deliver(ctx context.Context, h store.ProductWebhook, n
 		}
 	}
 	if len(visible) > 0 {
-		if err := sendWebhook(ctx, productWebhookEndpoint(h), buildWebhookPayload(n.db, n.cfg, webhookEventRelease, p, variants, visible)); err != nil {
+		if err := sendWebhook(ctx, productWebhookEndpoint(h), buildWebhookPayloadWithDomains(domains, webhookEventRelease, p, variants, visible)); err != nil {
 			return err
 		}
+	}
+	if !store.IsRemoteDB(n.db) {
+		n.writeMu.Lock()
+		defer n.writeMu.Unlock()
 	}
 	return n.db.Model(&store.ProductWebhook{}).Where("product_id = ?", h.ProductID).Update("notified_at", cursor).Error
 }
@@ -203,7 +294,10 @@ func loadWebhookVariants(db *gorm.DB, productID string) (map[string]store.Varian
 }
 
 func buildWebhookPayload(db *gorm.DB, cfg *config.Config, event string, p store.Product, variants map[string]store.Variant, rels []store.Release) webhookPayload {
-	d := publicDomainsForRequest(db, cfg, nil)
+	return buildWebhookPayloadWithDomains(publicDomainsForRequest(db, cfg, nil), event, p, variants, rels)
+}
+
+func buildWebhookPayloadWithDomains(d publicDomains, event string, p store.Product, variants map[string]store.Variant, rels []store.Release) webhookPayload {
 	key := productPathKey(p)
 	out := webhookPayload{
 		Event:    event,

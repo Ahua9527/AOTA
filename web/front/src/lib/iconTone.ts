@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 
 /**
  * Backdrop contrast tone for a rendered product icon:
@@ -9,6 +9,17 @@ import { useCallback, useEffect, useState } from 'react'
 export type IconTone = 'light' | 'dark' | 'opaque'
 
 const toneCache = new Map<string, IconTone>()
+
+type CancelIdle = () => void
+
+function scheduleIdle(task: () => void): CancelIdle {
+  if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
+    const id = window.requestIdleCallback(() => task(), { timeout: 250 })
+    return () => window.cancelIdleCallback(id)
+  }
+  const id = globalThis.setTimeout(task, 0)
+  return () => globalThis.clearTimeout(id)
+}
 
 function analyzeImage(img: HTMLImageElement): IconTone | null {
   try {
@@ -45,36 +56,71 @@ function analyzeImage(img: HTMLImageElement): IconTone | null {
 export function useIconTone(src?: string) {
   const [tone, setTone] = useState<IconTone>(() => (src && toneCache.get(src)) || 'light')
   const [failed, setFailed] = useState(false)
+  const cancelIdleRef = useRef<CancelIdle | null>(null)
+  const probeRef = useRef<HTMLImageElement | null>(null)
+  const activeSrcRef = useRef<string | undefined>(src)
+
+  const cancelPending = useCallback(() => {
+    cancelIdleRef.current?.()
+    cancelIdleRef.current = null
+    if (probeRef.current) {
+      probeRef.current.onload = null
+      probeRef.current.onerror = null
+      probeRef.current = null
+    }
+  }, [])
 
   useEffect(() => {
+    activeSrcRef.current = src
+    cancelPending()
     setFailed(false)
     setTone((src && toneCache.get(src)) || 'light')
-  }, [src])
+    return () => {
+      activeSrcRef.current = undefined
+      cancelPending()
+    }
+  }, [src, cancelPending])
 
   const onLoad = useCallback((img: HTMLImageElement) => {
     if (!src) return
     const cached = toneCache.get(src)
     if (cached) { setTone(cached); return }
-    const direct = analyzeImage(img)
-    if (direct) {
-      toneCache.set(src, direct)
-      setTone(direct)
-      return
-    }
-    // Cross-origin fallback: probe silently without affecting the visible <img>.
-    const probe = new Image()
-    probe.crossOrigin = 'anonymous'
-    probe.onload = () => {
-      const next = analyzeImage(probe) || 'light'
-      toneCache.set(src, next)
-      setTone(next)
-    }
-    probe.onerror = () => {
-      toneCache.set(src, 'light')
-      setTone('light')
-    }
-    probe.src = img.currentSrc || src
-  }, [src])
+    cancelPending()
+    const targetSrc = src
+    const currentSrc = img.currentSrc || src
+    cancelIdleRef.current = scheduleIdle(() => {
+      cancelIdleRef.current = null
+      if (activeSrcRef.current !== targetSrc) return
+      const direct = analyzeImage(img)
+      if (direct) {
+        toneCache.set(targetSrc, direct)
+        setTone(direct)
+        return
+      }
+      // Cross-origin fallback: probe silently without affecting the visible <img>.
+      const probe = new Image()
+      probe.crossOrigin = 'anonymous'
+      probeRef.current = probe
+      probe.onload = () => {
+        if (probeRef.current === probe) probeRef.current = null
+        if (activeSrcRef.current !== targetSrc) return
+        cancelIdleRef.current = scheduleIdle(() => {
+          cancelIdleRef.current = null
+          if (activeSrcRef.current !== targetSrc) return
+          const next = analyzeImage(probe) || 'light'
+          toneCache.set(targetSrc, next)
+          setTone(next)
+        })
+      }
+      probe.onerror = () => {
+        if (probeRef.current === probe) probeRef.current = null
+        if (activeSrcRef.current !== targetSrc) return
+        toneCache.set(targetSrc, 'light')
+        setTone('light')
+      }
+      probe.src = currentSrc
+    })
+  }, [src, cancelPending])
 
   const onError = useCallback(() => setFailed(true), [])
 
