@@ -118,6 +118,9 @@ func AutoMigrate(db *gorm.DB) error {
 	); err != nil {
 		return err
 	}
+	if err := reconcileSchemaIndexes(db); err != nil {
+		return err
+	}
 	if err := migrateLegacyApps(db); err != nil {
 		return err
 	}
@@ -133,6 +136,77 @@ func AutoMigrate(db *gorm.DB) error {
 			ID: "default", PrimaryDomain: "http://localhost:8000",
 			SecondaryDomains: "[]", Organization: "AOTA Distribution", UpdatedAt: time.Now(),
 		}).Error
+	}
+	return nil
+}
+
+// legacyDroppedIndexes lists poisoned, superseded, and strictly redundant
+// left-prefix indexes from earlier schemas. Dropping them is metadata-only,
+// idempotent, and leaves all table rows untouched.
+var legacyDroppedIndexes = []string{
+	// Poisoned low-cardinality boolean index that caused SQLite/D1 to scan
+	// all non-LAN releases across every product on /latest and /appcast.xml.
+	"idx_releases_lan_only",
+	// Upgraded to composite indexes with trailing sort/filter columns.
+	"idx_events_status",
+	"idx_events_error_code",
+	"idx_releases_app_created",
+	"idx_upload_sessions_status",
+	// Strictly redundant single-column left-prefix indexes shadowed by composites.
+	"idx_events_variant_id",
+	"idx_releases_variant_id",
+	"idx_releases_app_id",
+	"idx_device_app_bindings_variant_id",
+	"idx_ud_id_nonces_browser_token_hash",
+	"idx_variants_platform",
+	"idx_variants_product_id",
+}
+
+// customSchemaIndexes lists expression and partial SQLite indexes that cannot
+// be declared with portable GORM struct tags. Must stay in lockstep with
+// deploy/cloudflare/migrations/0002_perf_indexes.sql (verified by
+// TestD1MigrationSchemaMatchesAutoMigrate).
+var customSchemaIndexes = []struct {
+	name string
+	ddl  string
+}{
+	{
+		name: "idx_ios_devices_ud_id_lower",
+		ddl:  "CREATE INDEX IF NOT EXISTS `idx_ios_devices_ud_id_lower` ON `ios_devices`(LOWER(`ud_id`))",
+	},
+	{
+		name: "idx_releases_lan_only_active",
+		ddl:  "CREATE INDEX IF NOT EXISTS `idx_releases_lan_only_active` ON `releases`(`id`,`sha256`,`size_bytes`,`lan_only`) WHERE `lan_only`",
+	},
+}
+
+// reconcileSchemaIndexes drops legacy poisoned/superseded/redundant indexes on
+// upgraded databases and creates SQLite expression/partial indexes. It queries
+// sqlite_master once so warm restarts execute zero DDL write statements.
+func reconcileSchemaIndexes(db *gorm.DB) error {
+	var names []string
+	if err := db.Raw("SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_autoindex_%'").Scan(&names).Error; err != nil {
+		return err
+	}
+	existing := make(map[string]struct{}, len(names))
+	for _, n := range names {
+		existing[n] = struct{}{}
+	}
+	for _, idx := range legacyDroppedIndexes {
+		if _, ok := existing[idx]; !ok {
+			continue
+		}
+		if err := db.Exec("DROP INDEX IF EXISTS `" + idx + "`").Error; err != nil {
+			return fmt.Errorf("drop legacy index %s: %w", idx, err)
+		}
+	}
+	for _, idx := range customSchemaIndexes {
+		if _, ok := existing[idx.name]; ok {
+			continue
+		}
+		if err := db.Exec(idx.ddl).Error; err != nil {
+			return fmt.Errorf("create index %s: %w", idx.name, err)
+		}
 	}
 	return nil
 }

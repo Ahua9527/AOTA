@@ -5,7 +5,21 @@ import { fileURLToPath } from 'node:url'
 import type { D1Database, D1PreparedStatement, D1Result, Env, ExecutionContext, R2Bucket, R2ObjectBody } from '../env.ts'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
-const INIT_SQL_PATH = path.resolve(__dirname, '..', '..', 'migrations', '0001_init.sql')
+export const MIGRATIONS_DIR = path.resolve(__dirname, '..', '..', 'migrations')
+
+export function listMigrationFiles(): string[] {
+  return fs
+    .readdirSync(MIGRATIONS_DIR)
+    .filter((name) => name.endsWith('.sql'))
+    .sort()
+    .map((name) => path.join(MIGRATIONS_DIR, name))
+}
+
+export function applyMigrations(db: DatabaseSync, files = listMigrationFiles()): void {
+  for (const file of files) {
+    db.exec(fs.readFileSync(file, 'utf8'))
+  }
+}
 
 function assertAllowedD1SQL(sql: string): void {
   const up = sql.trim().toUpperCase()
@@ -25,8 +39,7 @@ export class MockD1Database implements D1Database {
   constructor(applyInit = true) {
     this.db = new DatabaseSync(':memory:')
     if (applyInit) {
-      const ddl = fs.readFileSync(INIT_SQL_PATH, 'utf8')
-      this.db.exec(ddl)
+      applyMigrations(this.db)
     }
   }
 
