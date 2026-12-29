@@ -460,3 +460,311 @@ func TestSchemaIndexQueryPlans(t *testing.T) {
 		})
 	}
 }
+
+// TestDroppedPrefixIndexesZeroRegressionQueryPlans verifies EXPLAIN QUERY PLAN
+// for every repository query shape that previously relied on any of the 7
+// dropped single-column left-prefix indexes, proving every query seamlessly
+// binds to its surviving composite index with zero full-table scans.
+func TestDroppedPrefixIndexesZeroRegressionQueryPlans(t *testing.T) {
+	db, err := OpenDB(filepath.Join(t.TempDir(), "zero_regress.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := AutoMigrate(db); err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+
+	explain := func(sql string, args ...any) string {
+		t.Helper()
+		rows, err := sqlDB.Query("EXPLAIN QUERY PLAN "+sql, args...)
+		if err != nil {
+			t.Fatalf("EXPLAIN QUERY PLAN failed for %s: %v", sql, err)
+		}
+		defer rows.Close()
+		var lines []string
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+				t.Fatal(err)
+			}
+			lines = append(lines, detail)
+		}
+		return strings.Join(lines, " | ")
+	}
+
+	now := time.Now().UTC()
+	cases := []struct {
+		name      string
+		sql       string
+		args      []any
+		mustHave  []string
+		forbidAny []string
+	}{
+		// 1. Dropped idx_events_variant_id -> covered by idx_events_var_ts(variant_id, ts desc)
+		{
+			name:      "events by variant_id list",
+			sql:       "SELECT * FROM events WHERE variant_id = ? ORDER BY ts DESC LIMIT 100 OFFSET 0",
+			args:      []any{"var_1"},
+			mustHave:  []string{"idx_events_var_ts"},
+			forbidAny: []string{"SCAN events", "USE TEMP B-TREE"},
+		},
+		{
+			name:      "events by variant_id count",
+			sql:       "SELECT COUNT(*) FROM events WHERE variant_id = ?",
+			args:      []any{"var_1"},
+			mustHave:  []string{"COVERING INDEX idx_events_var_ts"},
+			forbidAny: []string{"SCAN events"},
+		},
+		{
+			name:      "events by variant_id + ts range",
+			sql:       "SELECT * FROM events WHERE variant_id = ? AND ts >= ? ORDER BY ts DESC",
+			args:      []any{"var_1", now},
+			mustHave:  []string{"idx_events_var_ts"},
+			forbidAny: []string{"SCAN events", "USE TEMP B-TREE"},
+		},
+
+		// 2. Dropped idx_releases_variant_id -> covered by idx_releases_var_build_created / idx_releases_var_*
+		{
+			name:      "releases by variant_id ordered (AdminGetVariantStats / ExportReleases)",
+			sql:       "SELECT * FROM releases WHERE variant_id = ? ORDER BY build DESC, created_at DESC",
+			args:      []any{"var_1"},
+			mustHave:  []string{"idx_releases_var_build_created"},
+			forbidAny: []string{"SCAN releases", "USE TEMP B-TREE"},
+		},
+		{
+			name:      "releases by variant_id pruneRetention",
+			sql:       "SELECT id, storage_path FROM releases WHERE variant_id = ? AND id <> ? ORDER BY build DESC, created_at DESC",
+			args:      []any{"var_1", "rel_keep"},
+			mustHave:  []string{"idx_releases_var_build_created"},
+			forbidAny: []string{"SCAN releases", "USE TEMP B-TREE"},
+		},
+		{
+			name:      "releases by variant_id IN (ProductDetail / AdminListProducts)",
+			sql:       "SELECT * FROM releases WHERE variant_id IN (?, ?) ORDER BY build DESC, created_at DESC",
+			args:      []any{"var_1", "var_2"},
+			mustHave:  []string{"SEARCH releases USING INDEX idx_releases_var_"},
+			forbidAny: []string{"SCAN releases"},
+		},
+		{
+			name:      "releases by variant_id cascade DELETE",
+			sql:       "DELETE FROM releases WHERE variant_id = ?",
+			args:      []any{"var_1"},
+			mustHave:  []string{"SEARCH releases USING INDEX idx_releases_var_"},
+			forbidAny: []string{"SCAN releases"},
+		},
+		{
+			name:      "releases JOIN variants installable count (mcp_tools)",
+			sql:       "SELECT COUNT(*) FROM releases INNER JOIN variants ON variants.id = releases.variant_id WHERE variants.product_id = ? AND variants.published = ?",
+			args:      []any{"prd_1", true},
+			mustHave:  []string{"idx_variants_prod_pub_sort", "COVERING INDEX idx_releases_var_"},
+			forbidAny: []string{"SCAN releases", "SCAN variants"},
+		},
+
+		// 3. Dropped idx_releases_app_id -> covered by idx_releases_app_build_created(app_id, build desc, created_at desc)
+		{
+			name:      "releases by app_id ExportReleases",
+			sql:       "SELECT * FROM releases WHERE app_id = ? ORDER BY build DESC, created_at DESC LIMIT 5000",
+			args:      []any{"app_1"},
+			mustHave:  []string{"idx_releases_app_build_created"},
+			forbidAny: []string{"SCAN releases", "USE TEMP B-TREE"},
+		},
+		{
+			name:      "releases by app_id legacy backfill UPDATE",
+			sql:       "UPDATE releases SET variant_id = ? WHERE app_id = ? AND (variant_id = '' OR variant_id IS NULL)",
+			args:      []any{"var_1", "app_1"},
+			mustHave:  []string{"idx_releases_app_build_created"},
+			forbidAny: []string{"SCAN releases"},
+		},
+
+		// 4. Dropped idx_device_app_bindings_variant_id -> covered by idx_bindings_var_udid(variant_id, ud_id)
+		{
+			name:      "device_app_bindings by variant_id AdminListIOSDevices JOIN",
+			sql:       "SELECT ios_devices.* FROM ios_devices INNER JOIN device_app_bindings ON device_app_bindings.ud_id = ios_devices.ud_id WHERE device_app_bindings.variant_id = ? ORDER BY ios_devices.created_at DESC LIMIT 100",
+			args:      []any{"var_1"},
+			mustHave:  []string{"COVERING INDEX idx_bindings_var_udid"},
+			forbidAny: []string{"SCAN device_app_bindings", "SCAN ios_devices"},
+		},
+		{
+			name:      "device_app_bindings by variant_id cascade DELETE",
+			sql:       "DELETE FROM device_app_bindings WHERE variant_id = ?",
+			args:      []any{"var_1"},
+			mustHave:  []string{"idx_bindings_var_udid"},
+			forbidAny: []string{"SCAN device_app_bindings"},
+		},
+		{
+			name:      "device_app_bindings by variant_id + LOWER(ud_id) webhook lookup",
+			sql:       "SELECT * FROM device_app_bindings WHERE variant_id = ? AND LOWER(ud_id) IN (?, ?)",
+			args:      []any{"var_1", "aaaa", "bbbb"},
+			mustHave:  []string{"idx_bindings_var_udid"},
+			forbidAny: []string{"SCAN device_app_bindings"},
+		},
+
+		// 5. Dropped idx_ud_id_nonces_browser_token_hash -> covered by idx_nonces_token_used(browser_token_hash, used, created_at desc)
+		{
+			name:      "ud_id_nonces by browser_token_hash + used + created_at (udid.go)",
+			sql:       "SELECT * FROM ud_id_nonces WHERE browser_token_hash = ? AND used = ? AND created_at > ? ORDER BY created_at DESC LIMIT 1",
+			args:      []any{"hash_1", true, now},
+			mustHave:  []string{"idx_nonces_token_used"},
+			forbidAny: []string{"SCAN ud_id_nonces", "USE TEMP B-TREE"},
+		},
+		{
+			name:      "ud_id_nonces by browser_token_hash + used + expires_at (Worker UDIDStatus)",
+			sql:       "SELECT device_id FROM ud_id_nonces WHERE browser_token_hash = ? AND used = 1 AND expires_at > ? LIMIT 1",
+			args:      []any{"hash_1", now},
+			mustHave:  []string{"idx_nonces_token_used"},
+			forbidAny: []string{"SCAN ud_id_nonces"},
+		},
+		{
+			name:      "ud_id_nonces by browser_token_hash only",
+			sql:       "SELECT * FROM ud_id_nonces WHERE browser_token_hash = ? LIMIT 1",
+			args:      []any{"hash_1"},
+			mustHave:  []string{"idx_nonces_token_used"},
+			forbidAny: []string{"SCAN ud_id_nonces"},
+		},
+
+		// 6. Dropped idx_variants_platform -> covered by idx_variants_plat_created(platform, created_at)
+		{
+			name:      "variants by platform AdminListIOSVariants",
+			sql:       "SELECT v.id, v.identifier, p.name FROM variants v INNER JOIN products p ON p.id = v.product_id WHERE v.platform = 'ios' ORDER BY v.created_at ASC",
+			args:      nil,
+			mustHave:  []string{"idx_variants_plat_created"},
+			forbidAny: []string{"SCAN variants", "USE TEMP B-TREE"},
+		},
+		{
+			name:      "variants by platform releasesMissingDevices LEFT JOIN signing_policies",
+			sql:       "SELECT variants.id FROM variants LEFT JOIN signing_policies ON signing_policies.variant_id = variants.id WHERE variants.platform = ? AND (signing_policies.variant_id IS NULL OR NOT signing_policies.disabled)",
+			args:      []any{"ios"},
+			mustHave:  []string{"idx_variants_plat_created"},
+			forbidAny: []string{"SCAN variants"},
+		},
+
+		// 7. Dropped idx_variants_product_id -> covered by idx_variants_prod_pub_sort / idx_variants_prod_plat_pub_sort
+		{
+			name:      "variants by product_id + published ProductDetail",
+			sql:       "SELECT * FROM variants WHERE product_id = ? AND published = 1 ORDER BY sort_order ASC, created_at ASC",
+			args:      []any{"prd_1"},
+			mustHave:  []string{"idx_variants_prod_pub_sort"},
+			forbidAny: []string{"SCAN variants", "USE TEMP B-TREE"},
+		},
+		{
+			name:      "variants by product_id AdminGetProduct",
+			sql:       "SELECT * FROM variants WHERE product_id = ? ORDER BY sort_order ASC, created_at ASC",
+			args:      []any{"prd_1"},
+			mustHave:  []string{"SEARCH variants USING INDEX idx_variants_prod_"},
+			forbidAny: []string{"SCAN variants"},
+		},
+		{
+			name:      "variants by product_id IN AdminListProducts",
+			sql:       "SELECT * FROM variants WHERE product_id IN (?, ?) ORDER BY sort_order ASC, created_at ASC",
+			args:      []any{"prd_1", "prd_2"},
+			mustHave:  []string{"SEARCH variants USING INDEX idx_variants_prod_"},
+			forbidAny: []string{"SCAN variants"},
+		},
+		{
+			name:      "variants by product_id loadWebhookVariants",
+			sql:       "SELECT id, platform, arch, published FROM variants WHERE product_id = ?",
+			args:      []any{"prd_1"},
+			mustHave:  []string{"SEARCH variants USING INDEX idx_variants_prod_"},
+			forbidAny: []string{"SCAN variants"},
+		},
+		{
+			name:      "variants by product_id cascade DELETE",
+			sql:       "DELETE FROM variants WHERE product_id = ?",
+			args:      []any{"prd_1"},
+			mustHave:  []string{"SEARCH variants USING INDEX idx_variants_prod_"},
+			forbidAny: []string{"SCAN variants"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := explain(tc.sql, tc.args...)
+			for _, want := range tc.mustHave {
+				if !strings.Contains(plan, want) {
+					t.Errorf("plan %q missing %q", plan, want)
+				}
+			}
+			for _, bad := range tc.forbidAny {
+				if strings.Contains(plan, bad) {
+					t.Errorf("plan %q unexpectedly contains %q", plan, bad)
+				}
+			}
+		})
+	}
+}
+
+// TestD1PerfIndexesRollbackRestoresExact0001Indexes proves the documented
+// one-step rollback SQL restores the exact 0001_init.sql index set with zero
+// row mutations.
+func TestD1PerfIndexesRollbackRestoresExact0001Indexes(t *testing.T) {
+	db, err := OpenDB(filepath.Join(t.TempDir(), "rollback.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+
+	initPath := filepath.Join("..", "..", "deploy", "cloudflare", "migrations", "0001_init.sql")
+	perfPath := filepath.Join("..", "..", "deploy", "cloudflare", "migrations", "0002_perf_indexes.sql")
+
+	execSQLFile(t, db, initPath)
+	baseline := loadUserIndexes(t, db)
+
+	execSQLFile(t, db, perfPath)
+
+	rollbackStmts := []string{
+		"DROP INDEX IF EXISTS `idx_events_status_ts`",
+		"DROP INDEX IF EXISTS `idx_events_error_code_ts`",
+		"DROP INDEX IF EXISTS `idx_ios_devices_reg_created`",
+		"DROP INDEX IF EXISTS `idx_ios_devices_ud_id_lower`",
+		"DROP INDEX IF EXISTS `idx_releases_var_lan_build_created`",
+		"DROP INDEX IF EXISTS `idx_releases_lan_only_active`",
+		"DROP INDEX IF EXISTS `idx_releases_var_created`",
+		"DROP INDEX IF EXISTS `idx_releases_var_dl`",
+		"DROP INDEX IF EXISTS `idx_releases_app_build_created`",
+		"DROP INDEX IF EXISTS `idx_upload_sessions_status_created`",
+		"DROP INDEX IF EXISTS `idx_upload_sessions_status_updated`",
+		"DROP INDEX IF EXISTS `idx_variants_prod_plat_pub_sort`",
+		"CREATE INDEX IF NOT EXISTS `idx_releases_lan_only` ON `releases`(`lan_only`)",
+		"CREATE INDEX IF NOT EXISTS `idx_events_status` ON `events`(`status`)",
+		"CREATE INDEX IF NOT EXISTS `idx_events_error_code` ON `events`(`error_code`)",
+		"CREATE INDEX IF NOT EXISTS `idx_releases_app_created` ON `releases`(`app_id`,`created_at` desc)",
+		"CREATE INDEX IF NOT EXISTS `idx_upload_sessions_status` ON `upload_sessions`(`status`)",
+		"CREATE INDEX IF NOT EXISTS `idx_events_variant_id` ON `events`(`variant_id`)",
+		"CREATE INDEX IF NOT EXISTS `idx_releases_variant_id` ON `releases`(`variant_id`)",
+		"CREATE INDEX IF NOT EXISTS `idx_releases_app_id` ON `releases`(`app_id`)",
+		"CREATE INDEX IF NOT EXISTS `idx_device_app_bindings_variant_id` ON `device_app_bindings`(`variant_id`)",
+		"CREATE INDEX IF NOT EXISTS `idx_ud_id_nonces_browser_token_hash` ON `ud_id_nonces`(`browser_token_hash`)",
+		"CREATE INDEX IF NOT EXISTS `idx_variants_platform` ON `variants`(`platform`)",
+		"CREATE INDEX IF NOT EXISTS `idx_variants_product_id` ON `variants`(`product_id`)",
+	}
+	for _, stmt := range rollbackStmts {
+		if err := db.Exec(stmt).Error; err != nil {
+			t.Fatalf("rollback statement failed:\n%s\nerr: %v", stmt, err)
+		}
+	}
+
+	restored := loadUserIndexes(t, db)
+	if len(restored) != len(baseline) {
+		t.Fatalf("restored index count = %d, want %d", len(restored), len(baseline))
+	}
+	for name, want := range baseline {
+		got, ok := restored[name]
+		if !ok {
+			t.Errorf("rollback missing baseline index %s", name)
+			continue
+		}
+		if got.TblName != want.TblName || normalizeIndexSQL(got.SQL) != normalizeIndexSQL(want.SQL) {
+			t.Errorf("rollback index %s mismatch:\n  got:  %s\n  want: %s", name, got.SQL, want.SQL)
+		}
+	}
+}

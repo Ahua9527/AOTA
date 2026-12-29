@@ -229,3 +229,105 @@ test('D1 migrations produce optimal EXPLAIN QUERY PLAN for hot Worker queries', 
     }
   }
 })
+
+test('dropping the 7 redundant left-prefix indexes causes zero query plan regressions in D1', () => {
+  const db = new DatabaseSync(':memory:')
+  applyMigrations(db)
+
+  const checks: Array<{ name: string; sql: string; params: unknown[]; mustHave: string[]; forbid: string[] }> = [
+    {
+      name: 'events by variant_id (idx_events_var_ts)',
+      sql: 'SELECT * FROM events WHERE variant_id = ? ORDER BY ts DESC LIMIT 100 OFFSET 0',
+      params: ['var_1'],
+      mustHave: ['idx_events_var_ts'],
+      forbid: ['SCAN events', 'USE TEMP B-TREE'],
+    },
+    {
+      name: 'events COUNT by variant_id (covering idx_events_var_ts)',
+      sql: 'SELECT COUNT(*) FROM events WHERE variant_id = ?',
+      params: ['var_1'],
+      mustHave: ['COVERING INDEX idx_events_var_ts'],
+      forbid: ['SCAN events'],
+    },
+    {
+      name: 'releases by variant_id ordered (idx_releases_var_build_created)',
+      sql: 'SELECT * FROM releases WHERE variant_id = ? ORDER BY build DESC, created_at DESC',
+      params: ['var_1'],
+      mustHave: ['idx_releases_var_build_created'],
+      forbid: ['SCAN releases', 'USE TEMP B-TREE'],
+    },
+    {
+      name: 'releases by variant_id pruneRetention',
+      sql: 'SELECT id, storage_path FROM releases WHERE variant_id = ? AND id <> ? ORDER BY build DESC, created_at DESC',
+      params: ['var_1', 'rel_keep'],
+      mustHave: ['idx_releases_var_build_created'],
+      forbid: ['SCAN releases', 'USE TEMP B-TREE'],
+    },
+    {
+      name: 'releases by app_id ExportReleases (idx_releases_app_build_created)',
+      sql: 'SELECT * FROM releases WHERE app_id = ? ORDER BY build DESC, created_at DESC LIMIT 5000',
+      params: ['app_1'],
+      mustHave: ['idx_releases_app_build_created'],
+      forbid: ['SCAN releases', 'USE TEMP B-TREE'],
+    },
+    {
+      name: 'device_app_bindings by variant_id JOIN (idx_bindings_var_udid)',
+      sql: 'SELECT ios_devices.* FROM ios_devices INNER JOIN device_app_bindings ON device_app_bindings.ud_id = ios_devices.ud_id WHERE device_app_bindings.variant_id = ? ORDER BY ios_devices.created_at DESC LIMIT 100',
+      params: ['var_1'],
+      mustHave: ['COVERING INDEX idx_bindings_var_udid'],
+      forbid: ['SCAN device_app_bindings', 'SCAN ios_devices'],
+    },
+    {
+      name: 'device_app_bindings by variant_id cascade DELETE',
+      sql: 'DELETE FROM device_app_bindings WHERE variant_id = ?',
+      params: ['var_1'],
+      mustHave: ['idx_bindings_var_udid'],
+      forbid: ['SCAN device_app_bindings'],
+    },
+    {
+      name: 'ud_id_nonces by browser_token_hash + used (idx_nonces_token_used)',
+      sql: 'SELECT device_id FROM ud_id_nonces WHERE browser_token_hash = ? AND used = 1 AND expires_at > ? LIMIT 1',
+      params: ['hash_1', '2026-06-01T00:00:00.000Z'],
+      mustHave: ['idx_nonces_token_used'],
+      forbid: ['SCAN ud_id_nonces'],
+    },
+    {
+      name: 'variants by platform AdminListIOSVariants (idx_variants_plat_created)',
+      sql: "SELECT v.id, v.identifier, p.name FROM variants v INNER JOIN products p ON p.id = v.product_id WHERE v.platform = 'ios' ORDER BY v.created_at ASC",
+      params: [],
+      mustHave: ['idx_variants_plat_created'],
+      forbid: ['SCAN variants', 'USE TEMP B-TREE'],
+    },
+    {
+      name: 'variants by product_id + published ProductDetail (idx_variants_prod_pub_sort)',
+      sql: 'SELECT * FROM variants WHERE product_id = ? AND published = 1 ORDER BY sort_order ASC, created_at ASC',
+      params: ['prd_1'],
+      mustHave: ['idx_variants_prod_pub_sort'],
+      forbid: ['SCAN variants', 'USE TEMP B-TREE'],
+    },
+    {
+      name: 'variants by product_id loadWebhookVariants',
+      sql: 'SELECT id, platform, arch, published FROM variants WHERE product_id = ?',
+      params: ['prd_1'],
+      mustHave: ['SEARCH variants USING INDEX idx_variants_prod_'],
+      forbid: ['SCAN variants'],
+    },
+    {
+      name: 'variants by product_id cascade DELETE',
+      sql: 'DELETE FROM variants WHERE product_id = ?',
+      params: ['prd_1'],
+      mustHave: ['SEARCH variants USING INDEX idx_variants_prod_'],
+      forbid: ['SCAN variants'],
+    },
+  ]
+
+  for (const c of checks) {
+    const plan = explain(db, c.sql, c.params)
+    for (const want of c.mustHave) {
+      assert.ok(plan.includes(want), `${c.name}: plan "${plan}" missing "${want}"`)
+    }
+    for (const bad of c.forbid) {
+      assert.equal(plan.includes(bad), false, `${c.name}: plan "${plan}" unexpectedly contains "${bad}"`)
+    }
+  }
+})
