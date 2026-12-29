@@ -327,9 +327,7 @@ async function buildUploadResultPayload(
     release: formatRelease(rel),
     urls: {
       page: `${domains.primary}/products/${pKey}`,
-      release_page: `${domains.primary}/products/${pKey}?r=${rel.id}&variant=${v.id}`,
-      download: `${domains.downloadBase}/d/${rel.id}`,
-      ios_manifest: `${domains.primary}/ios/${rel.id}/manifest.plist`,
+      release_page: `${domains.primary}/products/${pKey}?r=${rel.id}`,
     },
   }
 }
@@ -1399,7 +1397,18 @@ export async function handleStandaloneRoute(req: Request, env: Env, url: URL): P
         vals.push(r.id)
         await env.DB.prepare(`UPDATE releases SET ${sets.join(', ')} WHERE id = ?`).bind(...vals).run()
         const updated = (await env.DB.prepare('SELECT * FROM releases WHERE id = ? LIMIT 1').bind(r.id).first<ReleaseRow>())!
-        return okResponse({ release: { ...formatRelease(updated), variant_id: updated.variant_id } })
+        const relOut: Record<string, unknown> = { ...formatRelease(updated), variant_id: updated.variant_id }
+        const resp: Record<string, unknown> = { release: relOut }
+        const prod = await findProduct(env, v.product_id)
+        if (prod) {
+          const domains = resolvePublicDomains(env, await loadSettings(env), req)
+          const pageURL = `${domains.primary}/products/${productPathKey(prod)}`
+          const releaseURL = `${pageURL}?r=${updated.id}`
+          relOut.release_url = releaseURL
+          resp.page_url = pageURL
+          resp.release_url = releaseURL
+        }
+        return okResponse(resp)
       }
       await env.DB.batch([
         env.DB.prepare('DELETE FROM provisioning_profiles WHERE release_id = ?').bind(r.id),

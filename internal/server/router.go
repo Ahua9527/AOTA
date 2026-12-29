@@ -156,7 +156,7 @@ func RegisterRoutes(g *gin.Engine, db *gorm.DB, cfg *config.Config) {
 	member.GET("/variants/:variantID/stats", owned, handlers.AdminGetVariantStats(db))
 	member.PUT("/variants/:variantID", owned, handlers.AdminUpdateVariant(db))
 	member.DELETE("/variants/:variantID", owned, handlers.AdminDeleteVariant(db))
-	member.PUT("/releases/:releaseID", owned, handlers.AdminUpdateRelease(db))
+	member.PUT("/releases/:releaseID", owned, handlers.AdminUpdateRelease(db, cfg))
 	member.POST("/releases/:releaseID/resign", owned, handlers.AdminResignRelease(db, cfg))
 	member.DELETE("/releases/:releaseID", owned, handlers.AdminDeleteRelease(db))
 	member.GET("/upload-config", handlers.GetUploadConfig(db, cfg))

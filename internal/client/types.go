@@ -67,6 +67,7 @@ type ProductSummary struct {
 	IconURL         string     `json:"icon_url,omitempty"`
 	IconCustom      bool       `json:"icon_custom,omitempty"`
 	Published       bool       `json:"published"`
+	PageURL         string     `json:"page_url,omitempty"`
 	VariantCount    int        `json:"variant_count,omitempty"`
 	Platforms       []string   `json:"platforms,omitempty"`
 	Downloads       int64      `json:"downloads,omitempty"`
@@ -112,6 +113,7 @@ type Release struct {
 	FileName            string               `json:"file_name,omitempty"`
 	SHA256              string               `json:"sha256,omitempty"`
 	LANOnly             bool                 `json:"lan_only,omitempty"`
+	ReleaseURL          string               `json:"release_url,omitempty"`
 	ProvisioningProfile *ProvisioningProfile `json:"provisioning_profile,omitempty"`
 }
 
@@ -167,18 +169,21 @@ type VariantInput struct {
 type VariantStatsData struct {
 	Product  ProductSummary `json:"product"`
 	Variant  Variant        `json:"variant"`
+	PageURL  string         `json:"page_url,omitempty"`
 	Releases []Release      `json:"releases"`
 }
 
 type ResignReleaseResult struct {
-	ReleaseID string `json:"release_id"`
-	VariantID string `json:"variant_id"`
-	ProductID string `json:"product_id"`
-	Version   string `json:"version"`
-	Build     int64  `json:"build"`
-	Status    string `json:"status"`
-	Via       string `json:"via"`
-	SHA256    string `json:"sha256"`
+	ReleaseID  string `json:"release_id"`
+	VariantID  string `json:"variant_id"`
+	ProductID  string `json:"product_id"`
+	Version    string `json:"version"`
+	Build      int64  `json:"build"`
+	Status     string `json:"status"`
+	Via        string `json:"via"`
+	SHA256     string `json:"sha256"`
+	PageURL    string `json:"page_url,omitempty"`
+	ReleaseURL string `json:"release_url,omitempty"`
 }
 
 type ProductIconResult struct {
@@ -229,9 +234,6 @@ type UploadResult struct {
 	URLs struct {
 		Page        string `json:"page"`
 		ReleasePage string `json:"release_page"`
-		Download    string `json:"download"`
-		IOSManifest string `json:"ios_manifest,omitempty"`
-		IOSInstall  string `json:"ios_install,omitempty"`
 	} `json:"urls"`
 	// Replayed means an earlier attempt with the same request key recorded
 	// this release; this one recorded nothing.
