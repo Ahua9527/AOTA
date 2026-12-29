@@ -350,6 +350,8 @@ func (a *App) runReleaseList(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	detail.Product.AccessMode = normalizeAccessMode(detail.Product.AccessMode)
+	sparkleFeed := resolveSparkleFeed(detail.Product, detail.Variants, detail.SparkleFeed, res.Server)
 	pageURL := productPageURL(res.Server, detail.Product)
 	detail.Product.PageURL = pageURL
 	var items []map[string]any
@@ -366,6 +368,9 @@ func (a *App) runReleaseList(ctx context.Context, args []string) error {
 				"download_count": r.DownloadCount, "file_name": r.FileName, "created_at": r.CreatedAt.Format("2006-01-02T15:04:05Z07:00"),
 				"lan_only": r.LANOnly, "release_url": relURL,
 			}
+			if r.SparkleEdSignature != "" {
+				it["sparkle_ed_signature"] = r.SparkleEdSignature
+			}
 			if r.ProvisioningProfile != nil {
 				it["provisioning_profile"] = r.ProvisioningProfile
 			}
@@ -380,7 +385,7 @@ func (a *App) runReleaseList(ctx context.Context, args []string) error {
 	if !a.Global.JSON && pageURL != "" {
 		fmt.Fprintf(a.Stdout, "Page URL: %s\n", pageURL)
 	}
-	return a.emitTable(map[string]any{"product": detail.Product, "page_url": pageURL, "items": items, "total": len(items)},
+	return a.emitTable(map[string]any{"product": detail.Product, "page_url": pageURL, "sparkle_feed": sparkleFeed, "items": items, "total": len(items)},
 		"No releases found.", "RELEASE ID\tPLATFORM\tARCH\tVERSION\tBUILD\tDOWNLOADS\tSTATUS\tFILE\tRELEASE URL", rows, "%s\t%s\t%s\t%s\t%d\t%d\t%s\t%s\t%s")
 }
 

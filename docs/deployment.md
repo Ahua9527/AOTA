@@ -51,7 +51,9 @@ curl -fsS http://127.0.0.1:8000/healthz
 
 ### Sparkle appcast for macOS
 
-For a public product, configure Sparkle 2 with `https://your-domain.example/sparkle/<product-slug>/appcast.xml`. Generate the EdDSA signature on the build host and pass it with `--sparkle-ed-signature` or `sparkle_ed_signature` in the release manifest. The server preserves the package and publisher-provided signature, and does not perform macOS signing, notarization, or Sparkle private-key signing. Releases without a Sparkle signature remain publishable and are listed without `sparkle:edSignature`.
+AOTA serves a public Sparkle 2 appcast at `https://your-domain.example/sparkle/<product-slug>/appcast.xml` **only when `published=true`, `access_mode=public`, and at least one `macos` variant is published**. Generate the EdDSA signature on the build host and pass it with `--sparkle-ed-signature` or `sparkle_ed_signature` in the release manifest. The server preserves the package and publisher-provided signature, and does not perform macOS signing, notarization, or Sparkle private-key signing. Releases without a Sparkle signature remain publishable and are listed without `sparkle:edSignature`.
+
+When password (`password`) or share-link (`link`) access protection is enabled, `/sparkle/<product-slug>/appcast.xml` intentionally returns HTTP `404` so protected artifacts and release metadata are never exposed publicly (unauthenticated Sparkle client update checks and CI polling `appcast.xml` will not work). Under protected distribution, inspect `access_mode`, `sparkle_feed`, existing macOS versions/builds, and `sparkle_ed_signature` via authenticated CLI (`aota product inspect <slug> --json`, `aota release list <slug> --platform macos --json`) or MCP (`aota_inspect_product`).
 
 ### Reverse Proxy (HTTPS Required for iOS OTA)
 

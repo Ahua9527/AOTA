@@ -27,11 +27,12 @@ type mcpCreateProductInput struct {
 }
 
 type mcpProductReceipt struct {
-	ID        string `json:"id"`
-	Slug      string `json:"slug"`
-	Name      string `json:"name"`
-	Published bool   `json:"published"`
-	PageURL   string `json:"page_url"`
+	ID         string `json:"id"`
+	Slug       string `json:"slug"`
+	Name       string `json:"name"`
+	Published  bool   `json:"published"`
+	AccessMode string `json:"access_mode"`
+	PageURL    string `json:"page_url"`
 }
 
 type mcpEnsureVariantInput struct {
@@ -85,6 +86,7 @@ type mcpInspectVariant struct {
 
 type mcpInspectOutput struct {
 	Product         mcpProductReceipt      `json:"product"`
+	SparkleFeed     SparkleFeedStatus      `json:"sparkle_feed"`
 	Variants        []mcpInspectVariant    `json:"variants"`
 	DetectedIssues  []mcpDetectedIssueItem `json:"detected_issues,omitempty"`
 	IssueReportHint string                 `json:"issue_report_hint,omitempty"`
@@ -193,6 +195,12 @@ Publishing, unpublishing, and deleting change what testers see; do them only whe
 Sharing links: after publishing, updating, re-signing, or inspecting products/releases, share only the install page
 URL (<server>/products/<slug> or <server>/products/<slug>?r=<release_id>, returned as page_url / release_url).
 Never construct or return /d/<release_id>, /ios/<release_id>/manifest.plist, or itms-services:// direct links.
+Public macOS Sparkle feeds (/sparkle/<slug>/appcast.xml) are served only when a product is published with
+access_mode "public" and has a published macOS variant. When access_mode is "password" or "link", unauthenticated
+appcast.xml intentionally returns HTTP 404 to protect artifacts and metadata: inspect product.access_mode and
+sparkle_feed from aota_inspect_product, and read macOS versions, builds, and sparkle_ed_signature values via
+authenticated aota_inspect_product or CLI (aota product inspect --json / aota release list --json) instead of
+polling public appcast.xml.
 Notification webhooks (DingTalk robot or generic JSON) can be configured and tested per product with
 aota_get_product_webhook, aota_set_product_webhook, aota_test_product_webhook, and aota_delete_product_webhook,
 and (with an admin token) globally for pending iOS UDID alerts with aota_get_admin_webhook, aota_set_admin_webhook,
@@ -254,8 +262,8 @@ func NewMCPServer(db *gorm.DB, cfg *config.Config, principal *middleware.Princip
 	readOnly := &mcp.ToolAnnotations{ReadOnlyHint: true}
 	isDestructive := true
 	destructive := &mcp.ToolAnnotations{DestructiveHint: &isDestructive}
-	mcp.AddTool(srv, &mcp.Tool{Name: "aota_list_products", Description: "List or search products you can access, with variant counts, platforms, downloads, and the latest version.", Annotations: readOnly}, t.list)
-	mcp.AddTool(srv, &mcp.Tool{Name: "aota_inspect_product", Description: "Inspect a product, including empty variants and every release with download counts, channel, changelog, and install page links (page_url and release_url).", Annotations: readOnly}, t.inspect)
+	mcp.AddTool(srv, &mcp.Tool{Name: "aota_list_products", Description: "List or search products you can access, with access_mode, Sparkle feed status, variant counts, platforms, downloads, and the latest version.", Annotations: readOnly}, t.list)
+	mcp.AddTool(srv, &mcp.Tool{Name: "aota_inspect_product", Description: "Inspect a product, including access_mode, public Sparkle appcast availability (sparkle_feed), empty variants, and every release with download counts, channel, changelog, Sparkle EdDSA signatures, and install page links (page_url and release_url).", Annotations: readOnly}, t.inspect)
 	mcp.AddTool(srv, &mcp.Tool{Name: "aota_create_product", Description: "Create a new unpublished product. An occupied slug receives a numeric suffix; use the returned slug."}, t.create)
 	mcp.AddTool(srv, &mcp.Tool{Name: "aota_ensure_variant", Description: "Find or create a platform variant keyed by platform, architecture, installer type, and identifier. Use the returned ID to upload an artifact with the AOTA CLI.", Annotations: &mcp.ToolAnnotations{IdempotentHint: true}}, t.ensureVariant)
 	mcp.AddTool(srv, &mcp.Tool{Name: "aota_update_product", Description: "Change a product's name, slug, description, or release retention. Omitted fields are kept.", Annotations: &mcp.ToolAnnotations{IdempotentHint: true}}, t.updateProduct)
@@ -393,6 +401,10 @@ func (t *mcpProductTools) list(ctx context.Context, _ *mcp.CallToolRequest, in m
 	primary := t.domains().Primary
 	for _, item := range items {
 		item["page_url"] = primary + "/products/" + coalesceFirstNonEmpty(item["slug"].(string), item["id"].(string))
+		if sf, ok := item["sparkle_feed"].(SparkleFeedStatus); ok && sf.PublicAvailable && strings.HasPrefix(sf.FeedURL, "/") {
+			sf.FeedURL = primary + sf.FeedURL
+			item["sparkle_feed"] = sf
+		}
 		delete(item, "icon_url")
 	}
 	return nil, mcpListOutput{Items: items, Total: total}, nil
@@ -474,7 +486,11 @@ func (t *mcpProductTools) inspect(ctx context.Context, _ *mcp.CallToolRequest, i
 		return nil, mcpInspectOutput{}, err
 	}
 	domains := t.domains()
-	out := mcpInspectOutput{Product: productReceipt(domains, p), Variants: make([]mcpInspectVariant, 0, len(variants))}
+	out := mcpInspectOutput{
+		Product:     productReceipt(domains, p),
+		SparkleFeed: productSparkleFeedStatus(p, variants, domains.Primary),
+		Variants:    make([]mcpInspectVariant, 0, len(variants)),
+	}
 	for _, v := range variants {
 		item := mcpInspectVariant{mcpVariantOutput: variantOutput(v), Releases: []mcpReleaseOutput{}}
 		for _, r := range releases[v.ID] {
@@ -903,7 +919,14 @@ func (t *mcpProductTools) release(db *gorm.DB, principal *middleware.Principal, 
 }
 
 func productReceipt(domains publicDomains, p store.Product) mcpProductReceipt {
-	return mcpProductReceipt{ID: p.ID, Slug: p.Slug, Name: p.Name, Published: p.Published, PageURL: productPageURL(domains, p)}
+	return mcpProductReceipt{
+		ID:         p.ID,
+		Slug:       p.Slug,
+		Name:       p.Name,
+		Published:  p.Published,
+		AccessMode: productAccessMode(p),
+		PageURL:    productPageURL(domains, p),
+	}
 }
 
 func variantOutput(v store.Variant) mcpVariantOutput {

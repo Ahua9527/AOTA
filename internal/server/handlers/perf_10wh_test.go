@@ -722,6 +722,7 @@ func referenceListAdminProducts(t *testing.T, db *gorm.DB, limit, offset int) ([
 		item := adminProductPayload(p)
 		item["variant_count"], item["platforms"], item["downloads"] = len(vs), platforms, downloadsByProd[p.ID]
 		item["ios_device_family"] = iosFamilyByProd[p.ID]
+		item["sparkle_feed"] = productSparkleFeedStatus(p, vs, "")
 		if lat, ok := latestByProd[p.ID]; ok {
 			item["latest_version"], item["latest_build"], item["latest_release_at"] = lat.Version, lat.Build, lat.CreatedAt
 		}

@@ -59,23 +59,33 @@ type UploadConfigData struct {
 	UploadReceipts bool `json:"upload_receipts,omitempty"`
 }
 
+type SparkleFeedStatus struct {
+	PublicAvailable bool   `json:"public_available"`
+	Status          string `json:"status"`
+	FeedURL         string `json:"feed_url,omitempty"`
+	Reason          string `json:"reason,omitempty"`
+}
+
 type ProductSummary struct {
-	ID              string     `json:"id"`
-	Slug            string     `json:"slug"`
-	Name            string     `json:"name"`
-	Description     string     `json:"description,omitempty"`
-	IconURL         string     `json:"icon_url,omitempty"`
-	IconCustom      bool       `json:"icon_custom,omitempty"`
-	Published       bool       `json:"published"`
-	PageURL         string     `json:"page_url,omitempty"`
-	VariantCount    int        `json:"variant_count,omitempty"`
-	Platforms       []string   `json:"platforms,omitempty"`
-	Downloads       int64      `json:"downloads,omitempty"`
-	LatestVersion   string     `json:"latest_version,omitempty"`
-	LatestBuild     int64      `json:"latest_build,omitempty"`
-	LatestReleaseAt *time.Time `json:"latest_release_at,omitempty"`
-	CreatedAt       time.Time  `json:"created_at"`
-	UpdatedAt       time.Time  `json:"updated_at"`
+	ID              string             `json:"id"`
+	Slug            string             `json:"slug"`
+	Name            string             `json:"name"`
+	Description     string             `json:"description,omitempty"`
+	IconURL         string             `json:"icon_url,omitempty"`
+	IconCustom      bool               `json:"icon_custom,omitempty"`
+	Published       bool               `json:"published"`
+	AccessMode      string             `json:"access_mode,omitempty"`
+	PasswordSet     bool               `json:"password_set,omitempty"`
+	PageURL         string             `json:"page_url,omitempty"`
+	SparkleFeed     *SparkleFeedStatus `json:"sparkle_feed,omitempty"`
+	VariantCount    int                `json:"variant_count,omitempty"`
+	Platforms       []string           `json:"platforms,omitempty"`
+	Downloads       int64              `json:"downloads,omitempty"`
+	LatestVersion   string             `json:"latest_version,omitempty"`
+	LatestBuild     int64              `json:"latest_build,omitempty"`
+	LatestReleaseAt *time.Time         `json:"latest_release_at,omitempty"`
+	CreatedAt       time.Time          `json:"created_at"`
+	UpdatedAt       time.Time          `json:"updated_at"`
 }
 
 type ProductListData struct {
@@ -142,8 +152,9 @@ type Variant struct {
 }
 
 type ProductDetail struct {
-	Product  ProductSummary `json:"product"`
-	Variants []Variant      `json:"variants"`
+	Product     ProductSummary     `json:"product"`
+	Variants    []Variant          `json:"variants"`
+	SparkleFeed *SparkleFeedStatus `json:"sparkle_feed,omitempty"`
 }
 
 type ProductCreateInput struct {

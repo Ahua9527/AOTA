@@ -1121,3 +1121,213 @@ func BenchmarkHugeAccountSimulatedD1RTT(b *testing.B) {
 		})
 	}
 }
+
+func TestMCPSparkleFeedVisibilityAndAccessModes(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "aota.db")), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { sqlDB.Close() })
+	if err := store.AutoMigrate(db); err != nil {
+		t.Fatal(err)
+	}
+
+	router := gin.New()
+	ts := httptest.NewUnstartedServer(router)
+	t.Cleanup(ts.Close)
+	cfg := config.Default()
+	cfg.Auth.AdminTokens = []string{"test-admin"}
+	cfg.Server.MCPEnabled = true
+	cfg.Server.PrimaryDomain = "http://" + ts.Listener.Addr().String()
+	server.RegisterRoutes(router, db, cfg)
+	ts.Start()
+
+	ctx := t.Context()
+	mcpClient := mcp.NewClient(&mcp.Implementation{Name: "aota-test", Version: "1"}, nil)
+	transport := &mcp.StreamableClientTransport{
+		Endpoint:   ts.URL + "/mcp",
+		MaxRetries: -1,
+		HTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			req := r.Clone(r.Context())
+			req.Header.Set("Authorization", "Bearer test-admin")
+			return ts.Client().Transport.RoundTrip(req)
+		})},
+	}
+	session, err := mcpClient.Connect(ctx, transport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	call := func(name string, args map[string]any, out any) {
+		t.Helper()
+		res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if res.IsError || res.StructuredContent == nil {
+			t.Fatalf("%s: unexpected error/empty result: %+v", name, res.Content)
+		}
+		b, err := json.Marshal(res.StructuredContent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(b, out); err != nil {
+			t.Fatalf("%s decode: %v", name, err)
+		}
+	}
+
+	// 1. Draft product with no macOS variant -> no_macos_variant
+	var prod struct {
+		ID         string `json:"id"`
+		Slug       string `json:"slug"`
+		Published  bool   `json:"published"`
+		AccessMode string `json:"access_mode"`
+	}
+	call("aota_create_product", map[string]any{"name": "Sparkle MCP", "slug": "sparkle-mcp"}, &prod)
+	if prod.AccessMode != "public" || prod.Published {
+		t.Fatalf("unexpected created product receipt: %+v", prod)
+	}
+
+	type inspectResp struct {
+		Product struct {
+			ID         string `json:"id"`
+			Slug       string `json:"slug"`
+			Published  bool   `json:"published"`
+			AccessMode string `json:"access_mode"`
+		} `json:"product"`
+		SparkleFeed struct {
+			PublicAvailable bool   `json:"public_available"`
+			Status          string `json:"status"`
+			FeedURL         string `json:"feed_url"`
+			Reason          string `json:"reason"`
+		} `json:"sparkle_feed"`
+		Variants []struct {
+			ID       string `json:"id"`
+			Releases []struct {
+				ID                 string `json:"id"`
+				Version            string `json:"version"`
+				Build              int64  `json:"build"`
+				ReleaseURL         string `json:"release_url"`
+				SparkleEdSignature string `json:"sparkle_ed_signature"`
+			} `json:"releases"`
+		} `json:"variants"`
+	}
+
+	var ins inspectResp
+	call("aota_inspect_product", map[string]any{"product": prod.Slug}, &ins)
+	if ins.Product.AccessMode != "public" || ins.SparkleFeed.Status != "no_macos_variant" || ins.SparkleFeed.PublicAvailable || ins.SparkleFeed.FeedURL != "" {
+		t.Fatalf("expected no_macos_variant before adding macOS variant: %+v", ins)
+	}
+
+	// 2. Add macOS variant + signed release while still unpublished -> unpublished
+	var macVar struct {
+		ID string `json:"id"`
+	}
+	call("aota_ensure_variant", map[string]any{"product": prod.Slug, "platform": "macos", "arch": "arm64", "installer_type": "dmg"}, &macVar)
+	if err := db.Create(&store.Release{
+		ID:                 "rel_mac_sig",
+		VariantID:          macVar.ID,
+		Version:            "1.4.0",
+		Build:              140,
+		SparkleEdSignature: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	ins = inspectResp{}
+	call("aota_inspect_product", map[string]any{"product": prod.Slug}, &ins)
+	if ins.SparkleFeed.Status != "unpublished" || ins.SparkleFeed.PublicAvailable || ins.SparkleFeed.FeedURL != "" {
+		t.Fatalf("expected unpublished sparkle_feed: %+v", ins.SparkleFeed)
+	}
+
+	// 3. Publish product (public) -> available with full feed_url & 200 on appcast.xml
+	var pubReceipt struct {
+		Published  bool   `json:"published"`
+		AccessMode string `json:"access_mode"`
+	}
+	call("aota_publish_product", map[string]any{"product": prod.Slug}, &pubReceipt)
+	if !pubReceipt.Published || pubReceipt.AccessMode != "public" {
+		t.Fatalf("unexpected publish receipt: %+v", pubReceipt)
+	}
+
+	ins = inspectResp{}
+	call("aota_inspect_product", map[string]any{"product": prod.Slug}, &ins)
+	wantFeedURL := ts.URL + "/sparkle/" + prod.Slug + "/appcast.xml"
+	if !ins.SparkleFeed.PublicAvailable || ins.SparkleFeed.Status != "available" || ins.SparkleFeed.FeedURL != wantFeedURL {
+		t.Fatalf("expected available sparkle_feed (%s), got %+v", wantFeedURL, ins.SparkleFeed)
+	}
+
+	resp, err := ts.Client().Get(wantFeedURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("public appcast expected 200, got %d", resp.StatusCode)
+	}
+
+	// 4. Enable password and share-link access protection -> access_restricted in MCP + 404 on public appcast
+	for _, mode := range []string{"password", "link"} {
+		if err := db.Model(&store.Product{}).Where("id = ?", prod.ID).Updates(map[string]any{
+			"access_mode":   mode,
+			"password_hash": "pbkdf2-sha256$600000$salt$hash",
+		}).Error; err != nil {
+			t.Fatal(err)
+		}
+
+		ins = inspectResp{}
+		call("aota_inspect_product", map[string]any{"product": prod.Slug}, &ins)
+		if ins.Product.AccessMode != mode {
+			t.Fatalf("mode %s: product.access_mode = %q", mode, ins.Product.AccessMode)
+		}
+		if ins.SparkleFeed.PublicAvailable || ins.SparkleFeed.Status != "access_restricted" || ins.SparkleFeed.FeedURL != "" {
+			t.Fatalf("mode %s: unexpected sparkle_feed: %+v", mode, ins.SparkleFeed)
+		}
+		if !strings.Contains(ins.SparkleFeed.Reason, "404") || !strings.Contains(ins.SparkleFeed.Reason, "aota_inspect_product") {
+			t.Fatalf("mode %s: expected actionable reason mentioning 404 and aota_inspect_product, got %q", mode, ins.SparkleFeed.Reason)
+		}
+		if len(ins.Variants) != 1 || len(ins.Variants[0].Releases) != 1 || ins.Variants[0].Releases[0].SparkleEdSignature == "" {
+			t.Fatalf("mode %s: authenticated inspect should still expose macOS release and signature: %+v", mode, ins.Variants)
+		}
+		if wantRelURL := ts.URL + "/products/" + prod.Slug + "?r=rel_mac_sig"; ins.Variants[0].Releases[0].ReleaseURL != wantRelURL {
+			t.Fatalf("mode %s: release_url=%q, want %q", mode, ins.Variants[0].Releases[0].ReleaseURL, wantRelURL)
+		}
+
+		// Verify aota_list_products also surfaces access_mode & sparkle_feed summary.
+		var listed struct {
+			Items []struct {
+				Slug        string `json:"slug"`
+				AccessMode  string `json:"access_mode"`
+				SparkleFeed struct {
+					PublicAvailable bool   `json:"public_available"`
+					Status          string `json:"status"`
+				} `json:"sparkle_feed"`
+			} `json:"items"`
+		}
+		call("aota_list_products", map[string]any{"q": prod.Slug}, &listed)
+		if len(listed.Items) != 1 || listed.Items[0].AccessMode != mode || listed.Items[0].SparkleFeed.Status != "access_restricted" || listed.Items[0].SparkleFeed.PublicAvailable {
+			t.Fatalf("mode %s: unexpected aota_list_products summary: %+v", mode, listed)
+		}
+
+		// Public appcast MUST continue returning 404 without leaking protected artifacts!
+		for _, q := range []string{"", "?arch=arm64", "?arch=arm64&limit=100"} {
+			r, err := ts.Client().Get(wantFeedURL + q)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, _ := io.ReadAll(r.Body)
+			r.Body.Close()
+			if r.StatusCode != http.StatusNotFound {
+				t.Fatalf("mode %s GET %s%s: got %d, want 404 body=%s", mode, wantFeedURL, q, r.StatusCode, string(body))
+			}
+			if strings.Contains(string(body), "rel_mac_sig") {
+				t.Fatalf("mode %s leaked release ID in 404 response: %s", mode, string(body))
+			}
+		}
+	}
+}
