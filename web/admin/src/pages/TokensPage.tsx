@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
+import { useCallback, useDeferredValue, useEffect, useMemo, useState, type FormEvent } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Field, Modal, useFeedback } from '../components/Feedback'
+import { Field, useFeedback } from '../components/Feedback'
+import { Modal } from '../components/Modal'
 import { Icon } from '../components/Icon'
 import { CopyButton, EmptyState } from '../components/Primitives'
 import { copyText, createToken, deleteToken, getTokenSecret, listTokens, rotateToken, updateToken } from '../lib/api'
@@ -167,13 +168,14 @@ function TokenForm({
   const [name, setName] = useState(initial?.name || '')
   const [picked, setPicked] = useState<Set<string>>(() => new Set(initial?.product_ids || []))
   const [query, setQuery] = useState('')
+  const deferredQuery = useDeferredValue(query)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
   const shown = useMemo(() => {
-    const q = query.trim().toLowerCase()
+    const q = deferredQuery.trim().toLowerCase()
     return q ? products.filter((p) => p.name.toLowerCase().includes(q) || p.slug.toLowerCase().includes(q)) : products
-  }, [products, query])
+  }, [products, deferredQuery])
 
   const toggle = (id: string) => setPicked((cur) => { const n = new Set(cur); n.has(id) ? n.delete(id) : n.add(id); return n })
 

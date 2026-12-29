@@ -59,8 +59,26 @@ func TestSameS3Target(t *testing.T) {
 	if !sameS3Target("https://s3.example.com", "bucket", "HTTPS://S3.Example.COM:443/", "bucket") {
 		t.Error("normalized equivalent targets should match")
 	}
+	if !sameS3Target("http://S3.EXAMPLE.COM:80/gateway", "bucket", "http://s3.example.com/gateway/", "bucket") {
+		t.Error("default port, uppercase host, and single trailing slash on path prefix should match")
+	}
+	if !sameS3Target("https://S3.EXAMPLE.COM:9000/prefix/gw", "bucket", "https://s3.example.com:9000/prefix/gw/", "bucket") {
+		t.Error("custom port with uppercase host and normalized path prefix should match")
+	}
+	if sameS3Target("https://s3.example.com:9000/gw", "bucket", "https://s3.example.com/gw", "bucket") {
+		t.Error("custom port must not match default port")
+	}
+	if sameS3Target("https://s3.example.com:80", "bucket", "https://s3.example.com", "bucket") {
+		t.Error("non-default port 80 on https must not match default 443")
+	}
+	if sameS3Target("http://s3.example.com", "bucket", "https://s3.example.com", "bucket") {
+		t.Error("distinct schemes must not match")
+	}
 	if sameS3Target("https://s3.example.com/gw//", "bucket", "https://s3.example.com/gw/", "bucket") {
 		t.Error("distinct gateway slash paths must not match")
+	}
+	if sameS3Target("https://s3.example.com/Gateway", "bucket", "https://s3.example.com/gateway", "bucket") {
+		t.Error("path prefix case differences must not match")
 	}
 	if sameS3Target("https://s3.example.com", "bucket", "https://s3.example.com", "Bucket") {
 		t.Error("distinct bucket case must not match")
@@ -633,13 +651,25 @@ func TestDirectUploadLegacySessionWithoutRecordedTarget(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Drain any leftover wake signal from earlier tests before completing.
+	select {
+	case <-directUploadWake:
+	default:
+	}
+
 	// Legacy complete + process succeeds on current S3.
 	rr := postCompleteDirectUpload(t, db, cfg, legacy.ID, []gin.H{{"number": 1, "etag": `"e1"`}})
 	if rr.Code != http.StatusAccepted {
 		t.Fatalf("legacy CompleteDirectUpload = %d %s, want 202", rr.Code, rr.Body)
 	}
-	if queuedID := <-directUploadQueue; queuedID != legacy.ID {
-		t.Fatalf("queued upload ID = %s, want %s", queuedID, legacy.ID)
+	select {
+	case <-directUploadWake:
+	case <-time.After(time.Second):
+		t.Fatal("expected directUploadWake signal after CompleteDirectUpload")
+	}
+	var queued store.UploadSession
+	if err := db.First(&queued, "id = ?", legacy.ID).Error; err != nil || queued.Status != directProcessing {
+		t.Fatalf("queued session = %+v (err=%v), want status=%s", queued, err, directProcessing)
 	}
 	processDirectUpload(db, cfg, legacy.ID)
 

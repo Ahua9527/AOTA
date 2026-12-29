@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -28,11 +29,17 @@ import (
 // downloads it once to parse and sign it, and uploads it again only when
 // signing changed it. This keeps large packages off a slow server uplink.
 const (
-	directPartSize       = 16 << 20
-	directMaxParts       = 10000
-	directURLTTL         = 24 * time.Hour
-	directProcessTimeout = 2 * time.Hour
-	directKeepFinished   = 7 * 24 * time.Hour
+	directPartSize           = 16 << 20
+	directMaxParts           = 10000
+	directURLTTL             = 24 * time.Hour
+	directProcessTimeout     = 2 * time.Hour
+	directKeepFinished       = 7 * 24 * time.Hour
+	cleanupBatchSize         = 500
+	cleanupDBDeleteChunk     = 80
+	expireUploadBatchSize    = 200
+	expireUploadDBChunk      = 80
+	expireUploadAbortWorkers = 12
+	directUploadDrainBatch   = 100
 
 	directUploading  = "uploading"
 	directProcessing = "processing"
@@ -40,7 +47,14 @@ const (
 	directFailed     = "failed"
 )
 
-var directUploadQueue = make(chan string, 64)
+var directUploadWake = make(chan struct{}, 1)
+
+func wakeDirectUploadWorker() {
+	select {
+	case directUploadWake <- struct{}{}:
+	default:
+	}
+}
 
 type directUploadRequest struct {
 	VariantID          string `json:"variant_id"`
@@ -263,7 +277,7 @@ func CompleteDirectUpload(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 		if cfg.Server.Serverless {
 			dispatchServerlessJob(c.Request.Context(), cfg, "upload", s.ID)
 		} else {
-			go func() { directUploadQueue <- s.ID }()
+			wakeDirectUploadWorker()
 		}
 		okJSON(c, http.StatusAccepted, directUploadView(c, db, cfg, s))
 	}
@@ -334,27 +348,72 @@ func failDirectUpload(db *gorm.DB, cfg *config.Config, id string, fail *uploadFa
 }
 
 // RunDirectUploads processes completed direct uploads one at a time, so a
-// small server is not flooded, and expires uploads that were never completed.
-// Uploads that were processing when the server stopped are processed again.
+// small server is not flooded, while expiring abandoned uploads and retrying
+// orphan cleanups on a dedicated goroutine so slow uploads cannot starve
+// background maintenance. Uploads that were processing when the server
+// stopped are drained immediately from the database.
 func RunDirectUploads(db *gorm.DB, cfg *config.Config) {
-	var pending []string
-	if err := db.Model(&store.UploadSession{}).Where("status = ?", directProcessing).Order("updated_at").Pluck("id", &pending).Error; err != nil {
-		log.Printf("[direct-upload] list pending uploads: %v", err)
-	}
-	for _, id := range pending {
-		processDirectUpload(db, cfg, id)
-	}
-	expireDirectUploads(db, cfg)
-	retryObjectCleanups(db, cfg)
-	ticker := time.NewTicker(time.Hour)
-	defer ticker.Stop()
+	runDirectUploadsLoop(context.Background(), db, cfg, time.Hour)
+}
+
+func runDirectUploadsLoop(ctx context.Context, db *gorm.DB, cfg *config.Config, cleanupInterval time.Duration) {
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		expireDirectUploads(db, cfg)
+		retryObjectCleanups(db, cfg)
+		ticker := time.NewTicker(cleanupInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				expireDirectUploads(db, cfg)
+				retryObjectCleanups(db, cfg)
+			}
+		}
+	}()
+	defer wg.Wait()
+
+	drainPendingDirectUploads(ctx, db, cfg)
 	for {
 		select {
-		case id := <-directUploadQueue:
+		case <-ctx.Done():
+			return
+		case <-directUploadWake:
+			drainPendingDirectUploads(ctx, db, cfg)
+		}
+	}
+}
+
+func drainPendingDirectUploads(ctx context.Context, db *gorm.DB, cfg *config.Config) {
+	attempted := make(map[string]struct{})
+	for ctx.Err() == nil {
+		var pending []string
+		if err := db.Model(&store.UploadSession{}).
+			Where("status = ?", directProcessing).
+			Order("updated_at ASC, id ASC").
+			Limit(directUploadDrainBatch).
+			Pluck("id", &pending).Error; err != nil {
+			log.Printf("[direct-upload] list pending uploads: %v", err)
+			return
+		}
+		progressed := false
+		for _, id := range pending {
+			if ctx.Err() != nil {
+				return
+			}
+			if _, seen := attempted[id]; seen {
+				continue
+			}
+			attempted[id] = struct{}{}
+			progressed = true
 			processDirectUpload(db, cfg, id)
-		case <-ticker.C:
-			expireDirectUploads(db, cfg)
-			retryObjectCleanups(db, cfg)
+		}
+		if !progressed {
+			return
 		}
 	}
 }
@@ -432,43 +491,118 @@ func deleteAttemptObject(ctx context.Context, db *gorm.DB, cloud *s3client.Clien
 	enqueueObjectCleanup(db, key, cloud.Endpoint(), cloud.Bucket())
 }
 
+type cleanupTargetKey struct {
+	endpoint string
+	bucket   string
+}
+
 // retryObjectCleanups deletes the objects deleteAttemptObject could not. A task
 // runs only when its recorded endpoint and bucket reach the same S3 target as
 // the current settings (see s3client.Target), so a storage switch never
 // deletes from a different store. The other tasks stay queued.
 func retryObjectCleanups(db *gorm.DB, cfg *config.Config) {
-	var items []store.ObjectCleanup
-	if err := db.Find(&items).Error; err != nil || len(items) == 0 {
-		return
-	}
-	settings, _ := getCachedSettings(db)
-	cloud, err := cleanupS3Client(cfg, settings)
-	if err != nil {
-		log.Printf("[upload] %d objects wait for deletion: %v", len(items), err)
-		return
-	}
-	current, err := s3client.Target(cloud.Endpoint(), cloud.Bucket())
-	if err != nil {
-		log.Printf("[upload] %d objects wait for deletion: %v", len(items), err)
-		return
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	for _, item := range items {
-		if item.S3Endpoint == "" && item.S3Bucket == "" {
-			if settings.StorageType != "s3" {
+
+	var (
+		cloud       *s3client.Client
+		current     string
+		settings    store.SystemSettings
+		initialized bool
+		targetCache = make(map[cleanupTargetKey]bool)
+		hasCursor   bool
+		lastKey     string
+		lastEP      string
+		lastBkt     string
+	)
+
+	for ctx.Err() == nil {
+		q := db.Order("object_key ASC, s3_endpoint ASC, s3_bucket ASC").Limit(cleanupBatchSize)
+		if hasCursor {
+			q = q.Where(
+				"(object_key > ?) OR (object_key = ? AND s3_endpoint > ?) OR (object_key = ? AND s3_endpoint = ? AND s3_bucket > ?)",
+				lastKey, lastKey, lastEP, lastKey, lastEP, lastBkt,
+			)
+		}
+		var items []store.ObjectCleanup
+		if err := q.Find(&items).Error; err != nil || len(items) == 0 {
+			return
+		}
+
+		if !initialized {
+			settings, _ = getCachedSettings(db)
+			var err error
+			cloud, err = cleanupS3Client(cfg, settings)
+			if err != nil {
+				log.Printf("[upload] %d objects wait for deletion: %v", len(items), err)
+				return
+			}
+			current, err = s3client.Target(cloud.Endpoint(), cloud.Bucket())
+			if err != nil {
+				log.Printf("[upload] %d objects wait for deletion: %v", len(items), err)
+				return
+			}
+			initialized = true
+		}
+
+		last := items[len(items)-1]
+		lastKey, lastEP, lastBkt = last.ObjectKey, last.S3Endpoint, last.S3Bucket
+		hasCursor = true
+
+		grouped := make(map[cleanupTargetKey][]string)
+		var groupOrder []cleanupTargetKey
+		for _, item := range items {
+			tk := cleanupTargetKey{endpoint: item.S3Endpoint, bucket: item.S3Bucket}
+			match, checked := targetCache[tk]
+			if !checked {
+				if item.S3Endpoint == "" && item.S3Bucket == "" {
+					match = settings.StorageType == "s3"
+				} else {
+					target, err := s3client.Target(item.S3Endpoint, item.S3Bucket)
+					match = err == nil && target == current
+					if !match {
+						log.Printf("[upload] skip cleanup %s: target %s/%s is not the current store %s; keeping task", item.ObjectKey, item.S3Endpoint, item.S3Bucket, current)
+					}
+				}
+				targetCache[tk] = match
+			}
+			if !match {
 				continue
 			}
-		} else if target, err := s3client.Target(item.S3Endpoint, item.S3Bucket); err != nil || target != current {
-			log.Printf("[upload] skip cleanup %s: target %s/%s is not the current store %s; keeping task", item.ObjectKey, item.S3Endpoint, item.S3Bucket, current)
-			continue
+			if _, exists := grouped[tk]; !exists {
+				groupOrder = append(groupOrder, tk)
+			}
+			grouped[tk] = append(grouped[tk], item.ObjectKey)
 		}
-		if err := cloud.Delete(ctx, item.ObjectKey); err != nil {
-			log.Printf("[upload] delete %s: %v; will retry", item.ObjectKey, err)
-			continue
+
+		for _, tk := range groupOrder {
+			if ctx.Err() != nil {
+				return
+			}
+			keys := grouped[tk]
+			deleted, delErr := cloud.DeleteObjects(ctx, keys)
+			if delErr != nil {
+				log.Printf("[upload] delete %d objects for %s/%s (%d confirmed): %v; remaining will retry", len(keys), tk.endpoint, tk.bucket, len(deleted), delErr)
+			}
+			if len(deleted) == 0 {
+				continue
+			}
+			if err := db.Transaction(func(tx *gorm.DB) error {
+				for i := 0; i < len(deleted); i += cleanupDBDeleteChunk {
+					end := min(i+cleanupDBDeleteChunk, len(deleted))
+					if err := tx.Where("s3_endpoint = ? AND s3_bucket = ? AND object_key IN ?", tk.endpoint, tk.bucket, deleted[i:end]).
+						Delete(&store.ObjectCleanup{}).Error; err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				log.Printf("[upload] forget %d deleted objects: %v", len(deleted), err)
+			}
 		}
-		if err := db.Delete(&store.ObjectCleanup{}, "object_key = ? AND s3_endpoint = ? AND s3_bucket = ?", item.ObjectKey, item.S3Endpoint, item.S3Bucket).Error; err != nil {
-			log.Printf("[upload] forget deleted %s: %v", item.ObjectKey, err)
+
+		if len(items) < cleanupBatchSize {
+			return
 		}
 	}
 }
@@ -583,23 +717,105 @@ func downloadS3Object(ctx context.Context, cloud *s3client.Client, key, filename
 // forgets finished ones after a week.
 func expireDirectUploads(db *gorm.DB, cfg *config.Config) {
 	var stale []store.UploadSession
-	if err := db.Where("status = ? AND created_at < ?", directUploading, time.Now().Add(-directURLTTL)).Find(&stale).Error; err != nil {
+	if err := db.Where("status = ? AND created_at < ?", directUploading, time.Now().Add(-directURLTTL)).
+		Order("created_at ASC, id ASC").
+		Limit(expireUploadBatchSize).
+		Find(&stale).Error; err != nil {
 		log.Printf("[direct-upload] list stale uploads: %v", err)
 		return
 	}
 	if len(stale) > 0 {
 		settings, _ := getCachedSettings(db)
 		cloud, cloudErr := directUploadClient(cfg, settings)
-		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-		defer cancel()
-		for _, s := range stale {
-			canAbort := cloudErr == nil && ((s.S3Endpoint == "" && s.S3Bucket == "") || sameS3Target(s.S3Endpoint, s.S3Bucket, cloud.Endpoint(), cloud.Bucket()))
-			if canAbort {
-				if err := cloud.AbortMultipartUpload(ctx, s.ObjectKey, s.MultipartID); err != nil {
-					log.Printf("[direct-upload] %s: abort upload: %v", s.ID, err)
+		var currentTarget string
+		if cloudErr == nil {
+			if target, err := s3client.Target(cloud.Endpoint(), cloud.Bucket()); err == nil {
+				currentTarget = target
+			}
+		}
+
+		toAbort := make([]store.UploadSession, 0, len(stale))
+		if cloudErr == nil {
+			targetCache := make(map[cleanupTargetKey]bool)
+			for _, s := range stale {
+				var canAbort bool
+				if s.S3Endpoint == "" && s.S3Bucket == "" {
+					canAbort = true
+				} else if currentTarget != "" {
+					tk := cleanupTargetKey{endpoint: s.S3Endpoint, bucket: s.S3Bucket}
+					match, checked := targetCache[tk]
+					if !checked {
+						target, err := s3client.Target(s.S3Endpoint, s.S3Bucket)
+						match = err == nil && target == currentTarget
+						targetCache[tk] = match
+					}
+					canAbort = match
+				}
+				if canAbort {
+					toAbort = append(toAbort, s)
 				}
 			}
-			failDirectUpload(db, cfg, s.ID, &uploadFailure{http.StatusGone, "UPLOAD_EXPIRED", "the upload was not completed in time"})
+		}
+
+		if len(toAbort) > 0 {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			jobs := make(chan store.UploadSession, len(toAbort))
+			for _, s := range toAbort {
+				jobs <- s
+			}
+			close(jobs)
+
+			var wg sync.WaitGroup
+			workers := min(expireUploadAbortWorkers, len(toAbort))
+			for w := 0; w < workers; w++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for s := range jobs {
+						if ctx.Err() != nil {
+							return
+						}
+						if err := cloud.AbortMultipartUpload(ctx, s.ObjectKey, s.MultipartID); err != nil {
+							log.Printf("[direct-upload] %s: abort upload: %v", s.ID, err)
+						}
+					}
+				}()
+			}
+			wg.Wait()
+			cancel()
+		}
+
+		expiredFail := &uploadFailure{http.StatusGone, "UPLOAD_EXPIRED", "the upload was not completed in time"}
+		ids := make([]string, len(stale))
+		for i, s := range stale {
+			ids[i] = s.ID
+		}
+		if err := db.Transaction(func(tx *gorm.DB) error {
+			for i := 0; i < len(ids); i += expireUploadDBChunk {
+				end := min(i+expireUploadDBChunk, len(ids))
+				if err := tx.Model(&store.UploadSession{}).
+					Where("id IN ? AND status = ?", ids[i:end], directUploading).
+					Updates(map[string]any{
+						"status":        directFailed,
+						"error_status":  expiredFail.Status,
+						"error_code":    expiredFail.Code,
+						"error_message": expiredFail.Message,
+					}).Error; err != nil {
+					return err
+				}
+			}
+			for _, s := range stale {
+				recordUploadFailureIssue(nil, tx, cfg, expiredFail.Status, expiredFail.Code, expiredFail.Message, s.ProductID, s.VariantID, s.ReleaseID, map[string]string{
+					"direct_upload":     "true",
+					"upload_session_id": s.ID,
+					"file_ext":          detectFileExt(s.FileName),
+					"smart_upload":      strconv.FormatBool(s.Smart),
+					"version":           s.Version,
+				})
+			}
+			return nil
+		}); err != nil {
+			log.Printf("[direct-upload] mark %d stale uploads failed: %v", len(stale), err)
 		}
 	}
 	if err := db.Where("status IN ? AND updated_at < ?", []string{directDone, directFailed}, time.Now().Add(-directKeepFinished)).Delete(&store.UploadSession{}).Error; err != nil {

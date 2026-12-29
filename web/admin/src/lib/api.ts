@@ -126,10 +126,12 @@ export const createShareLink = (pid: string, input: { days: number; label?: stri
 export const deleteShareLink = (pid: string, id: string) => jsonReq<void>(`/admin/api/products/${enc(pid)}/share-links/${enc(id)}`, 'DELETE')
 export const testProductWebhook = (pid: string) => jsonReq<{ sent: boolean }>(`/admin/api/products/${enc(pid)}/webhook/test`, 'POST')
 
-export const listIOSDevices = (p: { q?: string; variantID?: string; limit?: number }) => {
-  const q = new URLSearchParams({ limit: String(p.limit || 300) })
+export const listIOSDevices = (p: { q?: string; variantID?: string; unregistered?: boolean; limit?: number; offset?: number } = {}) => {
+  const q = new URLSearchParams({ limit: String(p.limit ?? 300) })
   if (p.q) q.set('q', p.q)
   if (p.variantID) q.set('variant_id', p.variantID)
+  if (p.unregistered) q.set('unregistered', '1')
+  if (p.offset) q.set('offset', String(p.offset))
   return api<{ items: IOSDevice[]; total: number }>(`/admin/api/ios_devices?${q}`)
 }
 export const listIOSVariants = async (): Promise<IOSVariantOption[]> => (await api<{ items: IOSVariantOption[] }>('/admin/api/ios_variants')).items || []

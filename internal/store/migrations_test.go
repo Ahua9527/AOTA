@@ -425,3 +425,90 @@ func TestMigrateLegacyAppsEdgeCasesAndD1ParamLimit(t *testing.T) {
 		}
 	})
 }
+
+func TestAutoMigrateFastSkipWithOpenDBWALSplitPool(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wal_automigrate.db")
+	db, err := OpenDB(path)
+	if err != nil {
+		t.Fatalf("OpenDB: %v", err)
+	}
+	t.Cleanup(func() { _ = CloseDB(db) })
+
+	if walPoolFromDB(db) == nil {
+		t.Fatalf("expected file-backed OpenDB to use walSplitPool")
+	}
+
+	// First AutoMigrate on fresh WAL split pool.
+	if err := AutoMigrate(db); err != nil {
+		t.Fatalf("initial AutoMigrate: %v", err)
+	}
+	// Second AutoMigrate fast-skips via readDB on the same pool.
+	if err := AutoMigrate(db); err != nil {
+		t.Fatalf("fast-skip AutoMigrate: %v", err)
+	}
+
+	// Simulate schema drift + dropped index; full AutoMigrate must run DDL on
+	// writeDB and invalidate readDB so the restored index is immediately visible.
+	if err := db.Clauses(clause.OnConflict{UpdateAll: true}).Create(&ServerKey{
+		Name:  schemaFingerprintKey,
+		Value: []byte("v0:stale"),
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("DROP INDEX idx_products_published").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := AutoMigrate(db); err != nil {
+		t.Fatalf("drift repair AutoMigrate: %v", err)
+	}
+	var idxCount int64
+	if err := db.Raw("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_products_published'").Scan(&idxCount).Error; err != nil || idxCount != 1 {
+		t.Fatalf("expected restored index visible on readDB: count=%d err=%v", idxCount, err)
+	}
+
+	// Seed a legacy app + release while fingerprint matches; AutoMigrate must
+	// detect has_apps=1 via readDB, batch-migrate on writeDB, and immediately
+	// expose the migrated product/variant/release on readDB.
+	if err := db.Create(&App{ID: "app_wal_1", Platform: "ios", BundleID: "com.example.wal", Name: "WAL App", Published: true}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&Release{ID: "rel_wal_1", AppID: "app_wal_1", Version: "1.0.0", Build: 1}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := AutoMigrate(db); err != nil {
+		t.Fatalf("legacy migrate on walSplitPool: %v", err)
+	}
+	var rel Release
+	if err := db.Where("id = ?", "rel_wal_1").First(&rel).Error; err != nil || rel.VariantID == "" {
+		t.Fatalf("expected backfilled release on readDB: %+v err=%v", rel, err)
+	}
+
+	// Rollback object_cleanups created after fast-skip must also be imported
+	// cleanly across split read/write pools.
+	if err := db.Exec("CREATE TABLE object_cleanups (object_key text PRIMARY KEY, created_at datetime)").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("INSERT INTO object_cleanups (object_key, created_at) VALUES (?, ?)", "uploads/wal-rollback", time.Now().UTC()).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := AutoMigrate(db); err != nil {
+		t.Fatalf("rollback import on walSplitPool: %v", err)
+	}
+	var cleanupCount int64
+	if err := db.Model(&ObjectCleanup{}).Where("object_key = ?", "uploads/wal-rollback").Count(&cleanupCount).Error; err != nil || cleanupCount != 1 {
+		t.Fatalf("expected imported cleanup task visible on readDB: count=%d err=%v", cleanupCount, err)
+	}
+
+	// Reopening a fresh OpenDB(path) simulates a full server restart.
+	if err := CloseDB(db); err != nil {
+		t.Fatalf("CloseDB: %v", err)
+	}
+	db2, err := OpenDB(path)
+	if err != nil {
+		t.Fatalf("reopen OpenDB: %v", err)
+	}
+	t.Cleanup(func() { _ = CloseDB(db2) })
+	if err := AutoMigrate(db2); err != nil {
+		t.Fatalf("reopen AutoMigrate: %v", err)
+	}
+}

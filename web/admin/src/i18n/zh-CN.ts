@@ -32,6 +32,11 @@ const zhCN = {
     yesterday: '昨天',
     daysAgo: '{{count}} 天前',
     unnamedDevice: '未命名设备',
+    prevPage: '上一页',
+    nextPage: '下一页',
+    pageRange: '显示 {{from}}–{{to}} / 共 {{total}} 条',
+    pageOf: '第 {{page}} / {{pages}} 页',
+    paginationAria: '分页导航',
   },
   nav: {
     mainAria: '主导航',

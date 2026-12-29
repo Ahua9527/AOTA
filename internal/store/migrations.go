@@ -91,26 +91,42 @@ func OpenDBWithConfig(cfg *config.Config) (*gorm.DB, error) {
 
 // OpenDB opens SQLite with WAL, busy_timeout, prepared statements, and tuned PRAGMAs.
 //
-// Connection PRAGMAs go in the DSN so the driver applies them when it opens
-// each connection. Running them through the prepared-statement cache breaks
-// the database: go-sqlite3 leaves a statement that returned a row (busy_timeout,
-// journal_mode) active, the cache never closes it, and the single connection
-// then holds an open transaction, so no write ever commits.
+// File-backed databases use a split WAL pool (single writer with
+// _txlock=immediate + concurrent query-only readers with mmap) so slow reads
+// never block writes, /healthz pings, or concurrent point reads. In-memory
+// databases keep a single connection because separate pools cannot share one
+// private :memory: database.
+//
+// Connection PRAGMAs go in the DSN or connection-init hook so the driver
+// applies them when it opens each connection. Running row-returning PRAGMAs
+// through a prepared-statement cache breaks the database: go-sqlite3 leaves a
+// statement that returned a row (busy_timeout, journal_mode) active, the cache
+// never closes it, and the connection then holds an open transaction, so no
+// write ever commits.
 func OpenDB(dsn string) (*gorm.DB, error) {
 	lg := logger.New(log.New(os.Stderr, "\r\n", log.LstdFlags), logger.Config{
 		SlowThreshold:             200 * time.Millisecond,
 		LogLevel:                  logger.Warn,
 		IgnoreRecordNotFoundError: true,
 	})
+	if !isMemoryDSN(dsn) {
+		pool, err := openWALSplitPool(dsn)
+		if err != nil {
+			return nil, err
+		}
+		db, err := gorm.Open(sqlite.New(sqlite.Config{Conn: pool}), &gorm.Config{
+			PrepareStmt:            false,
+			SkipDefaultTransaction: true,
+			Logger:                 lg,
+		})
+		if err != nil {
+			_ = pool.Close()
+			return nil, err
+		}
+		return db, nil
+	}
 	params := "_busy_timeout=5000&_synchronous=NORMAL&_cache_size=-64000"
-	if !strings.Contains(dsn, ":memory:") && !strings.Contains(dsn, "mode=memory") {
-		params += "&_journal_mode=WAL"
-	}
-	sep := "?"
-	if strings.Contains(dsn, "?") {
-		sep = "&"
-	}
-	db, err := gorm.Open(sqlite.Open(dsn+sep+params), &gorm.Config{
+	db, err := gorm.Open(sqlite.Open(appendDSNParams(dsn, params)), &gorm.Config{
 		PrepareStmt:            true,
 		SkipDefaultTransaction: true,
 		Logger:                 lg,
