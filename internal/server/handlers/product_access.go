@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -77,23 +78,40 @@ func checkAccessPassword(hash, password string) bool {
 
 // grantKey returns the HMAC key for access grants, creating it on first use.
 func grantKey(db *gorm.DB) ([]byte, error) {
-	key, gen, ok := cacheGet[[]byte](db, "key:"+grantKeyName)
+	const cacheKey = "key:" + grantKeyName
+	key, gen, ok := cacheGet[[]byte](db, cacheKey)
 	if ok {
 		return key, nil
 	}
-	fresh := make([]byte, 32)
-	if _, err := rand.Read(fresh); err != nil {
-		return nil, err
-	}
-	if err := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&store.ServerKey{Name: grantKeyName, Value: fresh}).Error; err != nil {
-		return nil, err
-	}
-	var row store.ServerKey
-	if err := db.Where("name = ?", grantKeyName).First(&row).Error; err != nil {
-		return nil, err
-	}
-	cachePut(db, "key:"+grantKeyName, gen, row.Value)
-	return row.Value, nil
+	return cacheDo(db, cacheKey, gen, func() ([]byte, error) {
+		if cached, _, hit := cacheGet[[]byte](db, cacheKey); hit {
+			return cached, nil
+		}
+		var row store.ServerKey
+		err := db.Where("name = ?", grantKeyName).Take(&row).Error
+		putGen := gen
+		if err != nil {
+			if !errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil, err
+			}
+			fresh := make([]byte, 32)
+			if _, err := rand.Read(fresh); err != nil {
+				return nil, err
+			}
+			if err := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&store.ServerKey{Name: grantKeyName, Value: fresh}).Error; err != nil {
+				return nil, err
+			}
+			// Re-read the keys-domain generation after first-use creation so
+			// cachePut stores the newly created key immediately.
+			_, putGen, _ = cacheGet[[]byte](db, cacheKey)
+			if err := db.Where("name = ?", grantKeyName).Take(&row).Error; err != nil {
+				return nil, err
+			}
+		}
+		val := append([]byte(nil), row.Value...)
+		cachePut(db, cacheKey, putGen, val)
+		return val, nil
+	})
 }
 
 // accessGrant lets one browser see a non-public product. Source is "p" for a
