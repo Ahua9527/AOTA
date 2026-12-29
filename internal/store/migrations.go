@@ -2,24 +2,39 @@ package store
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"fmt"
 	"log"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"gorm.io/gorm/logger"
+	"gorm.io/gorm/schema"
 
 	"github.com/Ahua9527/AOTA/internal/config"
 	"github.com/Ahua9527/AOTA/internal/store/d1"
 )
 
-var remoteDBs sync.Map // *sql.DB -> bool
+const (
+	schemaFingerprintKey   = "schema_fingerprint"
+	schemaMigrationVersion = "v1"
+)
+
+var (
+	remoteDBs sync.Map // *sql.DB -> bool
+
+	schemaFingerprintOnce sync.Once
+	schemaFingerprintVal  string
+	schemaFingerprintErr  error
+)
 
 // IsRemoteDB reports whether db is backed by a remote database driver (such as
 // Cloudflare D1) rather than a local SQLite file.
@@ -31,8 +46,13 @@ func IsRemoteDB(db *gorm.DB) bool {
 	if err != nil || sqlDB == nil {
 		return false
 	}
-	v, ok := remoteDBs.Load(sqlDB)
-	return ok && v.(bool)
+	if v, ok := remoteDBs.Load(sqlDB); ok && v.(bool) {
+		return true
+	}
+	if rd, ok := sqlDB.Driver().(interface{ IsRemoteDriver() bool }); ok && rd.IsRemoteDriver() {
+		return true
+	}
+	return false
 }
 
 // OpenDBWithConfig opens either local SQLite or Cloudflare D1 according to cfg.
@@ -125,13 +145,161 @@ func OpenDB(dsn string) (*gorm.DB, error) {
 	return db, nil
 }
 
-func AutoMigrate(db *gorm.DB) error {
-	if err := db.AutoMigrate(
+func migratedModels() []any {
+	return []any{
 		&Product{}, &Variant{}, &App{}, &Release{}, &AuthToken{},
 		&Event{}, &IOSDevice{}, &DeviceAppBinding{}, &SystemSettings{},
 		&UDIDNonce{}, &DeviceSession{}, &ProvisioningProfile{}, &AccessToken{}, &AccessTokenProduct{},
 		&SigningPolicy{}, &SigningSecret{}, &ProductWebhook{}, &AdminWebhook{}, &ShareLink{}, &ServerKey{}, &UploadSession{}, &UploadReceipt{}, &ObjectCleanup{}, &DetectedIssue{}, &ResignJob{},
-	); err != nil {
+	}
+}
+
+func currentSchemaFingerprint() (string, error) {
+	schemaFingerprintOnce.Do(func() {
+		schemaFingerprintVal, schemaFingerprintErr = computeSchemaFingerprint(migratedModels(), schemaMigrationVersion)
+	})
+	return schemaFingerprintVal, schemaFingerprintErr
+}
+
+// computeSchemaFingerprint hashes the reflected GORM schemas (tables, columns,
+// types, sizes, nullability, defaults, tags, indexes, constraints) of all
+// migrated models together with the migration logic version. Any future model,
+// tag, index, or migration change automatically alters the digest and forces
+// full AutoMigrate to run.
+func computeSchemaFingerprint(models []any, version string) (string, error) {
+	cache := &sync.Map{}
+	ns := schema.NamingStrategy{}
+	schemas := make([]*schema.Schema, 0, len(models))
+	for _, m := range models {
+		s, err := schema.Parse(m, cache, ns)
+		if err != nil {
+			return "", fmt.Errorf("parse schema for %T: %w", m, err)
+		}
+		schemas = append(schemas, s)
+	}
+	sort.Slice(schemas, func(i, j int) bool {
+		return schemas[i].Table < schemas[j].Table
+	})
+
+	h := sha256.New()
+	fmt.Fprintf(h, "version=%s\n", version)
+	for _, s := range schemas {
+		fmt.Fprintf(h, "table=%s\n", s.Table)
+
+		fields := make([]*schema.Field, 0, len(s.Fields))
+		for _, f := range s.Fields {
+			if f.DBName == "" || f.IgnoreMigration {
+				continue
+			}
+			fields = append(fields, f)
+		}
+		sort.Slice(fields, func(i, j int) bool {
+			return fields[i].DBName < fields[j].DBName
+		})
+		for _, f := range fields {
+			fmt.Fprintf(h, "col=%s|dt=%s|gdt=%s|pk=%t|ai=%t|nn=%t|u=%t|ui=%s|hd=%t|dv=%s|sz=%d|p=%d|sc=%d|tag=%s\n",
+				f.DBName, f.DataType, f.GORMDataType,
+				f.PrimaryKey, f.AutoIncrement, f.NotNull, f.Unique, f.UniqueIndex,
+				f.HasDefaultValue, f.DefaultValue, f.Size, f.Precision, f.Scale,
+				f.Tag.Get("gorm"),
+			)
+		}
+
+		indexes := s.ParseIndexes()
+		sort.Slice(indexes, func(i, j int) bool {
+			return indexes[i].Name < indexes[j].Name
+		})
+		for _, idx := range indexes {
+			fmt.Fprintf(h, "idx=%s|class=%s|type=%s|where=%s|opt=%s|",
+				idx.Name, idx.Class, idx.Type, idx.Where, idx.Option,
+			)
+			for k, opt := range idx.Fields {
+				if k > 0 {
+					h.Write([]byte{','})
+				}
+				colName := ""
+				if opt.Field != nil {
+					colName = opt.Field.DBName
+				}
+				fmt.Fprintf(h, "%s:%s:%s:%s:%d:%d",
+					colName, opt.Expression, opt.Sort, opt.Collate, opt.Length, opt.Priority,
+				)
+			}
+			h.Write([]byte{'\n'})
+		}
+
+		checks := s.ParseCheckConstraints()
+		checkKeys := make([]string, 0, len(checks))
+		for k := range checks {
+			checkKeys = append(checkKeys, k)
+		}
+		sort.Strings(checkKeys)
+		for _, k := range checkKeys {
+			c := checks[k]
+			fmt.Fprintf(h, "chk=%s|%s\n", c.Name, c.Constraint)
+		}
+
+		uniques := s.ParseUniqueConstraints()
+		uniqKeys := make([]string, 0, len(uniques))
+		for k := range uniques {
+			uniqKeys = append(uniqKeys, k)
+		}
+		sort.Strings(uniqKeys)
+		for _, k := range uniqKeys {
+			u := uniques[k]
+			colName := ""
+			if u.Field != nil {
+				colName = u.Field.DBName
+			}
+			fmt.Fprintf(h, "uniq=%s|%s\n", u.Name, colName)
+		}
+	}
+	return version + ":" + hex.EncodeToString(h.Sum(nil)), nil
+}
+
+type schemaProbeResult struct {
+	Fingerprint        []byte `gorm:"column:fp"`
+	HasObjectCleanups  int64  `gorm:"column:has_cleanups"`
+	HasLegacyApps      int64  `gorm:"column:has_apps"`
+	HasDefaultSettings int64  `gorm:"column:has_settings"`
+}
+
+func probeSchemaState(db *gorm.DB) (schemaProbeResult, bool) {
+	var res schemaProbeResult
+	tx := db.Session(&gorm.Session{Logger: logger.Discard, PrepareStmt: false}).Raw(
+		`SELECT
+			(SELECT value FROM server_keys WHERE name = ?) AS fp,
+			EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'object_cleanups') AS has_cleanups,
+			EXISTS(SELECT 1 FROM apps) AS has_apps,
+			EXISTS(SELECT 1 FROM system_settings WHERE id = 'default') AS has_settings`,
+		schemaFingerprintKey,
+	).Scan(&res)
+	if tx.Error != nil || tx.RowsAffected == 0 {
+		return schemaProbeResult{}, false
+	}
+	return res, true
+}
+
+func AutoMigrate(db *gorm.DB) error {
+	wantFP, err := currentSchemaFingerprint()
+	if err != nil {
+		return err
+	}
+	if probe, ok := probeSchemaState(db); ok && string(probe.Fingerprint) == wantFP && probe.HasDefaultSettings != 0 {
+		if probe.HasLegacyApps != 0 {
+			if err := migrateLegacyApps(db); err != nil {
+				return err
+			}
+		}
+		if probe.HasObjectCleanups != 0 {
+			if err := importObjectCleanups(db); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	if err := db.AutoMigrate(migratedModels()...); err != nil {
 		return err
 	}
 	if err := migrateLegacyApps(db); err != nil {
@@ -145,12 +313,19 @@ func AutoMigrate(db *gorm.DB) error {
 	}
 	var settings SystemSettings
 	if err := db.Where("id = ?", "default").First(&settings).Error; err == gorm.ErrRecordNotFound {
-		return db.Create(&SystemSettings{
+		if err := db.Create(&SystemSettings{
 			ID: "default", PrimaryDomain: "http://localhost:8000",
 			SecondaryDomains: "[]", Organization: "AOTA Distribution", UpdatedAt: time.Now(),
-		}).Error
+		}).Error; err != nil {
+			return err
+		}
+	} else if err != nil {
+		return err
 	}
-	return nil
+	return db.Clauses(clause.OnConflict{UpdateAll: true}).Create(&ServerKey{
+		Name:  schemaFingerprintKey,
+		Value: []byte(wantFP),
+	}).Error
 }
 
 // ApplyStorageBootstrap ensures the default SystemSettings row exists and
@@ -254,85 +429,239 @@ func importObjectCleanups(db *gorm.DB) error {
 	return nil
 }
 
+type legacyMigrationNeeds struct {
+	Entities int64 `gorm:"column:needs_entities"`
+	Releases int64 `gorm:"column:needs_releases"`
+	Bindings int64 `gorm:"column:needs_bindings"`
+	Nonces   int64 `gorm:"column:needs_nonces"`
+}
+
+func probeLegacyMigrationNeeds(db *gorm.DB) (legacyMigrationNeeds, error) {
+	var needs legacyMigrationNeeds
+	err := db.Session(&gorm.Session{PrepareStmt: false}).Raw(`SELECT
+		(EXISTS(SELECT 1 FROM apps a WHERE NOT EXISTS(SELECT 1 FROM products p WHERE p.legacy_app_id = a.id AND p.slug <> ''))
+		 OR EXISTS(SELECT 1 FROM apps a WHERE NOT EXISTS(SELECT 1 FROM variants v WHERE v.legacy_app_id = a.id))) AS needs_entities,
+		(EXISTS(SELECT 1 FROM releases r WHERE r.variant_id = '' AND r.app_id <> '' AND EXISTS(SELECT 1 FROM apps a WHERE a.id = r.app_id))
+		 OR EXISTS(SELECT 1 FROM releases r WHERE r.variant_id IS NULL AND r.app_id <> '' AND EXISTS(SELECT 1 FROM apps a WHERE a.id = r.app_id))) AS needs_releases,
+		(EXISTS(SELECT 1 FROM device_app_bindings b WHERE b.variant_id = '' AND b.app_id <> '' AND EXISTS(SELECT 1 FROM apps a WHERE a.id = b.app_id))
+		 OR EXISTS(SELECT 1 FROM device_app_bindings b WHERE b.variant_id IS NULL AND b.app_id <> '' AND EXISTS(SELECT 1 FROM apps a WHERE a.id = b.app_id))) AS needs_bindings,
+		(EXISTS(SELECT 1 FROM ud_id_nonces n WHERE n.variant_id = '' AND n.app_id <> '' AND EXISTS(SELECT 1 FROM apps a WHERE a.id = n.app_id))
+		 OR EXISTS(SELECT 1 FROM ud_id_nonces n WHERE n.variant_id IS NULL AND n.app_id <> '' AND EXISTS(SELECT 1 FROM apps a WHERE a.id = n.app_id))) AS needs_nonces`).Scan(&needs).Error
+	if err != nil {
+		return legacyMigrationNeeds{}, err
+	}
+	return needs, nil
+}
+
 func migrateLegacyApps(db *gorm.DB) error {
-	var apps []App
-	if err := db.Find(&apps).Error; err != nil || len(apps) == 0 {
+	needs, err := probeLegacyMigrationNeeds(db)
+	if err != nil {
 		return err
 	}
-	for _, app := range apps {
-		product, err := ensureLegacyProduct(db, app)
-		if err != nil {
-			return err
-		}
-		variant, err := ensureLegacyVariant(db, product, app)
-		if err != nil {
-			return err
-		}
-		for _, m := range []any{&Release{}, &DeviceAppBinding{}, &UDIDNonce{}} {
-			if err := db.Model(m).Where("app_id = ? AND (variant_id = '' OR variant_id IS NULL)", app.ID).
-				Update("variant_id", variant.ID).Error; err != nil {
+	if needs.Entities == 0 && needs.Releases == 0 && needs.Bindings == 0 && needs.Nonces == 0 {
+		return nil
+	}
+
+	// Cloudflare D1 enforces a 100 bind-parameter limit per query
+	// (Product has 15 columns -> 6*15=90, Variant has 13 columns -> 7*13=91).
+	productBatchSize := 50
+	variantBatchSize := 50
+	inChunkSize := 500
+	if IsRemoteDB(db) {
+		productBatchSize = 6
+		variantBatchSize = 7
+		inChunkSize = 90
+	}
+
+	return db.Transaction(func(tx *gorm.DB) error {
+		if needs.Entities != 0 {
+			if err := migrateLegacyEntities(tx, productBatchSize, variantBatchSize, inChunkSize); err != nil {
 				return err
 			}
+		}
+		if needs.Releases != 0 {
+			if err := tx.Exec(`UPDATE releases
+				SET variant_id = (SELECT v.id FROM variants v WHERE v.legacy_app_id = releases.app_id)
+				WHERE app_id <> '' AND (variant_id = '' OR variant_id IS NULL)
+				  AND EXISTS (SELECT 1 FROM variants v WHERE v.legacy_app_id = releases.app_id)`).Error; err != nil {
+				return err
+			}
+		}
+		if needs.Bindings != 0 {
+			if err := tx.Exec(`UPDATE device_app_bindings
+				SET variant_id = (SELECT v.id FROM variants v WHERE v.legacy_app_id = device_app_bindings.app_id)
+				WHERE app_id <> '' AND (variant_id = '' OR variant_id IS NULL)
+				  AND EXISTS (SELECT 1 FROM variants v WHERE v.legacy_app_id = device_app_bindings.app_id)`).Error; err != nil {
+				return err
+			}
+		}
+		if needs.Nonces != 0 {
+			if err := tx.Exec(`UPDATE ud_id_nonces
+				SET variant_id = (SELECT v.id FROM variants v WHERE v.legacy_app_id = ud_id_nonces.app_id)
+				WHERE app_id <> '' AND (variant_id = '' OR variant_id IS NULL)
+				  AND EXISTS (SELECT 1 FROM variants v WHERE v.legacy_app_id = ud_id_nonces.app_id)`).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func migrateLegacyEntities(tx *gorm.DB, productBatchSize, variantBatchSize, inChunkSize int) error {
+	var apps []App
+	if err := tx.Where(
+		`NOT EXISTS (SELECT 1 FROM products p WHERE p.legacy_app_id = apps.id AND p.slug <> '')
+		 OR NOT EXISTS (SELECT 1 FROM variants v WHERE v.legacy_app_id = apps.id)`,
+	).Find(&apps).Error; err != nil || len(apps) == 0 {
+		return err
+	}
+
+	type productSlim struct {
+		ID          string
+		Slug        string
+		Name        string
+		LegacyAppID *string
+	}
+	var existingProducts []productSlim
+	if err := tx.Model(&Product{}).Select("id, slug, name, legacy_app_id").Find(&existingProducts).Error; err != nil {
+		return err
+	}
+	usedSlugs := make(map[string]struct{}, len(existingProducts)+len(apps))
+	usedProductIDs := make(map[string]struct{}, len(existingProducts)+len(apps))
+	productsByLegacyID := make(map[string]productSlim, len(existingProducts))
+	for _, p := range existingProducts {
+		usedProductIDs[p.ID] = struct{}{}
+		if p.Slug != "" {
+			usedSlugs[p.Slug] = struct{}{}
+		}
+		if p.LegacyAppID != nil && *p.LegacyAppID != "" {
+			productsByLegacyID[*p.LegacyAppID] = p
+		}
+	}
+
+	type variantSlim struct {
+		ID          string
+		LegacyAppID *string
+	}
+	var existingVariants []variantSlim
+	if err := tx.Model(&Variant{}).Select("id, legacy_app_id").Where("legacy_app_id IS NOT NULL").Find(&existingVariants).Error; err != nil {
+		return err
+	}
+	usedVariantIDs := make(map[string]struct{}, len(existingVariants)+len(apps))
+	variantsByLegacyID := make(map[string]string, len(existingVariants))
+	for _, v := range existingVariants {
+		usedVariantIDs[v.ID] = struct{}{}
+		if v.LegacyAppID != nil && *v.LegacyAppID != "" {
+			variantsByLegacyID[*v.LegacyAppID] = v.ID
+		}
+	}
+
+	type slugFix struct {
+		ID   string
+		Slug string
+	}
+	nextSuffix := make(map[string]int)
+	var (
+		newProducts           []Product
+		unpublishedProductIDs []string
+		slugFixes             []slugFix
+		newVariants           []Variant
+		unpublishedVariantIDs []string
+	)
+
+	for _, app := range apps {
+		prod, hasProd := productsByLegacyID[app.ID]
+		if !hasProd {
+			legacyID := app.ID
+			pid := nextUniqueID("prd_", usedProductIDs)
+			slug := allocateProductSlug(usedSlugs, nextSuffix, app.Name, app.ID)
+			name := firstNonEmpty(app.Name, app.BundleID, app.ApplicationID, app.ID)
+			newProducts = append(newProducts, Product{
+				ID:          pid,
+				Slug:        slug,
+				Name:        name,
+				IconPath:    app.IconPath,
+				Published:   app.Published,
+				LegacyAppID: &legacyID,
+			})
+			if !app.Published {
+				unpublishedProductIDs = append(unpublishedProductIDs, pid)
+			}
+			prod = productSlim{ID: pid, Slug: slug, Name: name, LegacyAppID: &legacyID}
+			productsByLegacyID[app.ID] = prod
+		} else if prod.Slug == "" {
+			slug := allocateProductSlug(usedSlugs, nextSuffix, app.Name, app.ID)
+			prod.Slug = slug
+			productsByLegacyID[app.ID] = prod
+			slugFixes = append(slugFixes, slugFix{ID: prod.ID, Slug: slug})
+		}
+
+		if _, hasVar := variantsByLegacyID[app.ID]; !hasVar {
+			legacyID := app.ID
+			vid := nextUniqueID("var_", usedVariantIDs)
+			ident := firstNonEmpty(app.BundleID, app.ApplicationID, app.ID)
+			newVariants = append(newVariants, Variant{
+				ID:            vid,
+				ProductID:     prod.ID,
+				Platform:      app.Platform,
+				Identifier:    ident,
+				DisplayName:   firstNonEmpty(app.Name, prod.Name, ident),
+				InstallerType: installerTypeForPlatform(app.Platform),
+				Published:     app.Published,
+				LegacyAppID:   &legacyID,
+			})
+			if !app.Published {
+				unpublishedVariantIDs = append(unpublishedVariantIDs, vid)
+			}
+			variantsByLegacyID[app.ID] = vid
+		}
+	}
+
+	for _, fix := range slugFixes {
+		if err := tx.Model(&Product{}).Where("id = ?", fix.ID).Update("slug", fix.Slug).Error; err != nil {
+			return err
+		}
+	}
+	if len(newProducts) > 0 {
+		if err := tx.Select("*").CreateInBatches(&newProducts, productBatchSize).Error; err != nil {
+			return err
+		}
+		if err := markUnpublishedInChunks(tx, &Product{}, unpublishedProductIDs, inChunkSize); err != nil {
+			return err
+		}
+	}
+	if len(newVariants) > 0 {
+		if err := tx.Select("*").CreateInBatches(&newVariants, variantBatchSize).Error; err != nil {
+			return err
+		}
+		if err := markUnpublishedInChunks(tx, &Variant{}, unpublishedVariantIDs, inChunkSize); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-func ensureLegacyProduct(db *gorm.DB, app App) (Product, error) {
-	var product Product
-	err := db.Where("legacy_app_id = ?", app.ID).First(&product).Error
-	if err == nil {
-		if product.Slug == "" {
-			product.Slug = nextProductSlug(db, app.Name, app.ID)
-			if err := db.Model(&product).Update("slug", product.Slug).Error; err != nil {
-				return Product{}, err
-			}
+func markUnpublishedInChunks(tx *gorm.DB, model any, ids []string, chunkSize int) error {
+	for i := 0; i < len(ids); i += chunkSize {
+		end := i + chunkSize
+		if end > len(ids) {
+			end = len(ids)
 		}
-		return product, nil
+		if err := tx.Model(model).Where("id IN ?", ids[i:end]).Update("published", false).Error; err != nil {
+			return err
+		}
 	}
-	if err != gorm.ErrRecordNotFound {
-		return Product{}, err
-	}
-	legacyID := app.ID
-	product = Product{
-		ID: "prd_" + randHexN(8), Slug: nextProductSlug(db, app.Name, app.ID),
-		Name:     firstNonEmpty(app.Name, app.BundleID, app.ApplicationID, app.ID),
-		IconPath: app.IconPath, Published: app.Published, LegacyAppID: &legacyID,
-	}
-	if err := db.Select("*").Create(&product).Error; err != nil {
-		return Product{}, err
-	}
-	if !app.Published {
-		product.Published = false
-		return product, db.Model(&product).Update("published", false).Error
-	}
-	return product, nil
+	return nil
 }
 
-func ensureLegacyVariant(db *gorm.DB, product Product, app App) (Variant, error) {
-	var variant Variant
-	err := db.Where("legacy_app_id = ?", app.ID).First(&variant).Error
-	if err == nil {
-		return variant, nil
+func nextUniqueID(prefix string, used map[string]struct{}) string {
+	for {
+		id := prefix + randHexN(8)
+		if _, ok := used[id]; !ok {
+			used[id] = struct{}{}
+			return id
+		}
 	}
-	if err != gorm.ErrRecordNotFound {
-		return Variant{}, err
-	}
-	legacyID := app.ID
-	ident := firstNonEmpty(app.BundleID, app.ApplicationID, app.ID)
-	variant = Variant{
-		ID: "var_" + randHexN(8), ProductID: product.ID, Platform: app.Platform,
-		Identifier: ident, DisplayName: firstNonEmpty(app.Name, product.Name, ident),
-		InstallerType: installerTypeForPlatform(app.Platform), Published: app.Published, LegacyAppID: &legacyID,
-	}
-	if err := db.Select("*").Create(&variant).Error; err != nil {
-		return Variant{}, err
-	}
-	if !app.Published {
-		variant.Published = false
-		return variant, db.Model(&variant).Update("published", false).Error
-	}
-	return variant, nil
 }
 
 func firstNonEmpty(vals ...string) string {
@@ -348,20 +677,21 @@ func installerTypeForPlatform(platform string) string {
 	return map[string]string{"ios": "ipa", "android": "apk", "macos": "dmg", "windows": "exe", "linux": "appimage"}[strings.ToLower(platform)]
 }
 
-func nextProductSlug(db *gorm.DB, name, fallback string) string {
+func allocateProductSlug(used map[string]struct{}, nextSuffix map[string]int, name, fallback string) string {
 	base := firstNonEmpty(slugify(name), slugify(fallback), "product")
-	var existing []string
-	db.Model(&Product{}).Where("slug = ? OR slug LIKE ?", base, base+"-%").Pluck("slug", &existing)
-	used := make(map[string]struct{}, len(existing))
-	for _, s := range existing {
-		used[s] = struct{}{}
-	}
 	if _, ok := used[base]; !ok {
+		used[base] = struct{}{}
 		return base
 	}
-	for i := 2; ; i++ {
+	i := nextSuffix[base]
+	if i < 2 {
+		i = 2
+	}
+	for ; ; i++ {
 		cand := fmt.Sprintf("%s-%d", base, i)
 		if _, ok := used[cand]; !ok {
+			used[cand] = struct{}{}
+			nextSuffix[base] = i + 1
 			return cand
 		}
 	}

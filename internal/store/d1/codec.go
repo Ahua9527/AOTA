@@ -21,15 +21,17 @@ const TimestampLayout = "2006-01-02T15:04:05.000Z"
 var (
 	timestampRe = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?$`)
 
-	timestampLayouts = []string{
-		TimestampLayout,
+	timestampLayoutsT = []string{
 		time.RFC3339Nano,
 		time.RFC3339,
+		"2006-01-02T15:04:05",
+	}
+
+	timestampLayoutsSpace = []string{
+		"2006-01-02 15:04:05",
+		"2006-01-02 15:04:05.999999999",
 		"2006-01-02 15:04:05.999999999Z07:00",
 		"2006-01-02 15:04:05.999999999-0700",
-		"2006-01-02 15:04:05.999999999",
-		"2006-01-02 15:04:05",
-		"2006-01-02T15:04:05",
 	}
 )
 
@@ -40,10 +42,35 @@ func FormatTimestamp(t time.Time) string {
 
 // ParseTimestamp parses ISO-8601 / SQLite datetime strings back into time.Time.
 func ParseTimestamp(raw string) (time.Time, bool) {
-	if len(raw) < 19 || len(raw) > 40 || !timestampRe.MatchString(raw) {
+	if len(raw) < 19 || len(raw) > 40 ||
+		raw[4] != '-' || raw[7] != '-' ||
+		(raw[10] != 'T' && raw[10] != ' ') ||
+		raw[13] != ':' || raw[16] != ':' {
 		return time.Time{}, false
 	}
-	for _, layout := range timestampLayouts {
+	if !timestampRe.MatchString(raw) {
+		return time.Time{}, false
+	}
+	if raw[10] == 'T' {
+		if len(raw) == 24 && raw[23] == 'Z' {
+			if t, err := time.Parse(TimestampLayout, raw); err == nil {
+				return t.UTC(), true
+			}
+		}
+		if len(raw) == 19 {
+			if t, err := time.Parse("2006-01-02T15:04:05", raw); err == nil {
+				return t.UTC(), true
+			}
+			return time.Time{}, false
+		}
+		for _, layout := range timestampLayoutsT {
+			if t, err := time.Parse(layout, raw); err == nil {
+				return t.UTC(), true
+			}
+		}
+		return time.Time{}, false
+	}
+	for _, layout := range timestampLayoutsSpace {
 		if t, err := time.Parse(layout, raw); err == nil {
 			return t.UTC(), true
 		}
