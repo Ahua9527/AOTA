@@ -213,6 +213,7 @@ func TestAsyncTelemetryBatchesEventsCoalescesDownloadsAndPreservesCache(t *testi
 		t.Fatal("expected dbReadCache")
 	}
 	dc.mu.RLock()
+	genBefore := dc.gen
 	var gensBefore [cacheDomainCount]uint64
 	for d := cacheDomain(0); d < cacheDomainCount; d++ {
 		gensBefore[d] = dc.domains[d].gen
@@ -274,6 +275,11 @@ func TestAsyncTelemetryBatchesEventsCoalescesDownloadsAndPreservesCache(t *testi
 
 	// Neither event inserts nor coalesced raw-SQL download_count updates may invalidate dbReadCache.
 	dc.mu.RLock()
+	if dc.gen != genBefore {
+		got := dc.gen
+		dc.mu.RUnlock()
+		t.Fatalf("dbReadCache gen was invalidated by async telemetry flush: gen %d -> %d", genBefore, got)
+	}
 	for d := cacheDomain(0); d < cacheDomainCount; d++ {
 		if dc.domains[d].gen != gensBefore[d] {
 			dc.mu.RUnlock()

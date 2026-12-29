@@ -115,10 +115,6 @@ type telemetryDBCache struct {
 
 var telemetryCaches sync.Map // *sql.DB -> *telemetryDBCache
 
-func telemetryCacheGenLocked(dc *dbReadCache) uint64 {
-	return dc.domains[cacheDomainCatalog].gen + dc.domains[cacheDomainSettings].gen + dc.domains[cacheDomainDeviceAuth].gen
-}
-
 func telemetryCacheState(db *gorm.DB) (*telemetryDBCache, *dbReadCache, uint64, time.Duration) {
 	if db == nil {
 		return nil, nil, 0, 0
@@ -129,7 +125,7 @@ func telemetryCacheState(db *gorm.DB) (*telemetryDBCache, *dbReadCache, uint64, 
 	}
 	dc.mu.RLock()
 	ttl := dc.ttl
-	gen := telemetryCacheGenLocked(dc)
+	gen := dc.gen
 	dc.mu.RUnlock()
 	if ttl <= 0 {
 		return nil, dc, gen, 0
@@ -160,7 +156,7 @@ func (tc *telemetryDBCache) resetIfStaleLocked(gen uint64, ttl time.Duration, no
 
 func dcStillAtGen(dc *dbReadCache, gen uint64) bool {
 	dc.mu.RLock()
-	ok := dc.ttl > 0 && telemetryCacheGenLocked(dc) == gen
+	ok := dc.ttl > 0 && dc.gen == gen
 	dc.mu.RUnlock()
 	return ok
 }
