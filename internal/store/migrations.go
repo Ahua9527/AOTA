@@ -163,10 +163,15 @@ func currentSchemaFingerprint() (string, error) {
 
 // computeSchemaFingerprint hashes the reflected GORM schemas (tables, columns,
 // types, sizes, nullability, defaults, tags, indexes, constraints) of all
-// migrated models together with the migration logic version. Any future model,
-// tag, index, or migration change automatically alters the digest and forces
-// full AutoMigrate to run.
+// migrated models together with the migration logic version and custom/dropped
+// index reconciliation specs. Any future model, tag, index, or migration change
+// automatically alters the digest and forces full AutoMigrate +
+// reconcileSchemaIndexes to run.
 func computeSchemaFingerprint(models []any, version string) (string, error) {
+	return computeSchemaFingerprintWithIndexSpecs(models, version, legacyDroppedIndexes, customSchemaIndexes)
+}
+
+func computeSchemaFingerprintWithIndexSpecs(models []any, version string, droppedIndexes []string, customIndexes []customSchemaIndex) (string, error) {
 	cache := &sync.Map{}
 	ns := schema.NamingStrategy{}
 	schemas := make([]*schema.Schema, 0, len(models))
@@ -254,6 +259,23 @@ func computeSchemaFingerprint(models []any, version string) (string, error) {
 			fmt.Fprintf(h, "uniq=%s|%s\n", u.Name, colName)
 		}
 	}
+
+	dropped := append([]string(nil), droppedIndexes...)
+	sort.Strings(dropped)
+	for _, idx := range dropped {
+		fmt.Fprintf(h, "drop_idx=%s\n", idx)
+	}
+	custom := append([]customSchemaIndex(nil), customIndexes...)
+	sort.Slice(custom, func(i, j int) bool {
+		if custom[i].name != custom[j].name {
+			return custom[i].name < custom[j].name
+		}
+		return custom[i].ddl < custom[j].ddl
+	})
+	for _, idx := range custom {
+		fmt.Fprintf(h, "custom_idx=%s|%s\n", idx.name, idx.ddl)
+	}
+
 	return version + ":" + hex.EncodeToString(h.Sum(nil)), nil
 }
 
@@ -353,14 +375,17 @@ var legacyDroppedIndexes = []string{
 	"idx_variants_product_id",
 }
 
+type customSchemaIndex struct {
+	name string
+	ddl  string
+}
+
 // customSchemaIndexes lists expression and partial SQLite indexes that cannot
 // be declared with portable GORM struct tags. Must stay in lockstep with
 // deploy/cloudflare/migrations/0002_perf_indexes.sql (verified by
-// TestD1MigrationSchemaMatchesAutoMigrate).
-var customSchemaIndexes = []struct {
-	name string
-	ddl  string
-}{
+// TestD1MigrationSchemaMatchesAutoMigrate) and are hashed into
+// schemaFingerprint so changes always trigger reconcileSchemaIndexes.
+var customSchemaIndexes = []customSchemaIndex{
 	{
 		name: "idx_ios_devices_ud_id_lower",
 		ddl:  "CREATE INDEX IF NOT EXISTS `idx_ios_devices_ud_id_lower` ON `ios_devices`(LOWER(`ud_id`))",
@@ -373,10 +398,14 @@ var customSchemaIndexes = []struct {
 
 // reconcileSchemaIndexes drops legacy poisoned/superseded/redundant indexes on
 // upgraded databases and creates SQLite expression/partial indexes. It queries
-// sqlite_master once so warm restarts execute zero DDL write statements.
+// sqlite_master once so warm restarts execute zero DDL write statements, and
+// each DROP/CREATE INDEX statement invalidates walSplitPool's read statement
+// cache automatically via isSchemaDDL.
 func reconcileSchemaIndexes(db *gorm.DB) error {
 	var names []string
-	if err := db.Raw("SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_autoindex_%'").Scan(&names).Error; err != nil {
+	if err := db.Session(&gorm.Session{PrepareStmt: false}).
+		Raw("SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_autoindex_%'").
+		Scan(&names).Error; err != nil {
 		return err
 	}
 	existing := make(map[string]struct{}, len(names))

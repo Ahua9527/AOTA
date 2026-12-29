@@ -32,6 +32,7 @@ func TestSchemaIndexHarshBenchmark(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = CloseDB(db) })
 	if err := AutoMigrate(db); err != nil {
 		t.Fatal(err)
 	}
@@ -39,7 +40,6 @@ func TestSchemaIndexHarshBenchmark(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = sqlDB.Close() })
 
 	var sqliteVer string
 	_ = sqlDB.QueryRow("SELECT sqlite_version()").Scan(&sqliteVer)
@@ -332,11 +332,11 @@ func TestSchemaIndexHarshBenchmark(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = CloseDB(dbIns) })
 	if err := AutoMigrate(dbIns); err != nil {
 		t.Fatal(err)
 	}
 	sqlIns, _ := dbIns.DB()
-	t.Cleanup(func() { _ = sqlIns.Close() })
 
 	tx2, _ := sqlIns.Begin()
 	st2, _ := tx2.Prepare(`INSERT INTO events (ts, type, product_id, app_id, variant_id, release_id, session_id, device_id, status, error_code, duration_ms, ip, ua, extra) VALUES (?, 'download', ?, '', ?, ?, ?, ?, ?, ?, 12, '127.0.0.1', 'UA', '')`)

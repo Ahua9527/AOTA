@@ -99,6 +99,7 @@ func TestD1MigrationSchemaMatchesAutoMigrate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = CloseDB(gormDB) })
 	if err := AutoMigrate(gormDB); err != nil {
 		t.Fatal(err)
 	}
@@ -107,6 +108,7 @@ func TestD1MigrationSchemaMatchesAutoMigrate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = CloseDB(d1DB) })
 	for _, f := range listD1MigrationFiles(t) {
 		execSQLFile(t, d1DB, f)
 	}
@@ -181,11 +183,7 @@ func TestAutoMigrateUpgradesLegacySchemaAndIsIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sqlDB, err := db.DB()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = sqlDB.Close() })
+	t.Cleanup(func() { _ = CloseDB(db) })
 
 	initSQL := filepath.Join("..", "..", "deploy", "cloudflare", "migrations", "0001_init.sql")
 	execSQLFile(t, db, initSQL)
@@ -295,6 +293,7 @@ func TestSchemaIndexQueryPlans(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = CloseDB(db) })
 	if err := AutoMigrate(db); err != nil {
 		t.Fatal(err)
 	}
@@ -302,7 +301,6 @@ func TestSchemaIndexQueryPlans(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = sqlDB.Close() })
 
 	explain := func(sql string, args ...any) string {
 		t.Helper()
@@ -470,6 +468,7 @@ func TestDroppedPrefixIndexesZeroRegressionQueryPlans(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = CloseDB(db) })
 	if err := AutoMigrate(db); err != nil {
 		t.Fatal(err)
 	}
@@ -477,7 +476,6 @@ func TestDroppedPrefixIndexesZeroRegressionQueryPlans(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = sqlDB.Close() })
 
 	explain := func(sql string, args ...any) string {
 		t.Helper()
@@ -707,11 +705,7 @@ func TestD1PerfIndexesRollbackRestoresExact0001Indexes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sqlDB, err := db.DB()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = sqlDB.Close() })
+	t.Cleanup(func() { _ = CloseDB(db) })
 
 	initPath := filepath.Join("..", "..", "deploy", "cloudflare", "migrations", "0001_init.sql")
 	perfPath := filepath.Join("..", "..", "deploy", "cloudflare", "migrations", "0002_perf_indexes.sql")

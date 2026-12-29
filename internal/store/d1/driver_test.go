@@ -37,6 +37,12 @@ func (m *mockD1Server) resetLog() {
 	m.sqlLog = nil
 }
 
+func (m *mockD1Server) totalSQLStatements() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.sqlLog)
+}
+
 func (m *mockD1Server) indexDDLStatements() []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -450,10 +456,13 @@ func TestD1DriverAutoMigrateFreshAndWarmRestartIdempotent(t *testing.T) {
 		}
 	}
 
-	// Warm restart must be a no-op for index DDL (zero CREATE/DROP INDEX statements).
+	// Warm restart must fast-skip via schemaFingerprint in 1 HTTP RTT and 0 index DDL.
 	mock.resetLog()
 	if err := store.AutoMigrate(db); err != nil {
 		t.Fatalf("warm restart D1 AutoMigrate failed: %v", err)
+	}
+	if got := mock.totalSQLStatements(); got != 1 {
+		t.Fatalf("expected 1 SQL HTTP RTT on warm D1 restart fast-skip, got %d", got)
 	}
 	if ddls := mock.indexDDLStatements(); len(ddls) != 0 {
 		t.Fatalf("expected 0 index DDL statements on warm D1 restart, got %d: %v", len(ddls), ddls)
@@ -474,9 +483,12 @@ func TestD1DriverAutoMigrateUpgradesLegacy0001SchemaAndPreservesRows(t *testing.
 		}
 	}
 
-	// Seed existing data across every affected table before upgrading over HTTP.
+	// Seed existing data across every affected table, plus a stale PR #101
+	// schema_fingerprint to prove upgrading from PR #101 -> PR #102 invalidates
+	// the fast-skip cache and runs full AutoMigrate + reconcileSchemaIndexes.
 	now := "2026-06-01T12:00:00.000Z"
 	seedStmts := []string{
+		`INSERT INTO server_keys (name, value) VALUES ('schema_fingerprint', X'76313a70723130312d7374616c65')`,
 		`INSERT INTO products (id, slug, name, published, created_at, updated_at, access_mode, access_version) VALUES ('prd_d1', 'd1-app', 'D1 App', 1, '` + now + `', '` + now + `', 'public', 0)`,
 		`INSERT INTO variants (id, product_id, platform, identifier, published, sort_order, created_at, updated_at) VALUES ('var_d1', 'prd_d1', 'ios', 'com.d1.app', 1, 0, '` + now + `', '` + now + `')`,
 		`INSERT INTO releases (id, app_id, variant_id, version, build, size_bytes, sha256, storage_path, file_name, file_ext, mime_type, download_count, lan_only, created_at) VALUES ('rel_d1_pub', 'app_d1', 'var_d1', '1.0.0', 10, 1024, 'aaa', 's3://a', 'a.ipa', '.ipa', 'application/octet-stream', 15, 0, '` + now + `')`,
@@ -516,10 +528,13 @@ func TestD1DriverAutoMigrateUpgradesLegacy0001SchemaAndPreservesRows(t *testing.
 		}
 	}
 
-	// Pass 2: Warm restart over Go D1 HTTP driver must be idempotent with 0 index DDL statements.
+	// Pass 2: Warm restart over Go D1 HTTP driver must fast-skip in 1 HTTP RTT with 0 index DDL statements.
 	mock.resetLog()
 	if err := store.AutoMigrate(db); err != nil {
 		t.Fatalf("upgrade D1 AutoMigrate pass 2 failed: %v", err)
+	}
+	if got := mock.totalSQLStatements(); got != 1 {
+		t.Fatalf("pass 2: expected 1 SQL HTTP RTT on warm D1 restart fast-skip, got %d", got)
 	}
 	if ddls := mock.indexDDLStatements(); len(ddls) != 0 {
 		t.Fatalf("pass 2: expected 0 index DDL statements on warm D1 restart, got %d: %v", len(ddls), ddls)
