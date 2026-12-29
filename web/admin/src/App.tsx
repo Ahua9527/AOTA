@@ -1,19 +1,21 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { CommandPalette } from './components/CommandPalette'
-import { CreateProductModal } from './components/CreateProductModal'
 import { FeedbackProvider } from './components/Feedback'
 import { BrandMark, Icon, type IconName } from './components/Icon'
 import { AccountMenu, ProductIcon, RailPreferences, Tooltip } from './components/Primitives'
 import { AUTH_ERROR_EVENT, clearToken, getToken, listIOSDevices, listProducts, whoAmI } from './lib/api'
 import { joinClasses } from './lib/format'
 import { navigate, parseRoute, useHashRoute } from './lib/router'
-import { DeviceSettingsPage, type DeviceSettingsView } from './pages/DeviceSettingsPage'
-import { LibraryPage } from './pages/LibraryPage'
-import { LoginPage } from './pages/LoginPage'
-import { TokensPage } from './pages/TokensPage'
-import { WorkbenchPage } from './pages/WorkbenchPage'
+import type { DeviceSettingsView } from './pages/DeviceSettingsPage'
 import type { ProductSummary } from './types'
+
+const CommandPalette = lazy(() => import('./components/CommandPalette').then((m) => ({ default: m.CommandPalette })))
+const CreateProductModal = lazy(() => import('./components/CreateProductModal').then((m) => ({ default: m.CreateProductModal })))
+const DeviceSettingsPage = lazy(() => import('./pages/DeviceSettingsPage').then((m) => ({ default: m.DeviceSettingsPage })))
+const LibraryPage = lazy(() => import('./pages/LibraryPage').then((m) => ({ default: m.LibraryPage })))
+const LoginPage = lazy(() => import('./pages/LoginPage').then((m) => ({ default: m.LoginPage })))
+const TokensPage = lazy(() => import('./pages/TokensPage').then((m) => ({ default: m.TokensPage })))
+const WorkbenchPage = lazy(() => import('./pages/WorkbenchPage').then((m) => ({ default: m.WorkbenchPage })))
 
 interface NavItem {
   key: string
@@ -22,6 +24,15 @@ interface NavItem {
   icon: IconName
   badge?: number
   badgeTone?: 'muted' | 'warn'
+}
+
+function RouteFallback() {
+  return (
+    <div className="page-stack">
+      <div className="skeleton-hero" />
+      <div className="skeleton-list" />
+    </div>
+  )
 }
 
 export function App() {
@@ -33,6 +44,7 @@ export function App() {
   const [productsLoaded, setProductsLoaded] = useState(false)
   const [productsError, setProductsError] = useState('')
   const [loading, setLoading] = useState(false)
+  const [whoReady, setWhoReady] = useState(false)
   const [isAdmin, setIsAdmin] = useState(false)
   const [whoName, setWhoName] = useState('')
   const [pendingDevices, setPendingDevices] = useState(0)
@@ -40,9 +52,11 @@ export function App() {
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [creatingProduct, setCreatingProduct] = useState(false)
+  const reloadInFlightRef = useRef(false)
 
   const reload = useCallback(async () => {
-    if (!getToken()) return
+    if (!getToken() || reloadInFlightRef.current) return
+    reloadInFlightRef.current = true
     setLoading(true)
     setProductsError('')
     try {
@@ -52,6 +66,7 @@ export function App() {
     } catch (err) {
       setProductsError(err instanceof Error && err.message ? err.message : i18n.t('common.loadFailed'))
     } finally {
+      reloadInFlightRef.current = false
       setLoading(false)
     }
   }, [i18n])
@@ -59,24 +74,53 @@ export function App() {
   const refreshPendingDevices = useCallback(async () => {
     if (!getToken()) return
     try {
-      const res = await listIOSDevices({ limit: 300 })
-      setPendingDevices((res.items || []).filter((d) => !d.apple_registered).length)
+      const res = await listIOSDevices({ unregistered: true, limit: 1 })
+      setPendingDevices(res.total || 0)
     } catch {
       setPendingDevices(0)
     }
   }, [])
 
-  useEffect(() => { if (authed) void reload() }, [authed, reload])
+  const isAdminRoute =
+    route.name === 'devices' ||
+    route.name === 'records' ||
+    route.name === 'settings' ||
+    route.name === 'signing' ||
+    route.name === 'tokens'
+
+  const needsProducts =
+    route.name === 'products' ||
+    route.name === 'product' ||
+    paletteOpen ||
+    (whoReady && (route.name === 'tokens' || !isAdmin))
+
+  useEffect(() => {
+    if (authed && needsProducts && !productsLoaded && !loading && !productsError) {
+      void reload()
+    }
+  }, [authed, needsProducts, productsLoaded, loading, productsError, reload])
+
   useEffect(() => {
     if (!authed) return
+    let cancelled = false
+    setWhoReady(false)
     whoAmI()
       .then((w) => {
+        if (cancelled) return
         const admin = w.scope === 'admin'
         setIsAdmin(admin)
         setWhoName(admin ? '' : w.name || '')
         if (admin) void refreshPendingDevices()
       })
-      .catch(() => { setIsAdmin(false); setWhoName('') })
+      .catch(() => {
+        if (cancelled) return
+        setIsAdmin(false)
+        setWhoName('')
+      })
+      .finally(() => {
+        if (!cancelled) setWhoReady(true)
+      })
+    return () => { cancelled = true }
   }, [authed, refreshPendingDevices])
 
   const logout = useCallback((msg: string) => {
@@ -85,9 +129,12 @@ export function App() {
     setProducts([])
     setProductsLoaded(false)
     setProductsError('')
+    setWhoReady(false)
     setIsAdmin(false)
     setWhoName('')
     setPendingDevices(0)
+    setPaletteOpen(false)
+    setCreatingProduct(false)
     setNotice(msg)
   }, [])
 
@@ -135,12 +182,39 @@ export function App() {
       : `${viewTitles[route.name] || t('nav.adminTitle')} · AOTA`
   }, [authed, activeProduct, route.name, viewTitles, t])
 
+  const handleWorkbenchChanged = useCallback(() => {
+    void reload()
+    if (isAdmin) void refreshPendingDevices()
+  }, [reload, isAdmin, refreshPendingDevices])
+
+  const handleDevicesChanged = useCallback(() => {
+    void refreshPendingDevices()
+  }, [refreshPendingDevices])
+
+  const handleRetryProducts = useCallback(() => {
+    void reload()
+  }, [reload])
+
+  const handleOpenCreateProduct = useCallback(() => {
+    setCreatingProduct(true)
+  }, [])
+
+  const handleClosePalette = useCallback(() => {
+    setPaletteOpen(false)
+  }, [])
+
+  const handleLogout = useCallback(() => {
+    logout('')
+  }, [logout])
+
   const whoDisplay = isAdmin ? t('nav.adminUser') : (whoName || t('nav.roleMember'))
 
   if (!authed) {
     return (
       <FeedbackProvider>
-        <LoginPage onLogin={() => { setNotice(''); setAuthed(true) }} notice={notice} />
+        <Suspense fallback={<div className="login-page" />}>
+          <LoginPage onLogin={() => { setNotice(''); setAuthed(true) }} notice={notice} />
+        </Suspense>
       </FeedbackProvider>
     )
   }
@@ -153,6 +227,7 @@ export function App() {
     { key: 'settings', href: '#/settings', label: t('nav.settings'), icon: 'settings' },
   ]
 
+  const waitingForRole = isAdminRoute && !whoReady
   const adminViewActive = isAdmin && (route.name === 'devices' || route.name === 'records' || route.name === 'settings' || route.name === 'signing')
   const tokensActive = isAdmin && route.name === 'tokens'
   const headerTitle = activeProduct ? activeProduct.name : viewTitles[route.name] || t('nav.products')
@@ -300,52 +375,59 @@ export function App() {
 
           <main className="workspace">
             <div className="workspace-inner">
-              {route.name === 'product' ? (
-                <WorkbenchPage
-                  productID={route.id}
-                  isAdmin={isAdmin}
-                  onChanged={() => {
-                    void reload()
-                    if (isAdmin) void refreshPendingDevices()
-                  }}
-                />
-              ) : tokensActive ? (
-                <TokensPage products={products} />
-              ) : adminViewActive ? (
-                <DeviceSettingsPage
-                  view={route.name as DeviceSettingsView}
-                  onDevicesChanged={() => void refreshPendingDevices()}
-                />
-              ) : (
-                <LibraryPage
-                  products={products}
-                  loaded={productsLoaded}
-                  loading={loading}
-                  error={productsError}
-                  isAdmin={isAdmin}
-                  pendingDevices={pendingDevices}
-                  onRetry={() => void reload()}
-                  onCreateProduct={() => setCreatingProduct(true)}
-                />
-              )}
+              <Suspense fallback={<RouteFallback />}>
+                {route.name === 'product' ? (
+                  <WorkbenchPage
+                    productID={route.id}
+                    isAdmin={isAdmin}
+                    onChanged={handleWorkbenchChanged}
+                  />
+                ) : waitingForRole ? (
+                  <RouteFallback />
+                ) : tokensActive ? (
+                  <TokensPage products={products} />
+                ) : adminViewActive ? (
+                  <DeviceSettingsPage
+                    view={route.name as DeviceSettingsView}
+                    onDevicesChanged={handleDevicesChanged}
+                  />
+                ) : (
+                  <LibraryPage
+                    products={products}
+                    loaded={productsLoaded}
+                    loading={loading}
+                    error={productsError}
+                    isAdmin={isAdmin}
+                    pendingDevices={pendingDevices}
+                    onRetry={handleRetryProducts}
+                    onCreateProduct={handleOpenCreateProduct}
+                  />
+                )}
+              </Suspense>
             </div>
           </main>
         </div>
 
-        <CommandPalette
-          open={paletteOpen}
-          onClose={() => setPaletteOpen(false)}
-          products={products}
-          isAdmin={isAdmin}
-          onCreateProduct={() => setCreatingProduct(true)}
-          onLogout={() => logout('')}
-        />
+        {paletteOpen ? (
+          <Suspense fallback={null}>
+            <CommandPalette
+              open={paletteOpen}
+              onClose={handleClosePalette}
+              products={products}
+              isAdmin={isAdmin}
+              onCreateProduct={handleOpenCreateProduct}
+              onLogout={handleLogout}
+            />
+          </Suspense>
+        ) : null}
 
         {creatingProduct ? (
-          <CreateProductModal
-            onClose={() => setCreatingProduct(false)}
-            onCreated={async () => { await reload() }}
-          />
+          <Suspense fallback={null}>
+            <CreateProductModal
+              onClose={() => setCreatingProduct(false)}
+              onCreated={async () => { await reload() }}
+            />
+          </Suspense>
         ) : null}
       </div>
     </FeedbackProvider>

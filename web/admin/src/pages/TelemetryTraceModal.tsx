@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Modal } from '../components/Feedback'
+import { Modal } from '../components/Modal'
 import { CopyButton, EmptyState, StatusPill } from '../components/Primitives'
 import { getTelemetryTrace } from '../lib/api'
 import { eventTypeLabel, formatDateTime, formatDurationMs, formatSpeedBps, joinClasses } from '../lib/format'

@@ -890,6 +890,8 @@ select.input {
   flex-direction: column;
   gap: 14px;
   box-shadow: var(--shadow-none);
+  content-visibility: auto;
+  contain-intrinsic-size: auto 220px;
   transition: border-color var(--duration-fast) var(--ease-out), box-shadow var(--duration-fast) var(--ease-out);
 }
 .prod-card:hover { border-color: var(--border-default); box-shadow: var(--shadow-float); }
@@ -1114,11 +1116,13 @@ select.input {
 }
 .release-item {
   border-bottom: var(--border-width-hairline) solid var(--border-hairline);
+  content-visibility: auto;
+  contain-intrinsic-size: auto 82px;
   transition: background var(--duration-fast) var(--ease-out);
 }
 .release-item:last-child { border-bottom: 0; }
 .release-item:hover { background: var(--bg-canvas); }
-.release-item--open { background: var(--bg-surface); }
+.release-item--open { background: var(--bg-surface); content-visibility: visible; }
 .release-item--open:hover { background: var(--bg-surface); }
 .release-row {
   padding: var(--space-4) var(--space-5);
@@ -1394,6 +1398,8 @@ code.drawer-kv-val { display: block; }
   align-items: center;
   justify-content: space-between;
   gap: var(--space-4);
+  content-visibility: auto;
+  contain-intrinsic-size: auto 72px;
   transition: background var(--duration-fast) var(--ease-out);
 }
 .data-row:last-child { border-bottom: 0; }
@@ -1468,6 +1474,8 @@ code.drawer-kv-val { display: block; }
   padding: 10px var(--space-4);
   border-bottom: var(--border-width-hairline) solid var(--border-hairline);
   font-size: 14px;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 48px;
   transition: background var(--duration-fast) var(--ease-out);
 }
 .event-row:last-child { border-bottom: 0; }
@@ -1790,6 +1798,36 @@ code.drawer-kv-val { display: block; }
   align-items: center;
   justify-content: space-between;
   gap: var(--space-4);
+}
+
+/* ── Pagination Bar ── */
+.pagination-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  border: var(--border-width-hairline) solid var(--border-hairline);
+}
+.pagination-bar--embedded {
+  border-radius: 0;
+  border: 0;
+  border-top: var(--border-width-hairline) solid var(--border-hairline);
+  background: var(--bg-canvas);
+  padding: var(--space-3) var(--space-5);
+}
+.pagination-meta,
+.pagination-page-label {
+  font-size: 12px;
+  color: var(--ink-3);
+}
+.pagination-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
 }
 
 /* ── Empty State & Skeletons ── */
