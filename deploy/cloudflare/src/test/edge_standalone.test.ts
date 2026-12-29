@@ -917,6 +917,120 @@ test('failing R2 delete during DELETE product and pruneRetention queues failed k
   assert.equal(remTasks.cnt, 0)
 })
 
+test('PATCH and PUT /admin/api/devices/:id rename registered devices, enforce admin RBAC, and reflect in device list, events, and CSV export', async () => {
+  const { env, db, ctx } = createMockEnv()
+  const auth = { 'X-Auth-Token': 'admin-token-secret', 'Content-Type': 'application/json' }
+  const now = '2026-12-24T08:00:00.000Z'
+
+  db.db
+    .prepare(
+      "INSERT INTO ios_devices (id, ud_id, device_name, model, os_version, created_at, verified_at, last_ip, apple_registered, apple_device_id) VALUES ('dev_cf1', '00008140-0011223344556677', 'Old Device', 'iPhone16,1', '18.2', ?, ?, '10.0.0.1', 1, 'APPLE_CF_1')",
+    )
+    .run(now, now)
+  db.db
+    .prepare(
+      "INSERT INTO events (ts, type, product_id, app_id, variant_id, release_id, session_id, device_id, status, error_code, duration_ms, ip, ua, extra) VALUES (?, 'apple.register_ok', 'prd_1', '', 'var_1', 'rel_1', 'ses_1', 'dev_cf1', 'ok', '', 100, '10.0.0.1', 'Mozilla/5.0', '{\"device_name\":\"Old Device\"}')",
+    )
+    .run(now)
+
+  // Personal token gets 403 FORBIDDEN on both /admin/api/devices/:id and /admin/api/ios_devices/:id
+  const tokResp = await worker.fetch(
+    new Request('https://ota.example.com/admin/api/tokens', {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ name: 'Member', product_ids: [] }),
+    }),
+    env,
+    ctx,
+  )
+  assert.equal(tokResp.status, 201)
+  const memberToken = ((await tokResp.json()) as { data: { token: { token: string } } }).data.token.token
+  for (const method of ['PATCH', 'PUT']) {
+    for (const p of ['/admin/api/devices/dev_cf1', '/admin/api/ios_devices/dev_cf1']) {
+      const denied = await worker.fetch(
+        new Request(`https://ota.example.com${p}`, {
+          method,
+          headers: { 'X-Auth-Token': memberToken, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ device_name: 'Blocked' }),
+        }),
+        env,
+        ctx,
+      )
+      assert.equal(denied.status, 403, `${method} ${p}`)
+    }
+  }
+
+  // Validation 400 and missing 404
+  for (const badBody of ['{}', '{"device_name":"   "}', `{"device_name":"${'a'.repeat(129)}"}`, '{"device_name":"a\\nb"}', '{"device_name":"","name":"Fallback"}']) {
+    const bad = await worker.fetch(
+      new Request('https://ota.example.com/admin/api/devices/dev_cf1', { method: 'PATCH', headers: auth, body: badBody }),
+      env,
+      ctx,
+    )
+    assert.equal(bad.status, 400, badBody)
+  }
+  const notFound = await worker.fetch(
+    new Request('https://ota.example.com/admin/api/devices/dev_missing', {
+      method: 'PATCH',
+      headers: auth,
+      body: JSON.stringify({ device_name: 'Ghost' }),
+    }),
+    env,
+    ctx,
+  )
+  assert.equal(notFound.status, 404)
+  assert.equal(((await notFound.json()) as { error: { code: string } }).error.code, 'NOT_FOUND')
+
+  // PATCH /admin/api/devices/:id returns full device + Apple portal note
+  const patchResp = await worker.fetch(
+    new Request('https://ota.example.com/admin/api/devices/dev_cf1', {
+      method: 'PATCH',
+      headers: auth,
+      body: JSON.stringify({ device_name: '  测试成员的 iPhone  ' }),
+    }),
+    env,
+    ctx,
+  )
+  assert.equal(patchResp.status, 200)
+  const patchData = ((await patchResp.json()) as { data: Record<string, unknown> }).data
+  assert.equal(patchData.id, 'dev_cf1')
+  assert.equal(patchData.udid, '00008140-0011223344556677')
+  assert.equal(patchData.device_name, '测试成员的 iPhone')
+  assert.equal(patchData.apple_device_id, 'APPLE_CF_1')
+  assert.equal(patchData.apple_portal_synced, false)
+  assert.ok(String(patchData.note).includes('Apple Developer Portal'))
+
+  // PUT /admin/api/devices/:id accepts fallback "name" alias
+  const putResp = await worker.fetch(
+    new Request('https://ota.example.com/admin/api/devices/dev_cf1', {
+      method: 'PUT',
+      headers: auth,
+      body: JSON.stringify({ name: 'Team iPhone Final' }),
+    }),
+    env,
+    ctx,
+  )
+  assert.equal(putResp.status, 200)
+  assert.equal(((await putResp.json()) as { data: { device_name: string } }).data.device_name, 'Team iPhone Final')
+
+  // Device list, events, and CSV export all show the renamed device_name
+  const listResp = await worker.fetch(new Request('https://ota.example.com/admin/api/ios_devices?q=Final', { headers: auth }), env, ctx)
+  assert.equal(listResp.status, 200)
+  const listItems = ((await listResp.json()) as { data: { items: Array<{ device_name: string }> } }).data.items
+  assert.equal(listItems.length, 1)
+  assert.equal(listItems[0].device_name, 'Team iPhone Final')
+
+  const evResp = await worker.fetch(new Request('https://ota.example.com/admin/api/events?device_id=dev_cf1', { headers: auth }), env, ctx)
+  assert.equal(evResp.status, 200)
+  const evItems = ((await evResp.json()) as { data: { items: Array<{ device_name: string }> } }).data.items
+  assert.equal(evItems.length, 1)
+  assert.equal(evItems[0].device_name, 'Team iPhone Final')
+
+  const csvResp = await worker.fetch(new Request('https://ota.example.com/admin/exports/ios_devices.csv', { headers: auth }), env, ctx)
+  assert.equal(csvResp.status, 200)
+  assert.ok((await csvResp.text()).includes('Team iPhone Final'))
+})
+
 test('standalone admin product responses expose access_mode and sparkle_feed across all 4 states while public appcast enforces 404 on protected products', async () => {
   const { env, db, ctx } = createMockEnv()
   const auth = { 'X-Auth-Token': 'admin-token-secret', 'Content-Type': 'application/json' }

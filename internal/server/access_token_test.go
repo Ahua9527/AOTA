@@ -147,7 +147,7 @@ func TestPersonalTokensScopeRESTAndMCP(t *testing.T) {
 	for _, tool := range tools.Tools {
 		names = append(names, tool.Name)
 	}
-	if slices.Contains(names, "aota_list_events") || slices.Contains(names, "aota_list_devices") || !slices.Contains(names, "aota_delete_product") {
+	if slices.Contains(names, "aota_list_events") || slices.Contains(names, "aota_list_devices") || slices.Contains(names, "aota_update_device") || !slices.Contains(names, "aota_delete_product") {
 		t.Fatalf("member tool list: %v", names)
 	}
 	if ok, out := call(member, "aota_list_products", nil); !ok || out["total"] != float64(2) {
@@ -187,7 +187,7 @@ func TestPersonalTokensScopeRESTAndMCP(t *testing.T) {
 	for _, tool := range tools.Tools {
 		names = append(names, tool.Name)
 	}
-	if !slices.Contains(names, "aota_list_events") || !slices.Contains(names, "aota_list_devices") {
+	if !slices.Contains(names, "aota_list_events") || !slices.Contains(names, "aota_list_devices") || !slices.Contains(names, "aota_update_device") {
 		t.Fatalf("admin tool list: %v", names)
 	}
 	if res, err := admin.ReadResource(t.Context(), &mcp.ReadResourceParams{URI: "aota://skill"}); err != nil || !strings.Contains(res.Contents[0].Text, "name: aota") {

@@ -28,6 +28,7 @@ const ERR_MAP: Array<[RegExp, string]> = [
   [/variant not found/i, 'errors.variantNotFound'],
   [/product not published/i, 'errors.productNotPublished'],
   [/product not found/i, 'errors.productNotFound'],
+  [/device not found/i, 'errors.deviceNotFound'],
   [/slug already exists/i, 'errors.slugExists'],
   [/invalid product payload/i, 'errors.invalidProductPayload'],
   [/invalid variant payload/i, 'errors.invalidVariantPayload'],
@@ -135,7 +136,8 @@ export const listIOSDevices = (p: { q?: string; variantID?: string; unregistered
   return api<{ items: IOSDevice[]; total: number }>(`/admin/api/ios_devices?${q}`)
 }
 export const listIOSVariants = async (): Promise<IOSVariantOption[]> => (await api<{ items: IOSVariantOption[] }>('/admin/api/ios_variants')).items || []
-export const renameIOSDevice = (id: string, device_name: string) => jsonReq<{ device_name: string }>(`/admin/api/ios_devices/${enc(id)}`, 'PATCH', { device_name })
+export const renameIOSDevice = (id: string, device_name: string) =>
+  jsonReq<IOSDevice & { apple_portal_synced?: boolean; note?: string }>(`/admin/api/devices/${enc(id)}`, 'PATCH', { device_name })
 export const listVariants = async (): Promise<VariantOption[]> => (await api<{ items: VariantOption[] }>('/admin/api/variants')).items || []
 export const registerDeviceToApple = (id: string) => jsonReq<{ message?: string; apple_device_id?: string; resigning?: number }>(`/admin/api/devices/${enc(id)}/register-apple`, 'POST')
 export const addIOSDevice = (input: { udid: string; device_name: string; variant_id?: string }) =>

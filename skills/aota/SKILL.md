@@ -6,7 +6,7 @@ description: Complete onboarding and operating guide for AI Agents using AOTA (m
 # AOTA Agent Guide
 
 AOTA splits automation across two surfaces:
-- **Remote MCP (`/mcp`)** — Streamable HTTP endpoint for creating/inspecting products and variants, updating metadata, configuring/testing DingTalk & JSON notification webhooks, publishing/unpublishing, deleting with confirmation, automatic issue detection & user-confirmed GitHub issue reporting, and (with admin tokens) managing the global admin UDID webhook and listing iOS devices and events. **Binaries cannot be sent over MCP.**
+- **Remote MCP (`/mcp`)** — Streamable HTTP endpoint for creating/inspecting products and variants, updating metadata, configuring/testing DingTalk & JSON notification webhooks, publishing/unpublishing, deleting with confirmation, automatic issue detection & user-confirmed GitHub issue reporting, and (with admin tokens) managing the global admin UDID webhook, renaming registered iOS devices (`aota_update_device`), and listing iOS devices and events. **Binaries cannot be sent over MCP.**
 - **Standalone CLI (`aota`)** — Run on the build machine to parse and upload installers, run multi-platform batch publishes, update or refresh product icons (`aota product icon`), trigger manual iOS re-signing (`aota release resign`), configure/test webhooks (`aota webhook`), review/report auto-detected issues (`aota issue`), verify connectivity, self-upgrade (`aota update`), and run admin tasks (`device`, `settings`, `token`).
 
 ## 0. One-Shot Setup Flow (CLI + Skill + Login + Remote MCP)
@@ -89,7 +89,7 @@ Always inspect live schemas instead of guessing flags or payloads:
 
 - **Verify active credentials before operating**: Run `aota auth status --json` or `aota doctor --json`.
 - **Personal token (`ffp_...`)**: Sees and fully controls only its assigned products and products it creates (unassigned products return `not found`). Works across MCP, CLI, REST API, and `/admin`.
-- **Admin token**: Required for system settings, global admin UDID notification webhook (`webhook * --admin`, `aota_*_admin_webhook`), bound iOS devices (`device *`, `aota_list_devices`), distribution events (`event *`, `aota_list_events`), install telemetry & traces (`telemetry funnel|issues|delivery|trace`), Apple Developer registration, and personal token management (`token *`). Never print a secret returned by `aota token create` except once to the person it belongs to.
+- **Admin token**: Required for system settings, global admin UDID notification webhook (`webhook * --admin`, `aota_*_admin_webhook`), bound iOS devices (`device *`, `aota_list_devices`, `aota_update_device`), distribution events (`event *`, `aota_list_events`), install telemetry & traces (`telemetry funnel|issues|delivery|trace`), Apple Developer registration, and personal token management (`token *`). Never print a secret returned by `aota token create` except once to the person it belongs to.
 
 To discover new UDID submissions, poll `aota_list_events` with `type: "device.pending"` and then read the matching pending records with `aota_list_devices` and `unregistered: true`. The CLI equivalent is `aota device list --unregistered`. This polling contract works with Muse Bot without depending on a vendor-specific push channel.
 
@@ -110,7 +110,8 @@ To discover new UDID submissions, poll `aota_list_events` with `type: "device.pe
 | Product webhook | `aota_get_product_webhook`, `aota_set_product_webhook`, `aota_test_product_webhook`, `aota_delete_product_webhook` | Configure/test/remove per-product DingTalk or JSON notifications; delete requires `confirm` == exact `prd_...` ID |
 | Admin webhook | `aota_get_admin_webhook`, `aota_set_admin_webhook`, `aota_test_admin_webhook`, `aota_delete_admin_webhook` | Admin token required; global DingTalk/JSON webhook for pending iOS UDID alerts; delete requires `confirm` == `"admin-webhook"` |
 | Detected issues | `aota_list_detected_issues`, `aota_prepare_issue_report`, `aota_report_issue`, `aota_dismiss_detected_issue` | Auto-detected upload/publish/product issues (scoped to accessible products); `aota_report_issue` requires explicit user approval and `confirm` == `issue_id` (or `"confirm-github-issue"`) |
-| Admin read-only | `aota_list_events`, `aota_list_devices` | Admin token required |
+| Admin devices | `aota_list_devices`, `aota_update_device` | Admin token required; `aota_update_device` renames AOTA's local display name (shown in device lists, events, and telemetry) without modifying Apple Developer Portal |
+| Admin events | `aota_list_events` | Admin token required; includes live `device_name` for bound devices |
 
 Also available: prompt template `aota_release_workflow` and resource `aota://skill`.
 
@@ -127,6 +128,16 @@ Product icon management via CLI (uploads to the same owning variant auto-refresh
 aota product icon <product> --file ./AppIcon.png --json
 aota product icon <product> --refresh --json
 aota product icon <product> --refresh --release <rel_id> --json
+```
+
+Renaming registered iOS devices (admin token required; updates AOTA's local display name in device lists, events, and telemetry — **Apple Developer Portal's device name is not synced automatically and may differ**):
+```sh
+# CLI (positional or --name; `update` is an alias for `rename`):
+aota device rename <dev_id> "Alice's iPhone" --json
+aota device rename <dev_id> --name "Alice's iPhone" --json
+# Admin REST API (PATCH or PUT; accepts {"device_name": "..."} or {"name": "..."}):
+# PATCH /admin/api/devices/<dev_id>
+# MCP: aota_update_device(device_id="<dev_id>", device_name="Alice's iPhone")
 ```
 
 ## 4. Standard Workflows

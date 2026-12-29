@@ -256,12 +256,15 @@ type IOSDevice struct {
 	UDID              string     `json:"udid"`
 	DeviceName        string     `json:"device_name"`
 	Model             string     `json:"model"`
+	ModelName         string     `json:"model_name,omitempty"`
 	OSVersion         string     `json:"os_version"`
 	CreatedAt         time.Time  `json:"created_at"`
 	VerifiedAt        *time.Time `json:"verified_at,omitempty"`
 	AppleRegistered   bool       `json:"apple_registered"`
 	AppleRegisteredAt *time.Time `json:"apple_registered_at,omitempty"`
 	AppleDeviceID     string     `json:"apple_device_id,omitempty"`
+	ApplePortalSynced *bool      `json:"apple_portal_synced,omitempty"`
+	Note              string     `json:"note,omitempty"`
 }
 type IOSDeviceListData struct {
 	Items []IOSDevice `json:"items"`
@@ -293,6 +296,7 @@ type EventItem struct {
 	ReleaseID  string    `json:"release_id,omitempty"`
 	SessionID  string    `json:"session_id,omitempty"`
 	DeviceID   string    `json:"device_id,omitempty"`
+	DeviceName string    `json:"device_name,omitempty"`
 	Status     string    `json:"status,omitempty"`
 	ErrorCode  string    `json:"error_code,omitempty"`
 	DurationMs int64     `json:"duration_ms,omitempty"`
@@ -498,6 +502,7 @@ type TelemetryTraceEvent struct {
 	ReleaseLabel string    `json:"release_label,omitempty"`
 	SessionID    string    `json:"session_id,omitempty"`
 	DeviceID     string    `json:"device_id,omitempty"`
+	DeviceName   string    `json:"device_name,omitempty"`
 	Status       string    `json:"status,omitempty"`
 	ErrorCode    string    `json:"error_code,omitempty"`
 	DurationMs   int64     `json:"duration_ms,omitempty"`

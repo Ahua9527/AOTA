@@ -770,6 +770,111 @@ func TestAuthLoginTokenFileAndDoctorDiagnostics(t *testing.T) {
 	}
 }
 
+func TestDeviceRenameCLI(t *testing.T) {
+	backend, workDir, db := startTestAOTAServerDB(t)
+	t.Setenv("AOTA_SERVER", backend.URL)
+	t.Setenv("AOTA_TOKEN", "test-admin-token")
+	t.Setenv("AOTA_CONFIG", filepath.Join(workDir, "cli-config.json"))
+
+	dev := store.IOSDevice{
+		ID:              "dev_cli_ren1",
+		UDID:            "00008140-0011223344556677",
+		DeviceName:      "原始名称iPhone",
+		Model:           "iPhone16,1",
+		OSVersion:       "18.2",
+		AppleRegistered: true,
+		AppleDeviceID:   "APPLE_CLI_1",
+	}
+	if err := db.Create(&dev).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&store.Event{Type: "apple.register_ok", DeviceID: dev.ID, Status: "ok"}).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	// Invalid arguments -> ExitUsage (2)
+	for name, args := range map[string][]string{
+		"no args":         {"device", "rename"},
+		"missing name":    {"device", "rename", dev.ID},
+		"empty pos name":  {"device", "rename", dev.ID, "   "},
+		"empty flag name": {"device", "rename", dev.ID, "--name", "   "},
+		"both pos & flag": {"device", "rename", dev.ID, "PosName", "--name", "FlagName"},
+		"too many pos":    {"device", "rename", dev.ID, "A", "B"},
+	} {
+		if code, _, _, _ := runCLI(t, "", args...); code != client.ExitUsage {
+			t.Errorf("%s: exit %d, want %d", name, code, client.ExitUsage)
+		}
+	}
+
+	// Positional rename (human output shows device name + Apple Developer Portal note)
+	code, _, stdout, stderr := runCLI(t, "", "device", "rename", dev.ID, "测试成员的 iPhone")
+	if code != client.ExitOK {
+		t.Fatalf("positional rename failed: code=%d stderr=%s", code, stderr)
+	}
+	if !strings.Contains(stdout, "Renamed device "+dev.ID+" -> 测试成员的 iPhone") || !strings.Contains(stdout, "Apple Developer Portal") {
+		t.Fatalf("unexpected human output: %q", stdout)
+	}
+
+	// Flag --name with --json
+	code, env, _, stderr := runCLI(t, "", "device", "rename", dev.ID, "--name", "QA Lead iPhone", "--json")
+	if code != client.ExitOK {
+		t.Fatalf("--name rename failed: code=%d stderr=%s", code, stderr)
+	}
+	data := env["data"].(map[string]any)
+	if data["id"] != dev.ID || data["udid"] != dev.UDID || data["device_name"] != "QA Lead iPhone" || data["apple_portal_synced"] != false {
+		t.Fatalf("unexpected --json rename output: %+v", data)
+	}
+
+	// Subcommand alias `update`
+	code, env, _, stderr = runCLI(t, "", "device", "update", dev.ID, "测试成员的 iPhone", "--json")
+	if code != client.ExitOK || env["data"].(map[string]any)["device_name"] != "测试成员的 iPhone" {
+		t.Fatalf("device update alias failed: code=%d env=%+v stderr=%s", code, env, stderr)
+	}
+
+	// Subsequent `device list` and `event list` display the updated name.
+	code, env, _, stderr = runCLI(t, "", "device", "list", "--json")
+	if code != client.ExitOK {
+		t.Fatalf("device list failed: code=%d stderr=%s", code, stderr)
+	}
+	items := env["data"].(map[string]any)["items"].([]any)
+	if len(items) != 1 || items[0].(map[string]any)["device_name"] != "测试成员的 iPhone" {
+		t.Fatalf("device list did not show updated name: %+v", items)
+	}
+	code, _, evStdout, stderr := runCLI(t, "", "event", "list", "--device", dev.ID)
+	if code != client.ExitOK || !strings.Contains(evStdout, "测试成员的 iPhone") {
+		t.Fatalf("event list did not show updated device_name: code=%d stdout=%q stderr=%s", code, evStdout, stderr)
+	}
+
+	// Missing device -> ExitNotFound (4)
+	if code, _, _, _ := runCLI(t, "", "device", "rename", "dev_missing", "Ghost"); code != client.ExitNotFound {
+		t.Errorf("missing device: exit %d, want %d", code, client.ExitNotFound)
+	}
+
+	// Bad token -> ExitAuth (3)
+	t.Setenv("AOTA_TOKEN", "wrong-token")
+	if code, _, _, _ := runCLI(t, "", "device", "rename", dev.ID, "Nope"); code != client.ExitAuth {
+		t.Errorf("bad token: exit %d, want %d", code, client.ExitAuth)
+	}
+
+	// Schema includes device rename with --name flag.
+	code, env, _, _ = runCLI(t, "", "schema")
+	if code != client.ExitOK {
+		t.Fatal("schema failed")
+	}
+	found := false
+	for _, c := range env["data"].(map[string]any)["commands"].([]any) {
+		if m := c.(map[string]any); m["path"] == "device rename <device-id> <new-name>" {
+			found = true
+			if !strings.Contains(fmt.Sprint(m["flags"]), "--name") {
+				t.Errorf("schema device rename missing --name flag: %+v", m)
+			}
+		}
+	}
+	if !found {
+		t.Error("schema missing device rename command")
+	}
+}
+
 func TestCLIProductInspectSparkleFeedVisibility(t *testing.T) {
 	ts, workDir, db := startTestAOTAServerDB(t)
 	t.Setenv("AOTA_SERVER", ts.URL)
