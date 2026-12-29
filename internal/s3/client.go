@@ -15,6 +15,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -71,12 +72,39 @@ func newSharedTransport() *http.Transport {
 }
 
 type Client struct {
-	client   *s3.Client
-	presign  *s3.PresignClient
-	endpoint string
-	bucket   string
-	cacheKey string
-	isHTTPS  bool
+	client                 *s3.Client
+	presign                *s3.PresignClient
+	endpoint               string
+	bucket                 string
+	cacheKey               string
+	isHTTPS                bool
+	batchDeleteUnsupported atomic.Bool
+}
+
+// unsignedAcceptEncodingSigner wraps SigV4 signing so Accept-Encoding is never
+// included in SignedHeaders while still being sent on the wire (e.g. "identity"
+// to disable transparent gzip decoding). Google Front End (GFE) may rewrite
+// Accept-Encoding before GCS verifies SigV4, causing 403 SignatureDoesNotMatch
+// if Accept-Encoding is signed.
+type unsignedAcceptEncodingSigner struct {
+	signer v4.HTTPSigner
+}
+
+func (s unsignedAcceptEncodingSigner) SignHTTP(
+	ctx context.Context,
+	creds aws.Credentials,
+	r *http.Request,
+	payloadHash, service, region string,
+	signingTime time.Time,
+	optFns ...func(*v4.SignerOptions),
+) error {
+	if ae, ok := r.Header["Accept-Encoding"]; ok {
+		delete(r.Header, "Accept-Encoding")
+		defer func() {
+			r.Header["Accept-Encoding"] = ae
+		}()
+	}
+	return s.signer.SignHTTP(ctx, creds, r, payloadHash, service, region, signingTime, optFns...)
 }
 
 func (c *Client) Endpoint() string { return c.endpoint }
@@ -88,10 +116,21 @@ func (c *Client) Bucket() string   { return c.bucket }
 func (c *Client) CacheKey() string { return c.cacheKey }
 
 func s3Region() string {
-	if region := os.Getenv("AOTA_S3_REGION"); region != "" {
+	if region := strings.TrimSpace(os.Getenv("AOTA_S3_REGION")); region != "" {
 		return region
 	}
 	return "auto"
+}
+
+func isGCSEndpoint(endpoint string) bool {
+	u, err := url.Parse(strings.TrimSpace(endpoint))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "storage.googleapis.com" ||
+		host == "storage.mtls.googleapis.com" ||
+		strings.HasSuffix(host, ".storage.googleapis.com")
 }
 
 func hashCredentials(accessKey, secretKey string) [32]byte {
@@ -245,11 +284,16 @@ func NewClient(endpoint, bucket, accessKey, secretKey string) *Client {
 		Credentials:                credentials.NewStaticCredentialsProvider(accessKey, secretKey, ""),
 		HTTPClient:                 sharedHTTPClient,
 		RequestChecksumCalculation: aws.RequestChecksumCalculationWhenRequired,
+		ResponseChecksumValidation: aws.ResponseChecksumValidationWhenRequired,
 	}
 	sdkClient := s3.NewFromConfig(cfg, func(o *s3.Options) {
 		o.BaseEndpoint = aws.String(endpoint)
 		o.UsePathStyle = true
 		o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
+		o.ResponseChecksumValidation = aws.ResponseChecksumValidationWhenRequired
+		if o.HTTPSignerV4 != nil {
+			o.HTTPSignerV4 = unsignedAcceptEncodingSigner{signer: o.HTTPSignerV4}
+		}
 	})
 	c := &Client{
 		client:   sdkClient,
@@ -258,6 +302,9 @@ func NewClient(endpoint, bucket, accessKey, secretKey string) *Client {
 		bucket:   bucket,
 		cacheKey: computeClientCacheID(key),
 		isHTTPS:  isHTTPSEndpoint(endpoint),
+	}
+	if isGCSEndpoint(endpoint) {
+		c.batchDeleteUnsupported.Store(true)
 	}
 
 	if len(clientCache) >= maxClientCacheEntries && len(clientCacheOrder) > 0 {
@@ -545,11 +592,24 @@ func (c *Client) PresignUploadPart(ctx context.Context, key, uploadID string, pa
 	return result.URL, nil
 }
 
+// normalizePartETag ensures an ETag passed to CompleteMultipartUpload is
+// enclosed in double quotes as required by strict S3 XML APIs such as GCS.
+func normalizePartETag(etag string) string {
+	s := strings.TrimSpace(etag)
+	if s == "" {
+		return ""
+	}
+	if strings.HasPrefix(s, "W/\"") || (len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"') {
+		return s
+	}
+	return `"` + s + `"`
+}
+
 // CompleteMultipartUpload joins the parts, given as ETags in part order.
 func (c *Client) CompleteMultipartUpload(ctx context.Context, key, uploadID string, etags []string) error {
 	parts := make([]types.CompletedPart, len(etags))
 	for i, etag := range etags {
-		parts[i] = types.CompletedPart{ETag: aws.String(etag), PartNumber: aws.Int32(int32(i + 1))}
+		parts[i] = types.CompletedPart{ETag: aws.String(normalizePartETag(etag)), PartNumber: aws.Int32(int32(i + 1))}
 	}
 	_, err := c.client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
 		Bucket: aws.String(c.bucket), Key: aws.String(key), UploadId: aws.String(uploadID),
@@ -581,6 +641,9 @@ func (c *Client) Delete(ctx context.Context, key string) error {
 	_, err := c.client.DeleteObject(ctx, &s3.DeleteObjectInput{
 		Bucket: aws.String(c.bucket), Key: aws.String(key),
 	})
+	if err != nil && isNoSuchKeyError(err) {
+		return nil
+	}
 	return err
 }
 
@@ -617,7 +680,7 @@ func (c *Client) DeleteObjects(ctx context.Context, keys []string) ([]string, er
 
 	deleted := make([]string, 0, len(unique))
 	var firstErr error
-	useSingleDelete := false
+	useSingleDelete := c.batchDeleteUnsupported.Load()
 
 	for i := 0; i < len(unique); i += deleteObjectsBatchLimit {
 		if ctx.Err() != nil {
@@ -652,6 +715,7 @@ func (c *Client) DeleteObjects(ctx context.Context, keys []string) ([]string, er
 		if err != nil {
 			if isUnsupportedDeleteObjectsStatus(s3HTTPStatusCode(err)) {
 				useSingleDelete = true
+				c.batchDeleteUnsupported.Store(true)
 				del, fbErr := c.deleteObjectsFallback(ctx, chunk)
 				deleted = append(deleted, del...)
 				if fbErr != nil && firstErr == nil {
@@ -666,6 +730,7 @@ func (c *Client) DeleteObjects(ctx context.Context, keys []string) ([]string, er
 		}
 		if len(out.Deleted) == 0 && len(out.Errors) == 0 {
 			useSingleDelete = true
+			c.batchDeleteUnsupported.Store(true)
 			del, fbErr := c.deleteObjectsFallback(ctx, chunk)
 			deleted = append(deleted, del...)
 			if fbErr != nil && firstErr == nil {
@@ -760,12 +825,25 @@ type httpStatusCoder interface {
 	HTTPStatusCode() int
 }
 
+type apiErrorCoder interface {
+	ErrorCode() string
+}
+
 func s3HTTPStatusCode(err error) int {
 	var sc httpStatusCoder
 	if errors.As(err, &sc) {
 		return sc.HTTPStatusCode()
 	}
 	return 0
+}
+
+// isNoSuchKeyError reports whether err is a NoSuchKey object-not-found error
+// (e.g. returned by Google Cloud Storage XML API on DELETE of an already-absent
+// key). NoSuchBucket and other 404 responses return false so misconfigurations
+// remain visible.
+func isNoSuchKeyError(err error) bool {
+	var ae apiErrorCoder
+	return errors.As(err, &ae) && strings.EqualFold(ae.ErrorCode(), "NoSuchKey")
 }
 
 func isUnsupportedDeleteObjectsStatus(status int) bool {

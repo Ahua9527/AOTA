@@ -9,7 +9,7 @@ AOTA 支持两种独立的 Serverless 部署模式，围绕 **Cloudflare 免费�
 | 模式 | 技术栈 | 成本目标 | 功能完整度 | 适用场景 |
 | :--- | :--- | :--- | :--- | :--- |
 | **1. 纯 Cloudflare 模式（优先推荐）** | 仅 **Cloudflare**（Workers + Static Assets + D1 + R2 + Cron） | **$0/月**（无需 GCP 账号） | 桌面端与已签名移动端 CRUD、R2 分片直传、R2 图标、Sparkle、UDID、Webhook、分享链接、密码访问、个人 Token、CSV 导出 | 无需服务端签名与包解析的团队 |
-| **2. 独立 Google Cloud Run 模式** | **Google Cloud Run**（`min-instances=0`）+ **Cloudflare D1 REST API** + **Cloudflare R2**（可选 Cloud Tasks 与 Cloud Scheduler） | Always Free 内 **$0/月** | **100%**（含 iOS 自动重签、APK 签名、包解析、MCP） | 需要完整原生能力且希望按需缩容至 0 的团队 |
+| **2. 独立 Google Cloud Run 模式** | **Google Cloud Run**（`min-instances=0`）+ **Cloudflare D1 REST API** + **Cloudflare R2 或 Google Cloud Storage（S3 HMAC）**（可选 Cloud Tasks 与 Cloud Scheduler） | Always Free 内 **$0/月** | **100%**（含 iOS 自动重签、APK 签名、包解析、MCP） | 需要完整原生能力且希望按需缩容至 0 的团队 |
 
 ---
 
@@ -121,6 +121,25 @@ export AOTA_S3_SECRET_KEY="<r2-secret-access-key>"
 ```sh
 curl -fsS https://<cloud-run-service-url>/healthz
 ```
+
+### 使用 Google Cloud Storage（S3 HMAC）替代 R2
+
+在以 GCP 为主的 Cloud Run 部署中，可将安装包直接存入与 Cloud Run 同区域的 **Google Cloud Storage** 存储桶（Cloud Run 拉取、解析或重签 IPA 时走同区域内网，无需跨云传输）：
+
+1. 在与 Cloud Run 相同的区域（如 `us-central1`）创建 GCS 存储桶，并在 **Cloud Storage → 设置 → 互操作性 → 服务账号的访问密钥** 为具备目标桶 `roles/storage.objectAdmin` 权限的服务账号生成 HMAC 密钥。
+2. 运行 [`deploy/gcp/deploy.sh`](../deploy/gcp/deploy.sh) 前，将 `AOTA_S3_*` 指向 GCS：
+   ```sh
+   export AOTA_S3_ENDPOINT="https://storage.googleapis.com"
+   export AOTA_S3_BUCKET="<你的 GCS 桶名>"
+   export AOTA_S3_ACCESS_KEY="<GCS HMAC Access Key>"
+   export AOTA_S3_SECRET_KEY="<GCS HMAC Secret>"
+   export AOTA_S3_REGION="auto" # 或填桶所在区域，如 us-central1
+   ```
+3. 按需选择 **私有桶模式**（`AOTA_PRIVATE_S3=true`，`deploy/gcp/deploy.sh` 默认开启，无需授予 `allUsers`，下载 `302` 跳转至 15 分钟有效 SigV4 预签名链接）或 **公开桶模式**（`AOTA_PRIVATE_S3=false`，为 `allUsers` 授予 `roles/storage.objectViewer`，并将 `AOTA_S3_PUBLIC_URL` 设为 `https://storage.googleapis.com/<你的 GCS 桶名>` 或 Cloud CDN 自定义域名）。
+4. 如需使用管理台浏览器直传，请通过 `gcloud storage buckets update gs://<你的 GCS 桶名> --cors-file=cors.json` 配置 CORS（允许 `PUT` 并暴露 `ETag`）。完整 CORS 模板与两种模式对比请参阅 [`docs/deployment.zh-CN.md`](deployment.zh-CN.md) 中的 [Google Cloud Storage（S3 HMAC）配置示例](deployment.zh-CN.md#google-cloud-storage-s3-hmac配置示例)。
+
+> [!NOTE]
+> Cloud Run 与同区域 GCS 桶之间的通信走 GCP 同区域内网，重签回传不产生跨云公网出站费用；终端用户直接从 GCS 下载仍按 GCS 公网出站流量计费（若更看重 $0 终端下载流量，可继续使用 Cloudflare R2）。
 
 ---
 
