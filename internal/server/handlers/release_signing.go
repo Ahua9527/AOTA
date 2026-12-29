@@ -744,14 +744,21 @@ func signIOSRelease(ctx context.Context, work, dir, input, output, identifier st
 		profilePaths = append(profilePaths, pPath)
 	}
 
-	if allBundlesInsideMainApp(ins) {
-		res, fallback, err := signIOSReleaseDirectoryFastPath(ctx, work, zr, wra, ins, identifier, key, profilePaths, profiles, output)
+	if iosResignFastZipEnabled() && allBundlesInsideMainApp(ins) {
+		res, err := signIOSReleaseDirectoryFastPath(ctx, work, zr, wra, ins, identifier, key, profilePaths, profiles, output)
 		if err == nil {
 			return res, nil
 		}
-		if !fallback {
+		if ctx.Err() != nil ||
+			errors.Is(err, context.Canceled) ||
+			errors.Is(err, context.DeadlineExceeded) ||
+			errors.Is(err, errFastPathSecurityRejection) {
 			return signedReleaseResult{}, err
 		}
+		log.Printf("[signing] iOS directory fast-path failed (%v); falling back to legacy zsign -o", err)
+		_ = os.RemoveAll(filepath.Join(work, "extracted"))
+		_ = os.RemoveAll(filepath.Join(work, ".zsign_cache"))
+		_ = os.Remove(output)
 	}
 
 	// Fallback: legacy full-IPA zsign invocation when the archive layout is
@@ -777,6 +784,19 @@ func signIOSRelease(ctx context.Context, work, dir, input, output, identifier st
 	return signedReleaseResult{Replaced: true, MainProfile: profiles[identifier]}, nil
 }
 
+// errFastPathSecurityRejection marks explicit archive/signing security
+// rejections inside the directory fast-path so they are never bypassed by the
+// automatic legacy fallback.
+var errFastPathSecurityRejection = errors.New("IPA contains an unsupported archive entry")
+
+func iosResignFastZipEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("AOTA_IOS_RESIGN_FAST_ZIP"))) {
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return true
+	}
+}
 func allBundlesInsideMainApp(ins *ipaBundleInspection) bool {
 	if ins == nil || ins.mainAppDir == "" {
 		return false
@@ -792,8 +812,9 @@ func allBundlesInsideMainApp(ins *ipaBundleInspection) bool {
 
 // signIOSReleaseDirectoryFastPath extracts only the main .app bundle to disk,
 // runs zsign in place (-f, without -o so zsign skips re-zipping), verifies all
-// embedded profiles on disk, and repacks the output IPA by raw-copying every
-// unmodified ZIP entry byte-for-byte while streaming the output SHA-256.
+// embedded profiles on disk, repacks the output IPA by raw-copying every
+// unmodified ZIP entry byte-for-byte while streaming the output SHA-256, and
+// runs strict post-repack ZIP integrity verification before returning.
 func signIOSReleaseDirectoryFastPath(
 	ctx context.Context,
 	work string,
@@ -804,7 +825,7 @@ func signIOSReleaseDirectoryFastPath(
 	profilePaths []string,
 	profiles map[string][]byte,
 	output string,
-) (signedReleaseResult, bool, error) {
+) (signedReleaseResult, error) {
 	signedRoot := filepath.Join(work, "extracted")
 	scopePrefix := ins.mainAppDir + "/"
 	sentinelTime := time.Now().Add(-time.Hour).Truncate(time.Second)
@@ -812,12 +833,12 @@ func signIOSReleaseDirectoryFastPath(
 	if wra != nil {
 		wra.bypass.Store(true)
 	}
-	alwaysVerify, err := extractAppBundleForSigning(ctx, zr, signedRoot, ins.mainAppDir, ins.executables, sentinelTime)
+	alwaysVerify, machOs, err := extractAppBundleForSigning(ctx, zr, signedRoot, ins.mainAppDir, ins.executables, sentinelTime)
 	if wra != nil {
 		wra.bypass.Store(false)
 	}
 	if err != nil {
-		return signedReleaseResult{}, false, err
+		return signedReleaseResult{}, err
 	}
 
 	appDir := filepath.Join(signedRoot, filepath.FromSlash(ins.mainAppDir))
@@ -827,22 +848,31 @@ func signIOSReleaseDirectoryFastPath(
 		args = append(args, "-m", pPath)
 	}
 	args = append(args, appDir)
-	outMsg, err := runSigningToolOutput(ctx, work, "zsign", args...)
-	if err != nil {
-		if ctx.Err() == nil && zsignRequiresOutputFlag(outMsg) {
-			return signedReleaseResult{}, true, err
+	if _, err := runSigningToolOutput(ctx, work, "zsign", args...); err != nil {
+		if ctx.Err() != nil {
+			return signedReleaseResult{}, ctx.Err()
 		}
-		return signedReleaseResult{}, false, errors.New("iOS re-signing failed; check profiles and bundled extensions")
+		return signedReleaseResult{}, fmt.Errorf("zsign directory mode failed: %w", err)
 	}
 
 	scan, err := scanAndVerifySignedBundle(ctx, zr, signedRoot, ins.mainAppDir, identifier, profiles, sentinelTime, alwaysVerify)
 	if err != nil {
-		return signedReleaseResult{}, false, err
+		return signedReleaseResult{}, err
 	}
 
 	shaHex, size, err := repackSignedIPAReaderWithScan(ctx, zr, signedRoot, output, scopePrefix, scan.modified, scan)
 	if err != nil {
-		return signedReleaseResult{}, false, err
+		return signedReleaseResult{}, err
+	}
+
+	signedMachOs := make(map[string]bool, len(machOs))
+	for name := range machOs {
+		if scan.diskEntries[name] != nil {
+			signedMachOs[name] = true
+		}
+	}
+	if err := verifyRepackedIPAIntegrity(output, ins, profiles, signedMachOs); err != nil {
+		return signedReleaseResult{}, err
 	}
 
 	return signedReleaseResult{
@@ -850,15 +880,81 @@ func signIOSReleaseDirectoryFastPath(
 		SHA256:      shaHex,
 		Size:        size,
 		MainProfile: profiles[identifier],
-	}, false, nil
+	}, nil
 }
 
-func zsignRequiresOutputFlag(output string) bool {
-	lower := strings.ToLower(output)
-	return strings.Contains(lower, "use -o") ||
-		strings.Contains(lower, "missing -o") ||
-		strings.Contains(lower, "-o is required") ||
-		strings.Contains(lower, "--output is required")
+// verifyRepackedIPAIntegrity opens the repacked IPA and confirms its ZIP
+// central directory is intact, every bundle embeds the expected
+// embedded.mobileprovision and a non-empty _CodeSignature/CodeResources, and
+// all bundle executables and signed Mach-O binaries are present and non-empty.
+func verifyRepackedIPAIntegrity(
+	outputPath string,
+	ins *ipaBundleInspection,
+	expectedProfiles map[string][]byte,
+	signedMachOs map[string]bool,
+) error {
+	zr, err := zip.OpenReader(outputPath)
+	if err != nil {
+		return fmt.Errorf("repacked IPA could not be opened: %w", err)
+	}
+	defer zr.Close()
+
+	entries := make(map[string]*zip.File, len(zr.File))
+	bundleCount := 0
+	for _, f := range zr.File {
+		m := strings.TrimSuffix(f.Name, "/")
+		if m == "." || m == ".." || path.Clean(m) != m || strings.HasPrefix(m, "/") ||
+			strings.HasPrefix(m, "../") || strings.ContainsAny(m, "\\:\x00") ||
+			strings.TrimSpace(m) != m || f.Mode()&os.ModeSymlink != 0 {
+			return errFastPathSecurityRejection
+		}
+		if _, dup := entries[f.Name]; dup {
+			return fmt.Errorf("repacked IPA contains duplicate entry %s", f.Name)
+		}
+		entries[f.Name] = f
+		if strings.HasPrefix(f.Name, "Payload/") && path.Base(f.Name) == "Info.plist" {
+			bp := path.Dir(f.Name)
+			if strings.HasSuffix(bp, ".app") || strings.HasSuffix(bp, ".appex") {
+				bundleCount++
+			}
+		}
+	}
+	if bundleCount != len(ins.bundleDirs) {
+		return fmt.Errorf("repacked IPA bundle count = %d, want %d", bundleCount, len(ins.bundleDirs))
+	}
+
+	for id, bp := range ins.bundleDirs {
+		infoEntry := entries[bp+"/Info.plist"]
+		if infoEntry == nil || infoEntry.FileInfo().IsDir() || infoEntry.UncompressedSize64 == 0 {
+			return fmt.Errorf("repacked IPA missing Info.plist for %s", id)
+		}
+		profEntry := entries[bp+"/embedded.mobileprovision"]
+		if profEntry == nil || profEntry.FileInfo().IsDir() {
+			return fmt.Errorf("repacked IPA missing embedded.mobileprovision for %s", id)
+		}
+		gotProf := readZipLimited(profEntry, 5<<20)
+		if !bytes.Equal(gotProf, expectedProfiles[id]) {
+			return fmt.Errorf("repacked IPA embedded.mobileprovision mismatch for %s", id)
+		}
+		codeResEntry := entries[bp+"/_CodeSignature/CodeResources"]
+		if codeResEntry == nil || codeResEntry.FileInfo().IsDir() || codeResEntry.UncompressedSize64 == 0 {
+			return fmt.Errorf("repacked IPA missing or empty _CodeSignature/CodeResources for %s", id)
+		}
+	}
+
+	for exePath := range ins.executables {
+		f := entries[exePath]
+		if f == nil || f.FileInfo().IsDir() || f.UncompressedSize64 == 0 {
+			return fmt.Errorf("repacked IPA missing or empty bundle executable %s", exePath)
+		}
+	}
+	for machoPath := range signedMachOs {
+		f := entries[machoPath]
+		if f == nil || f.FileInfo().IsDir() || f.UncompressedSize64 == 0 {
+			return fmt.Errorf("repacked IPA missing or empty signed Mach-O %s", machoPath)
+		}
+	}
+	return nil
 }
 
 func isMachOMagic(b []byte) bool {
@@ -897,14 +993,14 @@ func extractAppBundleForSigning(
 	signedRoot, mainAppDir string,
 	executables map[string]bool,
 	sentinelTime time.Time,
-) (map[string]bool, error) {
+) (map[string]bool, map[string]bool, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	scopePrefix := mainAppDir + "/"
 	appDir := filepath.Join(signedRoot, filepath.FromSlash(mainAppDir))
 	if err := os.MkdirAll(appDir, 0o700); err != nil {
-		return nil, errors.New("could not prepare signing workspace")
+		return nil, nil, errors.New("could not prepare signing workspace")
 	}
 
 	var files []*zip.File
@@ -927,24 +1023,24 @@ func extractAppBundleForSigning(
 		trimmed := strings.TrimSuffix(f.Name, "/")
 		relOS := filepath.FromSlash(trimmed)
 		if !filepath.IsLocal(relOS) {
-			return nil, errors.New("IPA contains an unsupported archive entry")
+			return nil, nil, errFastPathSecurityRejection
 		}
 		dst := filepath.Join(signedRoot, relOS)
 		if strings.HasSuffix(f.Name, "/") || f.FileInfo().IsDir() {
 			if err := ensureDir(dst); err != nil {
-				return nil, errors.New("could not extract IPA directory")
+				return nil, nil, errors.New("could not extract IPA directory")
 			}
 			continue
 		}
 		if err := ensureDir(filepath.Dir(dst)); err != nil {
-			return nil, errors.New("could not extract IPA directory")
+			return nil, nil, errors.New("could not extract IPA directory")
 		}
 		files = append(files, f)
 	}
 
 	isMachO := make([]bool, len(files))
 	if len(files) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	workers := min(runtime.GOMAXPROCS(0), 8)
@@ -997,19 +1093,23 @@ func extractAppBundleForSigning(
 	}
 	wg.Wait()
 	if firstErr != nil {
-		return nil, firstErr
+		return nil, nil, firstErr
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	alwaysVerify := make(map[string]bool)
+	machOs := make(map[string]bool)
 	for i, f := range files {
+		if isMachO[i] {
+			machOs[f.Name] = true
+		}
 		if isMachO[i] || executables[f.Name] || isZSignMetaPath(f.Name) {
 			alwaysVerify[f.Name] = true
 		}
 	}
-	return alwaysVerify, nil
+	return alwaysVerify, machOs, nil
 }
 
 func extractZipEntryFile(f *zip.File, dst string, isExec bool, sentinelTime time.Time, buf []byte) (bool, error) {
@@ -1204,8 +1304,11 @@ func scanAndVerifySignedBundle(
 					return errors.New("re-signed IPA bundle check failed")
 				}
 				exeInfo, err := os.Lstat(filepath.Join(bundleDiskDir, info.Executable))
-				if err != nil || exeInfo.IsDir() || exeInfo.Mode()&os.ModeSymlink != 0 {
+				if err != nil || exeInfo.IsDir() {
 					return errors.New("re-signed IPA bundle check failed")
+				}
+				if exeInfo.Mode()&os.ModeSymlink != 0 {
+					return errFastPathSecurityRejection
 				}
 				if path.Dir(bp) == "Payload" && strings.HasSuffix(bp, ".app") {
 					if mainID != "" {
@@ -1221,6 +1324,9 @@ func scanAndVerifySignedBundle(
 		info, err := d.Info()
 		if err != nil {
 			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return errFastPathSecurityRejection
 		}
 		diskEntries[archiveName] = &repackDiskEntry{diskPath: p, dirEntry: d, info: info}
 

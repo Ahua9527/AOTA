@@ -935,7 +935,7 @@ func TestSignIOSReleaseHarshErrorsAndCleanup(t *testing.T) {
 		}
 		defer zr2.Close()
 		extractDir := filepath.Join(dir, "ext")
-		if _, err := extractAppBundleForSigning(context.Background(), &zr2.Reader, extractDir, "Payload/App.app", map[string]bool{"Payload/App.app/App": true}, time.Now().Add(-time.Hour)); err == nil {
+		if _, _, err := extractAppBundleForSigning(context.Background(), &zr2.Reader, extractDir, "Payload/App.app", map[string]bool{"Payload/App.app/App": true}, time.Now().Add(-time.Hour)); err == nil {
 			t.Fatal("expected error extracting corrupt deflate entry")
 		}
 	})
@@ -1458,7 +1458,7 @@ func BenchmarkIPARepackComparison(b *testing.B) {
 			}
 			sentinel := time.Now().Add(-time.Hour).Truncate(time.Second)
 			wra.bypass.Store(true)
-			alwaysVerify, err := extractAppBundleForSigning(context.Background(), zr, work, ins.mainAppDir, ins.executables, sentinel)
+			alwaysVerify, machOs, err := extractAppBundleForSigning(context.Background(), zr, work, ins.mainAppDir, ins.executables, sentinel)
 			wra.bypass.Store(false)
 			if err != nil {
 				_ = closeZip()
@@ -1490,9 +1490,466 @@ func BenchmarkIPARepackComparison(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
+			signedMachOs := make(map[string]bool, len(machOs))
+			for name := range machOs {
+				if scan.diskEntries[name] != nil {
+					signedMachOs[name] = true
+				}
+			}
+			if err := verifyRepackedIPAIntegrity(outIPA, ins, expectedProfs, signedMachOs); err != nil {
+				b.Fatal(err)
+			}
 			lastSize = sz
 			_ = os.RemoveAll(work)
 		}
 		b.ReportMetric(float64(lastSize)/(1024*1024), "out_MB")
+	})
+}
+
+type signingTestFixture struct {
+	tmp         string
+	binDir      string
+	signDir     string
+	profilesDir string
+	uploadDir   string
+	realOpenSSL string
+	certDER     []byte
+	bundleID    string
+	oldProf     []byte
+	newProf     []byte
+	inputIPA    string
+	legacyOut   string
+}
+
+func newSigningTestFixture(t *testing.T, bundleID string) *signingTestFixture {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell mock scripts require POSIX environment")
+	}
+	realOpenSSL, err := exec.LookPath("openssl")
+	if err != nil {
+		t.Skip("openssl binary not available")
+	}
+	resetIOSIdentityCache()
+	t.Cleanup(resetIOSIdentityCache)
+
+	tmp := t.TempDir()
+	binDir := filepath.Join(tmp, "bin")
+	signDir := filepath.Join(tmp, "materials")
+	profilesDir := filepath.Join(signDir, "profiles")
+	uploadDir := filepath.Join(tmp, "uploads")
+	for _, d := range []string{binDir, profilesDir, uploadDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	pemBundle, certDER := generateTestSigningIdentity(t, time.Now().Add(-time.Hour), time.Now().Add(24*time.Hour))
+	pemPath := filepath.Join(tmp, "id.pem")
+	if err := os.WriteFile(pemPath, pemBundle, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(signDir, "password"), []byte("pw"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command(realOpenSSL, "pkcs12", "-export", "-in", pemPath, "-passout", "pass:pw", "-out", filepath.Join(signDir, "distribution.p12")).CombinedOutput(); err != nil {
+		t.Fatalf("create p12: %v\n%s", err, out)
+	}
+
+	exp := time.Now().Add(24 * time.Hour)
+	oldProf := buildTestMobileProvision(t, bundleID, certDER, []string{"00008110-OLD"}, exp)
+	newProf := buildTestMobileProvision(t, bundleID, certDER, []string{"00008110-OLD", "00008110-NEW"}, exp)
+	if err := os.WriteFile(filepath.Join(profilesDir, bundleID+".mobileprovision"), newProf, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	inputIPA := filepath.Join(uploadDir, "app.ipa")
+	{
+		f, err := os.Create(inputIPA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		zw := zip.NewWriter(f)
+		writeZipEntryForTest(t, zw, "Payload/App.app/Info.plist", buildTestInfoPlist(bundleID, "App"), 0o644, zip.Deflate)
+		writeZipEntryForTest(t, zw, "Payload/App.app/App", makeMachOBytes(2048, 0x11), 0o755, zip.Deflate)
+		writeZipEntryForTest(t, zw, "Payload/App.app/embedded.mobileprovision", oldProf, 0o644, zip.Deflate)
+		writeZipEntryForTest(t, zw, "Payload/App.app/Frameworks/Sub.framework/Sub", makeMachOBytes(1024, 0x22), 0o755, zip.Deflate)
+		_ = zw.Close()
+		_ = f.Close()
+	}
+
+	legacyOut := filepath.Join(tmp, "legacy_signed.ipa")
+	{
+		f, err := os.Create(legacyOut)
+		if err != nil {
+			t.Fatal(err)
+		}
+		zw := zip.NewWriter(f)
+		writeZipEntryForTest(t, zw, "Payload/App.app/Info.plist", buildTestInfoPlist(bundleID, "App"), 0o644, zip.Deflate)
+		writeZipEntryForTest(t, zw, "Payload/App.app/App", makeMachOBytes(2048, 0x77), 0o755, zip.Deflate)
+		writeZipEntryForTest(t, zw, "Payload/App.app/embedded.mobileprovision", newProf, 0o644, zip.Deflate)
+		writeZipEntryForTest(t, zw, "Payload/App.app/_CodeSignature/CodeResources", []byte("legacy-code-resources"), 0o644, zip.Deflate)
+		writeZipEntryForTest(t, zw, "Payload/App.app/Frameworks/Sub.framework/Sub", makeMachOBytes(1024, 0x88), 0o755, zip.Deflate)
+		_ = zw.Close()
+		_ = f.Close()
+	}
+
+	return &signingTestFixture{
+		tmp:         tmp,
+		binDir:      binDir,
+		signDir:     signDir,
+		profilesDir: profilesDir,
+		uploadDir:   uploadDir,
+		realOpenSSL: realOpenSSL,
+		certDER:     certDER,
+		bundleID:    bundleID,
+		oldProf:     oldProf,
+		newProf:     newProf,
+		inputIPA:    inputIPA,
+		legacyOut:   legacyOut,
+	}
+}
+
+func TestIOSResignKillSwitchBypassesFastPath(t *testing.T) {
+	for _, envVal := range []string{"0", "false"} {
+		t.Run("AOTA_IOS_RESIGN_FAST_ZIP="+envVal, func(t *testing.T) {
+			fx := newSigningTestFixture(t, "com.example.killswitch")
+			t.Setenv("AOTA_IOS_RESIGN_FAST_ZIP", envVal)
+
+			db := openEventsTestDB(t)
+			cfg := config.Default()
+			cfg.Server.SigningDir = filepath.Join(fx.tmp, "signing_root")
+			variantID := "var_kill_" + envVal
+			variantDir := filepath.Join(cfg.Server.SigningDir, variantID)
+			if err := os.MkdirAll(filepath.Dir(variantDir), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(fx.signDir, variantDir); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(variantDir, "policy.json"), []byte(`{"platform":"ios","identifier":"com.example.killswitch"}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			origSHA, origSize, err := hashReleaseFile(fx.inputIPA)
+			if err != nil {
+				t.Fatal(err)
+			}
+			prod := store.Product{ID: "prd_ks_" + envVal, Slug: "ks-" + envVal, Name: "KS", Published: true}
+			v := store.Variant{ID: variantID, ProductID: prod.ID, Platform: "ios", Identifier: fx.bundleID, Published: true}
+			rel := store.Release{
+				ID: "rel_ks_" + envVal, VariantID: variantID, Version: "1.0", Build: 1,
+				FileName: "app.ipa", FileExt: ".ipa",
+				StoragePath: filepath.ToSlash(fx.inputIPA), SHA256: origSHA, SizeBytes: origSize,
+			}
+			oldDBProf := parseProvisioningProfileToStore(rel.ID, fx.oldProf)
+			for _, rec := range []any{&prod, &v, &rel, oldDBProf} {
+				if err := db.Create(rec).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			opensslLog := filepath.Join(fx.tmp, "openssl.log")
+			zsignLog := filepath.Join(fx.tmp, "zsign.log")
+			if err := os.WriteFile(filepath.Join(fx.binDir, "openssl"), []byte(fmt.Sprintf("#!/bin/sh\necho \"$@\" >> %q\nexec %q \"$@\"\n", opensslLog, fx.realOpenSSL)), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			// Fail immediately if directory mode (without -o) is ever invoked.
+			zsignScript := fmt.Sprintf(`#!/bin/sh
+set -eu
+echo "$@" >> %q
+out=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    -k|-t|-z|-m) shift 2 ;;
+    -f) echo "kill-switch violated: -f directory mode invoked" >&2; exit 9 ;;
+    *) shift ;;
+  esac
+done
+[ -n "$out" ] || { echo "kill-switch violated: missing -o" >&2; exit 10; }
+cp %q "$out"
+`, zsignLog, fx.legacyOut)
+			if err := os.WriteFile(filepath.Join(fx.binDir, "zsign"), []byte(zsignScript), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", fx.binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+			if err := resignIOSRelease(context.Background(), db, cfg, rel); err != nil {
+				t.Fatalf("resignIOSRelease with kill-switch=%s failed: %v", envVal, err)
+			}
+			if got := countNonEmptyLines(t, zsignLog); got != 1 {
+				t.Fatalf("expected 1 legacy zsign call (fast-path bypassed), got %d", got)
+			}
+			opensslCount1 := countNonEmptyLines(t, opensslLog)
+			if opensslCount1 != 2 {
+				t.Fatalf("expected 2 openssl calls on cold cache, got %d", opensslCount1)
+			}
+
+			var updated store.Release
+			if err := db.First(&updated, "id = ?", rel.ID).Error; err != nil {
+				t.Fatal(err)
+			}
+			diskSHA, diskSize, err := hashReleaseFile(fx.inputIPA)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if updated.SHA256 != diskSHA || updated.SizeBytes != diskSize {
+				t.Fatalf("DB hash/size = (%s, %d), want (%s, %d)", updated.SHA256, updated.SizeBytes, diskSHA, diskSize)
+			}
+			var dbProf store.ProvisioningProfile
+			if err := db.First(&dbProf, "release_id = ?", rel.ID).Error; err != nil {
+				t.Fatal(err)
+			}
+			if !listsUDIDs(dbProf.ProvisionedDevices, []string{"00008110-NEW"}) {
+				t.Fatalf("DB profile missing new UDID: %s", dbProf.ProvisionedDevices)
+			}
+
+			// Verify iosIdentityCache stays active even with kill-switch disabled.
+			thirdProf := buildTestMobileProvision(t, fx.bundleID, fx.certDER, []string{"00008110-OLD", "00008110-NEW", "00008110-THIRD"}, time.Now().Add(24*time.Hour))
+			if err := os.WriteFile(filepath.Join(variantDir, "profiles", fx.bundleID+".mobileprovision"), thirdProf, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			// Update legacyOut to embed thirdProf for 2nd resign.
+			{
+				f, err := os.Create(fx.legacyOut)
+				if err != nil {
+					t.Fatal(err)
+				}
+				zw := zip.NewWriter(f)
+				writeZipEntryForTest(t, zw, "Payload/App.app/Info.plist", buildTestInfoPlist(fx.bundleID, "App"), 0o644, zip.Deflate)
+				writeZipEntryForTest(t, zw, "Payload/App.app/App", makeMachOBytes(2048, 0x99), 0o755, zip.Deflate)
+				writeZipEntryForTest(t, zw, "Payload/App.app/embedded.mobileprovision", thirdProf, 0o644, zip.Deflate)
+				_ = zw.Close()
+				_ = f.Close()
+			}
+			if err := resignIOSRelease(context.Background(), db, cfg, updated); err != nil {
+				t.Fatalf("2nd resignIOSRelease with kill-switch=%s failed: %v", envVal, err)
+			}
+			if got := countNonEmptyLines(t, opensslLog); got != opensslCount1 {
+				t.Fatalf("expected iosIdentityCache hit (0 extra openssl calls) under kill-switch, got %d -> %d", opensslCount1, got)
+			}
+		})
+	}
+}
+
+func TestIOSResignFastPathSelfHealingFallback(t *testing.T) {
+	t.Run("arbitrary_directory_zsign_failure_auto_recovers", func(t *testing.T) {
+		fx := newSigningTestFixture(t, "com.example.heal1")
+		zsignLog := filepath.Join(fx.tmp, "zsign.log")
+		// Fails in directory mode with an arbitrary error (NOT mentioning -o),
+		// succeeds in legacy -o mode.
+		zsignScript := fmt.Sprintf(`#!/bin/sh
+set -eu
+echo "$@" >> %q
+out=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    -k|-t|-z|-m) shift 2 ;;
+    -f) shift ;;
+    *) shift ;;
+  esac
+done
+if [ -z "$out" ]; then
+  echo "simulated unexpected directory-mode crash" >&2
+  exit 42
+fi
+cp %q "$out"
+`, zsignLog, fx.legacyOut)
+		if err := os.WriteFile(filepath.Join(fx.binDir, "zsign"), []byte(zsignScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", fx.binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		outIPA := filepath.Join(fx.uploadDir, "out.ipa")
+		res, err := signPackageTo(context.Background(), "ios", fx.inputIPA, outIPA, releaseSigningPolicy{Platform: "ios", Identifier: fx.bundleID}, fx.signDir, nil, nil)
+		if err != nil {
+			t.Fatalf("expected self-healing fallback to succeed, got err=%v", err)
+		}
+		if !res.Replaced {
+			t.Fatal("expected Replaced=true")
+		}
+		if got := countNonEmptyLines(t, zsignLog); got != 2 {
+			t.Fatalf("expected 2 zsign calls (1 fast-path failure + 1 legacy recovery), got %d", got)
+		}
+		if !bytes.Equal(readZipBytesForTest(t, readZipMapForTest(t, outIPA)["Payload/App.app/embedded.mobileprovision"]), fx.newProf) {
+			t.Fatal("recovered output IPA missing expected profile")
+		}
+	})
+
+	t.Run("post_repack_missing_code_resources_triggers_fallback", func(t *testing.T) {
+		fx := newSigningTestFixture(t, "com.example.heal2")
+		zsignLog := filepath.Join(fx.tmp, "zsign.log")
+		// Directory mode writes embedded.mobileprovision and exits 0, BUT omits
+		// _CodeSignature/CodeResources; verifyRepackedIPAIntegrity must catch
+		// it and self-heal via legacy -o!
+		zsignScript := fmt.Sprintf(`#!/bin/sh
+set -eu
+echo "$@" >> %q
+out=""
+prov=""
+target=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    -m) prov="$2"; shift 2 ;;
+    -k|-t|-z) shift 2 ;;
+    -f) shift ;;
+    *) target="$1"; shift ;;
+  esac
+done
+if [ -z "$out" ]; then
+  cp "$prov" "$target/embedded.mobileprovision"
+  exit 0
+fi
+cp %q "$out"
+`, zsignLog, fx.legacyOut)
+		if err := os.WriteFile(filepath.Join(fx.binDir, "zsign"), []byte(zsignScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", fx.binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		outIPA := filepath.Join(fx.uploadDir, "out.ipa")
+		res, err := signPackageTo(context.Background(), "ios", fx.inputIPA, outIPA, releaseSigningPolicy{Platform: "ios", Identifier: fx.bundleID}, fx.signDir, nil, nil)
+		if err != nil {
+			t.Fatalf("expected post-repack integrity fallback to succeed, got err=%v", err)
+		}
+		if !res.Replaced {
+			t.Fatal("expected Replaced=true")
+		}
+		if got := countNonEmptyLines(t, zsignLog); got != 2 {
+			t.Fatalf("expected 2 zsign calls (fast-path failed post-repack check + legacy recovery), got %d", got)
+		}
+		outMap := readZipMapForTest(t, outIPA)
+		if outMap["Payload/App.app/_CodeSignature/CodeResources"] == nil {
+			t.Fatal("legacy fallback output missing _CodeSignature/CodeResources")
+		}
+	})
+
+	t.Run("post_repack_empty_macho_triggers_fallback", func(t *testing.T) {
+		fx := newSigningTestFixture(t, "com.example.heal3")
+		zsignLog := filepath.Join(fx.tmp, "zsign.log")
+		// Directory mode writes profile and CodeResources, but truncates Sub
+		// Mach-O binary to 0 bytes; verifyRepackedIPAIntegrity must catch it
+		// and self-heal via legacy -o!
+		zsignScript := fmt.Sprintf(`#!/bin/sh
+set -eu
+echo "$@" >> %q
+out=""
+prov=""
+target=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    -m) prov="$2"; shift 2 ;;
+    -k|-t|-z) shift 2 ;;
+    -f) shift ;;
+    *) target="$1"; shift ;;
+  esac
+done
+if [ -z "$out" ]; then
+  cp "$prov" "$target/embedded.mobileprovision"
+  mkdir -p "$target/_CodeSignature"
+  printf 'code-res' > "$target/_CodeSignature/CodeResources"
+  : > "$target/Frameworks/Sub.framework/Sub"
+  exit 0
+fi
+cp %q "$out"
+`, zsignLog, fx.legacyOut)
+		if err := os.WriteFile(filepath.Join(fx.binDir, "zsign"), []byte(zsignScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", fx.binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		outIPA := filepath.Join(fx.uploadDir, "out.ipa")
+		if _, err := signPackageTo(context.Background(), "ios", fx.inputIPA, outIPA, releaseSigningPolicy{Platform: "ios", Identifier: fx.bundleID}, fx.signDir, nil, nil); err != nil {
+			t.Fatalf("expected empty-Mach-O integrity fallback to succeed, got err=%v", err)
+		}
+		if got := countNonEmptyLines(t, zsignLog); got != 2 {
+			t.Fatalf("expected 2 zsign calls (fast-path empty-Mach-O caught + legacy recovery), got %d", got)
+		}
+		if sz := readZipMapForTest(t, outIPA)["Payload/App.app/Frameworks/Sub.framework/Sub"].UncompressedSize64; sz == 0 {
+			t.Fatal("expected non-empty Mach-O from legacy recovery")
+		}
+	})
+}
+
+func TestIOSResignSecurityRejectionNotBypassedByFallback(t *testing.T) {
+	t.Run("uploaded_ipa_symlink_rejected_before_any_zsign", func(t *testing.T) {
+		fx := newSigningTestFixture(t, "com.example.sec1")
+		symIPA := filepath.Join(fx.uploadDir, "symlink.ipa")
+		{
+			f, err := os.Create(symIPA)
+			if err != nil {
+				t.Fatal(err)
+			}
+			zw := zip.NewWriter(f)
+			writeZipEntryForTest(t, zw, "Payload/App.app/Info.plist", buildTestInfoPlist(fx.bundleID, "App"), 0o644, zip.Deflate)
+			writeZipEntryForTest(t, zw, "Payload/App.app/App", makeMachOBytes(512, 1), 0o755, zip.Deflate)
+			writeZipEntryForTest(t, zw, "Payload/App.app/embedded.mobileprovision", fx.oldProf, 0o644, zip.Deflate)
+			writeZipEntryForTest(t, zw, "Payload/App.app/escape", []byte("../../etc/passwd"), os.ModeSymlink|0o777, zip.Store)
+			_ = zw.Close()
+			_ = f.Close()
+		}
+		zsignLog := filepath.Join(fx.tmp, "zsign.log")
+		if err := os.WriteFile(filepath.Join(fx.binDir, "zsign"), []byte(fmt.Sprintf("#!/bin/sh\necho \"$@\" >> %q\ncp %q \"$out\" 2>/dev/null || exit 0\n", zsignLog, fx.legacyOut)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", fx.binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		outIPA := filepath.Join(fx.uploadDir, "out.ipa")
+		_, err := signPackageTo(context.Background(), "ios", symIPA, outIPA, releaseSigningPolicy{Platform: "ios", Identifier: fx.bundleID}, fx.signDir, nil, nil)
+		if err == nil || !strings.Contains(err.Error(), "unsupported archive entry") {
+			t.Fatalf("expected symlink security rejection, got err=%v", err)
+		}
+		if _, statErr := os.Stat(zsignLog); !os.IsNotExist(statErr) {
+			t.Fatal("zsign must never be invoked for an IPA containing disallowed symlinks")
+		}
+	})
+
+	t.Run("symlink_injected_during_directory_sign_does_not_fallback", func(t *testing.T) {
+		fx := newSigningTestFixture(t, "com.example.sec2")
+		zsignLog := filepath.Join(fx.tmp, "zsign.log")
+		// Directory mode injects a symlink inside the bundle; fast-path must
+		// reject with errFastPathSecurityRejection and MUST NOT fall back to -o.
+		zsignScript := fmt.Sprintf(`#!/bin/sh
+set -eu
+echo "$@" >> %q
+out=""
+prov=""
+target=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    -m) prov="$2"; shift 2 ;;
+    -k|-t|-z) shift 2 ;;
+    -f) shift ;;
+    *) target="$1"; shift ;;
+  esac
+done
+if [ -z "$out" ]; then
+  cp "$prov" "$target/embedded.mobileprovision"
+  ln -s /etc/passwd "$target/evil_link"
+  exit 0
+fi
+cp %q "$out"
+`, zsignLog, fx.legacyOut)
+		if err := os.WriteFile(filepath.Join(fx.binDir, "zsign"), []byte(zsignScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", fx.binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		outIPA := filepath.Join(fx.uploadDir, "out.ipa")
+		_, err := signPackageTo(context.Background(), "ios", fx.inputIPA, outIPA, releaseSigningPolicy{Platform: "ios", Identifier: fx.bundleID}, fx.signDir, nil, nil)
+		if err == nil || !strings.Contains(err.Error(), "unsupported archive entry") {
+			t.Fatalf("expected errFastPathSecurityRejection, got err=%v", err)
+		}
+		if got := countNonEmptyLines(t, zsignLog); got != 1 {
+			t.Fatalf("security rejection must NOT fall back to legacy zsign -o; expected 1 zsign call, got %d", got)
+		}
+		if _, statErr := os.Stat(outIPA); !os.IsNotExist(statErr) {
+			t.Fatal("output IPA must not be written after security rejection")
+		}
 	})
 }
