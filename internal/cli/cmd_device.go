@@ -80,13 +80,39 @@ func (a *App) runDeviceRegister(ctx context.Context, args []string) error {
 	}
 	ids := append([]string(nil), pos...)
 	if *allUnreg {
-		list, err := c.ListDevices(ctx, client.ListDevicesOptions{VariantID: *variantID, Unregistered: true, Limit: 1000})
-		if err != nil {
-			return err
+		seen := make(map[string]struct{}, len(ids))
+		for _, id := range ids {
+			seen[id] = struct{}{}
 		}
-		for _, d := range list.Items {
-			if !d.AppleRegistered {
-				ids = append(ids, d.ID)
+		const pageSize = 1000
+		offset := 0
+		for {
+			list, err := c.ListDevices(ctx, client.ListDevicesOptions{
+				VariantID:    *variantID,
+				Unregistered: true,
+				Limit:        pageSize,
+				Offset:       offset,
+			})
+			if err != nil {
+				return err
+			}
+			for _, d := range list.Items {
+				if !d.AppleRegistered {
+					if _, ok := seen[d.ID]; !ok {
+						seen[d.ID] = struct{}{}
+						ids = append(ids, d.ID)
+					}
+				}
+			}
+			if len(list.Items) == 0 {
+				break
+			}
+			offset += len(list.Items)
+			if list.Total > 0 && int64(offset) >= list.Total {
+				break
+			}
+			if list.Total == 0 && len(list.Items) < pageSize {
+				break
 			}
 		}
 		if len(ids) == 0 {
