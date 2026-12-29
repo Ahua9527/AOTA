@@ -742,6 +742,215 @@ function getEdgeCache(): Cache | null {
   return (caches as unknown as WorkersCacheStorage).default ?? null
 }
 
+function stripInvalidXMLChars(s: string): string {
+  let out = ''
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i)
+    if ((code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) || code === 0xfffe || code === 0xffff) {
+      continue
+    }
+    out += s[i]
+  }
+  return out
+}
+
+function escapeAppcastHTML(s: string): string {
+  return s
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;')
+}
+
+export function wrapXMLCDATA(content: string): string {
+  const safe = stripInvalidXMLChars(content).replaceAll(']]>', ']]]]><![CDATA[>')
+  return `<![CDATA[${safe}]]>`
+}
+
+function parseAppcastHeading(line: string): { level: number; content: string } | null {
+  let n = 0
+  while (n < line.length && line[n] === '#') n++
+  if (n < 1 || n > 6 || n >= line.length || (line[n] !== ' ' && line[n] !== '\t')) {
+    return null
+  }
+  const content = line.slice(n).trim()
+  if (!content) return null
+  return { level: n, content }
+}
+
+function parseAppcastBullet(line: string): string | null {
+  if (line.startsWith('-') || line.startsWith('*')) {
+    if (line.length > 1 && (line[1] === ' ' || line[1] === '\t')) {
+      const content = line.slice(1).trim()
+      if (content) return content
+    }
+    return null
+  }
+  if (line.startsWith('•')) {
+    const content = line.slice(1).trim()
+    if (content) return content
+    return null
+  }
+  return null
+}
+
+function parseAppcastOrderedItem(line: string): string | null {
+  let i = 0
+  while (i < line.length && line[i] >= '0' && line[i] <= '9') i++
+  if (i === 0 || i > 9 || i + 1 >= line.length || line[i] !== '.' || (line[i + 1] !== ' ' && line[i + 1] !== '\t')) {
+    return null
+  }
+  const content = line.slice(i + 1).trim()
+  return content || null
+}
+
+function formatAppcastCodeOnly(s: string): string {
+  let out = ''
+  for (let i = 0; i < s.length; ) {
+    if (s[i] === '`') {
+      const end = s.indexOf('`', i + 1)
+      if (end === i + 1) {
+        out += '``'
+        i += 2
+        continue
+      }
+      if (end > i + 1) {
+        out += `<code>${s.slice(i + 1, end)}</code>`
+        i = end + 1
+        continue
+      }
+    }
+    out += s[i]
+    i++
+  }
+  return out
+}
+
+function formatAppcastInline(s: string): string {
+  let out = ''
+  for (let i = 0; i < s.length; ) {
+    if (s[i] === '`') {
+      const end = s.indexOf('`', i + 1)
+      if (end === i + 1) {
+        out += '``'
+        i += 2
+        continue
+      }
+      if (end > i + 1) {
+        out += `<code>${s.slice(i + 1, end)}</code>`
+        i = end + 1
+        continue
+      }
+    }
+    if (i + 1 < s.length && s[i] === '*' && s[i + 1] === '*') {
+      let k = i + 2
+      let closeIdx = -1
+      while (k < s.length) {
+        if (s[k] === '`') {
+          const codeEnd = s.indexOf('`', k + 1)
+          if (codeEnd === k + 1) {
+            k += 2
+            continue
+          }
+          if (codeEnd > k + 1) {
+            k = codeEnd + 1
+            continue
+          }
+        }
+        if (k + 1 < s.length && s[k] === '*' && s[k + 1] === '*') {
+          closeIdx = k
+          break
+        }
+        k++
+      }
+      if (closeIdx >= i + 2) {
+        if (s.slice(i + 2, closeIdx).trim() !== '') {
+          out += `<strong>${formatAppcastCodeOnly(s.slice(i + 2, closeIdx))}</strong>`
+        } else {
+          out += s.slice(i, closeIdx + 2)
+        }
+        i = closeIdx + 2
+        continue
+      }
+      out += '**'
+      i += 2
+      continue
+    }
+    out += s[i]
+    i++
+  }
+  return out
+}
+
+export function renderAppcastChangelogHTML(raw: string | null | undefined): string {
+  if (!raw) return ''
+  const normalized = stripInvalidXMLChars(raw.replaceAll('\r\n', '\n').replaceAll('\r', '\n'))
+  if (!normalized.trim()) return ''
+
+  const escaped = escapeAppcastHTML(normalized)
+  const lines = escaped.split('\n')
+
+  const blocks: string[] = []
+  let paraLines: string[] = []
+  let listItems: string[] = []
+  let listTag: '' | 'ul' | 'ol' = ''
+
+  const flushPara = () => {
+    if (paraLines.length === 0) return
+    blocks.push(`<p>${paraLines.join('<br/>')}</p>`)
+    paraLines = []
+  }
+  const flushList = () => {
+    if (listItems.length === 0 || !listTag) {
+      listTag = ''
+      return
+    }
+    blocks.push(`<${listTag}>${listItems.map((item) => `<li>${item}</li>`).join('')}</${listTag}>`)
+    listItems = []
+    listTag = ''
+  }
+
+  for (const line of lines) {
+    const trimmed = line.trim()
+    if (!trimmed) {
+      flushPara()
+      flushList()
+      continue
+    }
+    const heading = parseAppcastHeading(trimmed)
+    if (heading) {
+      flushPara()
+      flushList()
+      const tag = heading.level <= 2 ? 'h3' : 'h4'
+      blocks.push(`<${tag}>${formatAppcastInline(heading.content)}</${tag}>`)
+      continue
+    }
+    const bullet = parseAppcastBullet(trimmed)
+    if (bullet !== null) {
+      flushPara()
+      if (listTag && listTag !== 'ul') flushList()
+      listTag = 'ul'
+      listItems.push(formatAppcastInline(bullet))
+      continue
+    }
+    const ordered = parseAppcastOrderedItem(trimmed)
+    if (ordered !== null) {
+      flushPara()
+      if (listTag && listTag !== 'ol') flushList()
+      listTag = 'ol'
+      listItems.push(formatAppcastInline(ordered))
+      continue
+    }
+    flushList()
+    paraLines.push(formatAppcastInline(trimmed))
+  }
+  flushPara()
+  flushList()
+
+  return blocks.join('\n')
+}
+
 async function handleAppcast(req: Request, env: Env, ctx: ExecutionContext, url: URL, key: string): Promise<Response> {
   const limitRaw = (url.searchParams.get('limit') || '').trim()
   const limit = limitRaw ? Number(limitRaw) : 20
@@ -846,11 +1055,12 @@ async function handleAppcast(req: Request, env: Env, ctx: ExecutionContext, url:
       .filter(Boolean)
       .join(' ')
     const pubDate = new Date(r.created_at).toUTCString()
+    const descHTML = renderAppcastChangelogHTML(r.changelog)
     return [
       '    <item>',
       `      <title>${xmlEscape(r.version || `Version ${version}`)}</title>`,
       `      <link>${xmlEscape(`${domains.primary}/products/${pKey}?r=${r.id}&variant=${r.variant_id}`)}</link>`,
-      r.changelog ? `      <description>${xmlEscape(r.changelog)}</description>` : '',
+      descHTML ? `      <description>${wrapXMLCDATA(descHTML)}</description>` : '',
       `      <pubDate>${xmlEscape(pubDate)}</pubDate>`,
       `      <sparkle:version>${xmlEscape(machineVer)}</sparkle:version>`,
       version ? `      <sparkle:shortVersionString>${xmlEscape(version)}</sparkle:shortVersionString>` : '',
