@@ -2,9 +2,11 @@ package handlers
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -183,17 +185,181 @@ func setAppPublished(db *gorm.DB, published bool) gin.HandlerFunc {
 func PublishApp(db *gorm.DB) gin.HandlerFunc   { return setAppPublished(db, true) }
 func UnpublishApp(db *gorm.DB) gin.HandlerFunc { return setAppPublished(db, false) }
 
-func loadProfilesByIDs(db *gorm.DB, relIDs []string) map[string]store.ProvisioningProfile {
-	out := make(map[string]store.ProvisioningProfile)
-	if len(relIDs) == 0 {
-		return out
+// sqlInBatchSize keeps WHERE ... IN (?) queries safely below Cloudflare D1's
+// 100-parameter hard limit, leaving headroom for extra bind parameters.
+const sqlInBatchSize = 80
+
+type publicProfileRow struct {
+	ReleaseID            string    `gorm:"column:release_id"`
+	UUID                 string    `gorm:"column:uuid"`
+	Name                 string    `gorm:"column:name"`
+	TeamID               string    `gorm:"column:team_id"`
+	TeamName             string    `gorm:"column:team_name"`
+	AppIDName            string    `gorm:"column:app_id_name"`
+	AppIDPrefix          string    `gorm:"column:app_id_prefix"`
+	BundleID             string    `gorm:"column:bundle_id"`
+	Platform             string    `gorm:"column:platform"`
+	ProfileType          string    `gorm:"column:profile_type"`
+	ProvisionsAllDevices bool      `gorm:"column:provisions_all_devices"`
+	CreationDate         time.Time `gorm:"column:creation_date"`
+	ExpirationDate       time.Time `gorm:"column:expiration_date"`
+	DeviceCount          int       `gorm:"column:device_count"`
+}
+
+const (
+	publicProfileScalarCols = "release_id, COALESCE(uuid,''), COALESCE(name,''), COALESCE(team_id,''), COALESCE(team_name,''), " +
+		"COALESCE(app_id_name,''), COALESCE(app_id_prefix,''), COALESCE(bundle_id,''), COALESCE(platform,''), COALESCE(profile_type,''), " +
+		"COALESCE(provisions_all_devices,0), creation_date, expiration_date, "
+
+	publicProfileFastSelectSQL = publicProfileScalarCols +
+		"CASE WHEN provisioned_devices IS NOT NULL AND provisioned_devices <> '' AND (SUBSTR(provisioned_devices, 1, 1) = '[' OR SUBSTR(LTRIM(provisioned_devices, ' ' || char(9, 10, 13)), 1, 1) = '[') " +
+		"THEN COALESCE(json_array_length(provisioned_devices), 0) ELSE -1 END AS device_count"
+
+	publicProfileSafeSelectSQL = publicProfileScalarCols +
+		"CASE WHEN provisioned_devices IS NOT NULL AND provisioned_devices <> '' AND (SUBSTR(provisioned_devices, 1, 1) = '[' OR SUBSTR(LTRIM(provisioned_devices, ' ' || char(9, 10, 13)), 1, 1) = '[') AND json_valid(provisioned_devices) " +
+		"THEN COALESCE(json_array_length(provisioned_devices), 0) ELSE -1 END AS device_count"
+)
+
+type flexTime struct {
+	t time.Time
+}
+
+func (ft *flexTime) Scan(src any) error {
+	switch v := src.(type) {
+	case nil:
+		ft.t = time.Time{}
+		return nil
+	case time.Time:
+		ft.t = v
+		return nil
+	case []byte:
+		return ft.parseString(string(v))
+	case string:
+		return ft.parseString(v)
+	default:
+		return fmt.Errorf("unsupported time scan type %T", src)
 	}
-	var profiles []store.ProvisioningProfile
-	db.Where("release_id IN ?", relIDs).Find(&profiles)
-	for _, p := range profiles {
-		out[p.ReleaseID] = p
+}
+
+func (ft *flexTime) parseString(s string) error {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		ft.t = time.Time{}
+		return nil
+	}
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05.999999999Z07:00",
+		"2006-01-02 15:04:05.999999999-07:00",
+		"2006-01-02 15:04:05.999999999-0700",
+		"2006-01-02 15:04:05.999999999",
+		"2006-01-02 15:04:05Z07:00",
+		"2006-01-02 15:04:05",
+	} {
+		if parsed, err := time.Parse(layout, s); err == nil {
+			ft.t = parsed
+			return nil
+		}
+	}
+	return fmt.Errorf("cannot parse time %q", s)
+}
+
+type provisioningProfilePayload struct {
+	UUID                 string          `json:"uuid"`
+	Name                 string          `json:"name"`
+	TeamID               string          `json:"team_id"`
+	TeamName             string          `json:"team_name"`
+	AppIDName            string          `json:"app_id_name"`
+	AppIDPrefix          string          `json:"app_id_prefix"`
+	BundleID             string          `json:"bundle_id"`
+	Platform             string          `json:"platform"`
+	ProfileType          string          `json:"profile_type"`
+	ProvisionsAllDevices bool            `json:"provisions_all_devices"`
+	CreationDate         time.Time       `json:"creation_date"`
+	ExpirationDate       time.Time       `json:"expiration_date"`
+	Certificates         json.RawMessage `json:"certificates,omitempty"`
+	ProvisionedDevices   json.RawMessage `json:"provisioned_devices,omitempty"`
+	DeviceCount          *int            `json:"device_count,omitempty"`
+	Entitlements         json.RawMessage `json:"entitlements,omitempty"`
+}
+
+func loadProfilesByIDsErr(db *gorm.DB, relIDs []string) (map[string]store.ProvisioningProfile, error) {
+	out := make(map[string]store.ProvisioningProfile, len(relIDs))
+	if len(relIDs) == 0 {
+		return out, nil
+	}
+	for start := 0; start < len(relIDs); start += sqlInBatchSize {
+		end := start + sqlInBatchSize
+		if end > len(relIDs) {
+			end = len(relIDs)
+		}
+		var batch []store.ProvisioningProfile
+		if err := db.Where("release_id IN ?", relIDs[start:end]).Find(&batch).Error; err != nil {
+			return nil, err
+		}
+		for _, p := range batch {
+			out[p.ReleaseID] = p
+		}
+	}
+	return out, nil
+}
+
+func loadProfilesByIDs(db *gorm.DB, relIDs []string) map[string]store.ProvisioningProfile {
+	out, err := loadProfilesByIDsErr(db, relIDs)
+	if err != nil {
+		return map[string]store.ProvisioningProfile{}
 	}
 	return out
+}
+
+// loadPublicProfilesByIDs fetches only scalar provisioning profile fields and
+// SQL-computed device_count for public install pages, avoiding transferring
+// multi-megabyte provisioned_devices, certificates, and entitlements blobs.
+func loadPublicProfilesByIDs(db *gorm.DB, relIDs []string) (map[string]publicProfileRow, error) {
+	out := make(map[string]publicProfileRow, len(relIDs))
+	if len(relIDs) == 0 {
+		return out, nil
+	}
+	scanBatch := func(selectSQL string, chunk []string) error {
+		rows, err := db.Model(&store.ProvisioningProfile{}).
+			Select(selectSQL).
+			Where("release_id IN ?", chunk).
+			Rows()
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		var p publicProfileRow
+		var createdAt, expiresAt flexTime
+		for rows.Next() {
+			if err := rows.Scan(
+				&p.ReleaseID, &p.UUID, &p.Name, &p.TeamID, &p.TeamName,
+				&p.AppIDName, &p.AppIDPrefix, &p.BundleID, &p.Platform, &p.ProfileType,
+				&p.ProvisionsAllDevices, &createdAt, &expiresAt, &p.DeviceCount,
+			); err != nil {
+				return err
+			}
+			p.CreationDate = createdAt.t
+			p.ExpirationDate = expiresAt.t
+			out[p.ReleaseID] = p
+		}
+		return rows.Err()
+	}
+	for start := 0; start < len(relIDs); start += sqlInBatchSize {
+		end := start + sqlInBatchSize
+		if end > len(relIDs) {
+			end = len(relIDs)
+		}
+		chunk := relIDs[start:end]
+		if err := scanBatch(publicProfileFastSelectSQL, chunk); err != nil {
+			// Fall back to json_valid-guarded SQL if a row contains malformed JSON starting with '['.
+			if safeErr := scanBatch(publicProfileSafeSelectSQL, chunk); safeErr != nil {
+				return nil, safeErr
+			}
+		}
+	}
+	return out, nil
 }
 
 func loadProfilesForReleases(db *gorm.DB, isIOS bool, rels []store.Release) map[string]store.ProvisioningProfile {
@@ -207,24 +373,141 @@ func loadProfilesForReleases(db *gorm.DB, isIOS bool, rels []store.Release) map[
 	return loadProfilesByIDs(db, ids)
 }
 
-func formatProvisioningProfile(p store.ProvisioningProfile) gin.H {
-	res := gin.H{
-		"uuid": p.UUID, "name": p.Name, "team_id": p.TeamID, "team_name": p.TeamName,
-		"app_id_name": p.AppIDName, "app_id_prefix": p.AppIDPrefix, "bundle_id": p.BundleID,
-		"platform": p.Platform, "profile_type": p.ProfileType,
-		"provisions_all_devices": p.ProvisionsAllDevices, "creation_date": p.CreationDate, "expiration_date": p.ExpirationDate,
+var jsonStrSafe [256]bool
+
+func init() {
+	for i := 0x20; i < 256; i++ {
+		jsonStrSafe[i] = true
 	}
-	if p.Certificates != "" && json.Valid([]byte(p.Certificates)) {
-		res["certificates"] = json.RawMessage(p.Certificates)
-	}
-	if p.ProvisionedDevices != "" {
-		var devices []string
-		if json.Unmarshal([]byte(p.ProvisionedDevices), &devices) == nil {
-			res["provisioned_devices"], res["device_count"] = devices, len(devices)
+	jsonStrSafe['"'] = false
+	jsonStrSafe['\\'] = false
+}
+
+func skipJSONWS(s string, i int) int {
+	for i < len(s) {
+		switch s[i] {
+		case ' ', '\t', '\r', '\n':
+			i++
+		default:
+			return i
 		}
 	}
-	if p.Entitlements != "" && json.Valid([]byte(p.Entitlements)) {
-		res["entitlements"] = json.RawMessage(p.Entitlements)
+	return i
+}
+
+func isJSONHex(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+// countJSONStringArray validates that s is a JSON array of strings (or JSON
+// null, matching json.Unmarshal into []string) and returns its element count
+// in a single zero-allocation pass.
+func countJSONStringArray(s string) (int, bool) {
+	n := len(s)
+	i := skipJSONWS(s, 0)
+	if i >= n {
+		return 0, false
 	}
-	return res
+	if s[i] == 'n' {
+		if i+4 <= n && s[i:i+4] == "null" && skipJSONWS(s, i+4) == n {
+			return 0, true
+		}
+		return 0, false
+	}
+	if s[i] != '[' {
+		return 0, false
+	}
+	i = skipJSONWS(s, i+1)
+	if i >= n {
+		return 0, false
+	}
+	if s[i] == ']' {
+		return 0, skipJSONWS(s, i+1) == n
+	}
+	count := 0
+	for {
+		if i >= n || s[i] != '"' {
+			return 0, false
+		}
+		i++
+		for {
+			for i < n && jsonStrSafe[s[i]] {
+				i++
+			}
+			if i >= n {
+				return 0, false
+			}
+			b := s[i]
+			if b == '"' {
+				i++
+				break
+			}
+			if b == '\\' {
+				i++
+				if i >= n {
+					return 0, false
+				}
+				switch s[i] {
+				case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+					i++
+				case 'u':
+					if i+4 >= n || !isJSONHex(s[i+1]) || !isJSONHex(s[i+2]) || !isJSONHex(s[i+3]) || !isJSONHex(s[i+4]) {
+						return 0, false
+					}
+					i += 5
+				default:
+					return 0, false
+				}
+				continue
+			}
+			return 0, false
+		}
+		count++
+		i = skipJSONWS(s, i)
+		if i >= n {
+			return 0, false
+		}
+		if s[i] == ',' {
+			i = skipJSONWS(s, i+1)
+			continue
+		}
+		if s[i] == ']' {
+			return count, skipJSONWS(s, i+1) == n
+		}
+		return 0, false
+	}
+}
+
+func formatProvisioningProfile(p store.ProvisioningProfile) provisioningProfilePayload {
+	out := provisioningProfilePayload{
+		UUID:                 p.UUID,
+		Name:                 p.Name,
+		TeamID:               p.TeamID,
+		TeamName:             p.TeamName,
+		AppIDName:            p.AppIDName,
+		AppIDPrefix:          p.AppIDPrefix,
+		BundleID:             p.BundleID,
+		Platform:             p.Platform,
+		ProfileType:          p.ProfileType,
+		ProvisionsAllDevices: p.ProvisionsAllDevices,
+		CreationDate:         p.CreationDate,
+		ExpirationDate:       p.ExpirationDate,
+	}
+	if p.Certificates != "" {
+		if raw := []byte(p.Certificates); json.Valid(raw) {
+			out.Certificates = raw
+		}
+	}
+	if p.ProvisionedDevices != "" {
+		if count, ok := countJSONStringArray(p.ProvisionedDevices); ok {
+			out.ProvisionedDevices = json.RawMessage(p.ProvisionedDevices)
+			out.DeviceCount = &count
+		}
+	}
+	if p.Entitlements != "" {
+		if raw := []byte(p.Entitlements); json.Valid(raw) {
+			out.Entitlements = raw
+		}
+	}
+	return out
 }
