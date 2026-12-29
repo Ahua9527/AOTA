@@ -226,11 +226,12 @@ func CompleteDirectUpload(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 		}
 		etags := make([]string, len(req.Parts))
 		for i, p := range req.Parts {
-			if p.Number != i+1 || p.ETag == "" {
+			etag := strings.TrimSpace(p.ETag)
+			if p.Number != i+1 || etag == "" {
 				errJSON(c, http.StatusBadRequest, "BAD_REQUEST", "list every uploaded part once, in order")
 				return
 			}
-			etags[i] = p.ETag
+			etags[i] = etag
 		}
 		settings, _ := getCachedSettings(db)
 		cloud, err := directUploadClient(cfg, settings)

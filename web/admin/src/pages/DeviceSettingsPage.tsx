@@ -834,7 +834,7 @@ function SettingsPanel() {
                   { value: 's3', label: t('settings.s3R2'), icon: <Icon name="cloud" size={14} /> },
                 ]}
               />
-              <Field label={t('settings.s3EndpointLabel')}><input className="input input--mono" value={f.s3Endpoint} onChange={(e) => set('s3Endpoint', e.target.value)} placeholder="https://r2.cloudflarestorage.com" /></Field>
+              <Field label={t('settings.s3EndpointLabel')}><input className="input input--mono" value={f.s3Endpoint} onChange={(e) => set('s3Endpoint', e.target.value)} placeholder={t('settings.s3EndpointPh')} /></Field>
               <Field label={t('settings.s3BucketLabel')}><input className="input input--mono" value={f.s3Bucket} onChange={(e) => set('s3Bucket', e.target.value)} placeholder="aota-releases" /></Field>
               <div className="field-row">
                 <Field label={t('settings.s3AccessKeyLabel')}>
@@ -844,7 +844,7 @@ function SettingsPanel() {
                   <input className="input" type="password" value={f.s3SecretKey} onChange={(e) => set('s3SecretKey', e.target.value)} placeholder={flags.s3Configured ? t('signing.configuredKeep') : 'Secret Access Key'} autoComplete="new-password" />
                 </Field>
               </div>
-              <Field label={t('settings.s3PublicUrlLabel')}><input className="input" value={f.s3PublicURL} onChange={(e) => set('s3PublicURL', e.target.value)} placeholder="https://cdn.example.com" /></Field>
+              <Field label={t('settings.s3PublicUrlLabel')}><input className="input" value={f.s3PublicURL} onChange={(e) => set('s3PublicURL', e.target.value)} placeholder={t('settings.s3PublicUrlPh')} /></Field>
               <p className="hint-line">{f.storageType === 's3' ? t('settings.s3ActiveHint') : t('settings.localActiveHint')}</p>
             </div>
           </section>

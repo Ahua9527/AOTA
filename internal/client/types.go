@@ -59,22 +59,33 @@ type UploadConfigData struct {
 	UploadReceipts bool `json:"upload_receipts,omitempty"`
 }
 
+type SparkleFeedStatus struct {
+	PublicAvailable bool   `json:"public_available"`
+	Status          string `json:"status"`
+	FeedURL         string `json:"feed_url,omitempty"`
+	Reason          string `json:"reason,omitempty"`
+}
+
 type ProductSummary struct {
-	ID              string     `json:"id"`
-	Slug            string     `json:"slug"`
-	Name            string     `json:"name"`
-	Description     string     `json:"description,omitempty"`
-	IconURL         string     `json:"icon_url,omitempty"`
-	IconCustom      bool       `json:"icon_custom,omitempty"`
-	Published       bool       `json:"published"`
-	VariantCount    int        `json:"variant_count,omitempty"`
-	Platforms       []string   `json:"platforms,omitempty"`
-	Downloads       int64      `json:"downloads,omitempty"`
-	LatestVersion   string     `json:"latest_version,omitempty"`
-	LatestBuild     int64      `json:"latest_build,omitempty"`
-	LatestReleaseAt *time.Time `json:"latest_release_at,omitempty"`
-	CreatedAt       time.Time  `json:"created_at"`
-	UpdatedAt       time.Time  `json:"updated_at"`
+	ID              string             `json:"id"`
+	Slug            string             `json:"slug"`
+	Name            string             `json:"name"`
+	Description     string             `json:"description,omitempty"`
+	IconURL         string             `json:"icon_url,omitempty"`
+	IconCustom      bool               `json:"icon_custom,omitempty"`
+	Published       bool               `json:"published"`
+	AccessMode      string             `json:"access_mode,omitempty"`
+	PasswordSet     bool               `json:"password_set,omitempty"`
+	PageURL         string             `json:"page_url,omitempty"`
+	SparkleFeed     *SparkleFeedStatus `json:"sparkle_feed,omitempty"`
+	VariantCount    int                `json:"variant_count,omitempty"`
+	Platforms       []string           `json:"platforms,omitempty"`
+	Downloads       int64              `json:"downloads,omitempty"`
+	LatestVersion   string             `json:"latest_version,omitempty"`
+	LatestBuild     int64              `json:"latest_build,omitempty"`
+	LatestReleaseAt *time.Time         `json:"latest_release_at,omitempty"`
+	CreatedAt       time.Time          `json:"created_at"`
+	UpdatedAt       time.Time          `json:"updated_at"`
 }
 
 type ProductListData struct {
@@ -112,6 +123,7 @@ type Release struct {
 	FileName            string               `json:"file_name,omitempty"`
 	SHA256              string               `json:"sha256,omitempty"`
 	LANOnly             bool                 `json:"lan_only,omitempty"`
+	ReleaseURL          string               `json:"release_url,omitempty"`
 	ProvisioningProfile *ProvisioningProfile `json:"provisioning_profile,omitempty"`
 }
 
@@ -140,8 +152,9 @@ type Variant struct {
 }
 
 type ProductDetail struct {
-	Product  ProductSummary `json:"product"`
-	Variants []Variant      `json:"variants"`
+	Product     ProductSummary     `json:"product"`
+	Variants    []Variant          `json:"variants"`
+	SparkleFeed *SparkleFeedStatus `json:"sparkle_feed,omitempty"`
 }
 
 type ProductCreateInput struct {
@@ -167,18 +180,21 @@ type VariantInput struct {
 type VariantStatsData struct {
 	Product  ProductSummary `json:"product"`
 	Variant  Variant        `json:"variant"`
+	PageURL  string         `json:"page_url,omitempty"`
 	Releases []Release      `json:"releases"`
 }
 
 type ResignReleaseResult struct {
-	ReleaseID string `json:"release_id"`
-	VariantID string `json:"variant_id"`
-	ProductID string `json:"product_id"`
-	Version   string `json:"version"`
-	Build     int64  `json:"build"`
-	Status    string `json:"status"`
-	Via       string `json:"via"`
-	SHA256    string `json:"sha256"`
+	ReleaseID  string `json:"release_id"`
+	VariantID  string `json:"variant_id"`
+	ProductID  string `json:"product_id"`
+	Version    string `json:"version"`
+	Build      int64  `json:"build"`
+	Status     string `json:"status"`
+	Via        string `json:"via"`
+	SHA256     string `json:"sha256"`
+	PageURL    string `json:"page_url,omitempty"`
+	ReleaseURL string `json:"release_url,omitempty"`
 }
 
 type ProductIconResult struct {
@@ -229,9 +245,6 @@ type UploadResult struct {
 	URLs struct {
 		Page        string `json:"page"`
 		ReleasePage string `json:"release_page"`
-		Download    string `json:"download"`
-		IOSManifest string `json:"ios_manifest,omitempty"`
-		IOSInstall  string `json:"ios_install,omitempty"`
 	} `json:"urls"`
 	// Replayed means an earlier attempt with the same request key recorded
 	// this release; this one recorded nothing.

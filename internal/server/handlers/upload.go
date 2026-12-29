@@ -18,7 +18,6 @@ import (
 	"log"
 	"mime/multipart"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -802,14 +801,13 @@ func recordRelease(db *gorm.DB, p uploadParams, release *store.Release, profile 
 func uploadResponse(c *gin.Context, db *gorm.DB, cfg *config.Config, p uploadParams, release store.Release) gin.H {
 	domains := resolvePublicDomains(c, db, cfg)
 	key := coalesceFirstNonEmpty(p.ProductSlug, p.ProductID)
-	manifestURL := domains.Primary + "/ios/" + release.ID + "/manifest.plist"
+	pageURL := domains.Primary + "/products/" + key
 	return gin.H{
 		"app":     gin.H{"id": p.LegacyAppID, "name": p.ProductName, "platform": p.Platform, "bundle_id": p.Identifier, "product_id": p.ProductID, "variant_id": p.VariantID},
 		"release": gin.H{"id": release.ID, "version": release.Version, "build": release.Build, "created_at": release.CreatedAt, "notarized": release.Notarized, "sparkle_ed_signature": release.SparkleEdSignature, "lan_only": release.LANOnly},
 		"urls": gin.H{
-			"page": domains.Primary + "/products/" + key, "release_page": fmt.Sprintf("%s/products/%s?r=%s&variant=%s", domains.Primary, key, release.ID, p.VariantID),
-			"download": domains.DownloadBase + "/d/" + release.ID, "ios_manifest": manifestURL,
-			"ios_install": "itms-services://?action=download-manifest&url=" + url.QueryEscape(manifestURL),
+			"page":         pageURL,
+			"release_page": pageURL + "?r=" + release.ID,
 		},
 	}
 }

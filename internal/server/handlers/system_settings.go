@@ -120,19 +120,23 @@ func UpdateSystemSettings(db *gorm.DB) gin.HandlerFunc {
 		}
 		s.ID, s.PrimaryDomain, s.SecondaryDomains, s.Organization, s.UpdatedAt = "default", req.PrimaryDomain, secJSON, req.Organization, time.Now()
 		for _, pair := range []struct {
-			src  *string
-			dst  *string
-			trim bool
+			src       *string
+			dst       *string
+			trimURL   bool
+			trimSpace bool
 		}{
-			{req.StorageType, &s.StorageType, false}, {req.UploadDomain, &s.UploadDomain, true},
-			{req.S3Endpoint, &s.S3Endpoint, false}, {req.S3Bucket, &s.S3Bucket, false},
-			{req.S3AccessKey, &s.S3AccessKey, false}, {req.S3SecretKey, &s.S3SecretKey, false},
-			{req.S3PublicURL, &s.S3PublicURL, true},
+			{req.StorageType, &s.StorageType, false, true}, {req.UploadDomain, &s.UploadDomain, true, false},
+			{req.S3Endpoint, &s.S3Endpoint, false, true}, {req.S3Bucket, &s.S3Bucket, false, true},
+			{req.S3AccessKey, &s.S3AccessKey, false, true}, {req.S3SecretKey, &s.S3SecretKey, false, true},
+			{req.S3PublicURL, &s.S3PublicURL, true, false},
 		} {
 			if pair.src != nil {
-				if pair.trim {
+				switch {
+				case pair.trimURL:
 					*pair.dst = trimDomainURL(*pair.src)
-				} else {
+				case pair.trimSpace:
+					*pair.dst = strings.TrimSpace(*pair.src)
+				default:
 					*pair.dst = *pair.src
 				}
 			}

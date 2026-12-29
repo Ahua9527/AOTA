@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"image/color"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -365,10 +366,25 @@ func TestCLIEndToEndAgentWorkflow(t *testing.T) {
 		t.Fatalf("unexpected publish summary: %+v", pubData)
 	}
 
-	// Verify real download works and matches original bytes
+	// Verify publish output exposes only install page links (never /d/ direct links),
+	// while the internal /d/<release_id> route still downloads bytes normally.
+	wantPage := ts.URL + "/products/orbit"
+	if pubData["page_url"] != wantPage {
+		t.Fatalf("expected page_url=%q, got %v", wantPage, pubData["page_url"])
+	}
 	results := pubData["results"].([]any)
 	firstRes := results[0].(map[string]any)
-	dlURL := firstRes["download_url"].(string)
+	if _, hasDL := firstRes["download_url"]; hasDL {
+		t.Fatalf("publish result must not include download_url: %+v", firstRes)
+	}
+	if _, hasIOS := firstRes["ios_install_url"]; hasIOS {
+		t.Fatalf("publish result must not include ios_install_url: %+v", firstRes)
+	}
+	firstRelID := firstRes["release_id"].(string)
+	if got := firstRes["release_url"]; got != wantPage+"?r="+firstRelID {
+		t.Fatalf("expected release_url=%q, got %v", wantPage+"?r="+firstRelID, got)
+	}
+	dlURL := ts.URL + "/d/" + firstRelID
 	resp, err := http.Get(dlURL)
 	if err != nil {
 		t.Fatalf("GET %s: %v", dlURL, err)
@@ -856,5 +872,429 @@ func TestDeviceRenameCLI(t *testing.T) {
 	}
 	if !found {
 		t.Error("schema missing device rename command")
+	}
+}
+
+func TestCLIProductInspectSparkleFeedVisibility(t *testing.T) {
+	ts, workDir, db := startTestAOTAServerDB(t)
+	t.Setenv("AOTA_SERVER", ts.URL)
+	t.Setenv("AOTA_TOKEN", "test-admin-token")
+	t.Setenv("AOTA_CONFIG", filepath.Join(workDir, "cli-config.json"))
+
+	sig := "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+	products := []store.Product{
+		{ID: "prd_avail", Slug: "mac-avail", Name: "Mac Avail", Published: true, AccessMode: "public"},
+		{ID: "prd_pw", Slug: "mac-pw", Name: "Mac Protected", Published: true, AccessMode: "password", PasswordHash: "pbkdf2-sha256$600000$s$h"},
+		{ID: "prd_link", Slug: "mac-link", Name: "Mac Link", Published: true, AccessMode: "link"},
+		{ID: "prd_unpub", Slug: "mac-unpub", Name: "Mac Draft", Published: false, AccessMode: "public"},
+		{ID: "prd_nomac", Slug: "ios-only", Name: "iOS Only", Published: true, AccessMode: "public"},
+	}
+	for i := range products {
+		wantPublished := products[i].Published
+		if err := db.Create(&products[i]).Error; err != nil {
+			t.Fatal(err)
+		}
+		if !wantPublished {
+			if err := db.Model(&products[i]).Update("published", false).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	variants := []store.Variant{
+		{ID: "var_avail", ProductID: "prd_avail", Platform: "macos", Arch: "arm64", InstallerType: "dmg", Published: true},
+		{ID: "var_pw", ProductID: "prd_pw", Platform: "macos", Arch: "arm64", InstallerType: "dmg", Published: true},
+		{ID: "var_link", ProductID: "prd_link", Platform: "macos", Arch: "arm64", InstallerType: "dmg", Published: true},
+		{ID: "var_unpub", ProductID: "prd_unpub", Platform: "macos", Arch: "arm64", InstallerType: "dmg", Published: true},
+		{ID: "var_nomac", ProductID: "prd_nomac", Platform: "ios", Arch: "arm64", InstallerType: "ipa", Published: true},
+	}
+	for i := range variants {
+		if err := db.Create(&variants[i]).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Create(&store.Release{
+		ID:                 "rel_pw_mac",
+		VariantID:          "var_pw",
+		Version:            "2.1.0",
+		Build:              210,
+		SparkleEdSignature: sig,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		slug       string
+		accessMode string
+		available  bool
+		status     string
+		wantURL    string
+	}{
+		{"mac-avail", "public", true, "available", ts.URL + "/sparkle/mac-avail/appcast.xml"},
+		{"mac-pw", "password", false, "access_restricted", ""},
+		{"mac-link", "link", false, "access_restricted", ""},
+		{"mac-unpub", "public", false, "unpublished", ""},
+		{"ios-only", "public", false, "no_macos_variant", ""},
+	}
+
+	for _, tc := range cases {
+		// 1. JSON via `aota product inspect <slug> --json`
+		code, env, stdout, stderr := runCLI(t, "", "product", "inspect", tc.slug, "--json")
+		if code != client.ExitOK || env["ok"] != true {
+			t.Fatalf("product inspect %s --json failed: code=%d stderr=%s", tc.slug, code, stderr)
+		}
+		for _, forbidden := range []string{"/d/", "download_url", "ios_install_url"} {
+			if strings.Contains(stdout, forbidden) {
+				t.Errorf("%s JSON must not contain %q:\n%s", tc.slug, forbidden, stdout)
+			}
+		}
+		data := env["data"].(map[string]any)
+		prod := data["product"].(map[string]any)
+		if prod["access_mode"] != tc.accessMode {
+			t.Errorf("%s JSON access_mode=%v, want %q", tc.slug, prod["access_mode"], tc.accessMode)
+		}
+		sf := data["sparkle_feed"].(map[string]any)
+		if sf["public_available"] != tc.available || sf["status"] != tc.status {
+			t.Errorf("%s JSON sparkle_feed=%v, want available=%v status=%q", tc.slug, sf, tc.available, tc.status)
+		}
+		if tc.wantURL != "" {
+			if sf["feed_url"] != tc.wantURL {
+				t.Errorf("%s JSON feed_url=%v, want %q", tc.slug, sf["feed_url"], tc.wantURL)
+			}
+		} else if _, hasURL := sf["feed_url"]; hasURL {
+			t.Errorf("%s JSON expected no feed_url, got %v", tc.slug, sf["feed_url"])
+		}
+
+		// 2. Human-readable text via `aota product inspect <slug>`
+		code, _, stdout, stderr = runCLI(t, "", "product", "inspect", tc.slug)
+		if code != client.ExitOK {
+			t.Fatalf("product inspect %s text failed: code=%d stderr=%s", tc.slug, code, stderr)
+		}
+		if !strings.Contains(stdout, "Access:    "+tc.accessMode) {
+			t.Errorf("%s text missing Access line:\n%s", tc.slug, stdout)
+		}
+		if tc.available {
+			if !strings.Contains(stdout, "Sparkle:   available ("+tc.wantURL+")") {
+				t.Errorf("%s text missing available Sparkle URL:\n%s", tc.slug, stdout)
+			}
+		} else {
+			if !strings.Contains(stdout, "Sparkle:   "+tc.status) {
+				t.Errorf("%s text missing Sparkle status %q:\n%s", tc.slug, tc.status, stdout)
+			}
+			if tc.status == "access_restricted" && !strings.Contains(stdout, "aota product inspect --json") {
+				t.Errorf("%s text missing authenticated CLI guidance:\n%s", tc.slug, stdout)
+			}
+		}
+	}
+
+	// 3. `aota release list mac-pw --platform macos --json` surfaces access_mode, sparkle_feed, sparkle_ed_signature, and install-page release_url
+	code, env, stdout, stderr := runCLI(t, "", "release", "list", "mac-pw", "--platform", "macos", "--json")
+	if code != client.ExitOK || env["ok"] != true {
+		t.Fatalf("release list mac-pw failed: code=%d stderr=%s", code, stderr)
+	}
+	for _, forbidden := range []string{"/d/", "download_url", "ios_install_url"} {
+		if strings.Contains(stdout, forbidden) {
+			t.Fatalf("release list JSON must not contain %q:\n%s", forbidden, stdout)
+		}
+	}
+	relData := env["data"].(map[string]any)
+	if relData["product"].(map[string]any)["access_mode"] != "password" {
+		t.Fatalf("release list product access_mode=%v, want password", relData["product"])
+	}
+	if relData["sparkle_feed"].(map[string]any)["status"] != "access_restricted" {
+		t.Fatalf("release list sparkle_feed=%v, want access_restricted", relData["sparkle_feed"])
+	}
+	items := relData["items"].([]any)
+	if len(items) != 1 || items[0].(map[string]any)["sparkle_ed_signature"] != sig || items[0].(map[string]any)["release_url"] != ts.URL+"/products/mac-pw?r=rel_pw_mac" {
+		t.Fatalf("release list unexpected item: %v", items)
+	}
+
+	// 4. Confirm public appcast returns 404 for password and link products
+	for _, slug := range []string{"mac-pw", "mac-link", "mac-unpub"} {
+		resp, err := http.Get(ts.URL + "/sparkle/" + slug + "/appcast.xml?arch=arm64&limit=100")
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("GET /sparkle/%s/appcast.xml got %d, want 404", slug, resp.StatusCode)
+		}
+	}
+
+	// 5. Fallback when an older server omits sparkle_feed in GET /admin/api/products/:id
+	legacySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok": true,
+			"data": map[string]any{
+				"product": map[string]any{
+					"id":          "prd_legacy",
+					"slug":        "legacy-mac",
+					"name":        "Legacy Mac",
+					"published":   true,
+					"access_mode": "password",
+				},
+				"variants": []map[string]any{
+					{"id": "var_legacy_mac", "platform": "macos", "arch": "arm64", "published": true},
+				},
+			},
+		})
+	}))
+	t.Cleanup(legacySrv.Close)
+	code, env, _, stderr = runCLI(t, "", "product", "inspect", "legacy-mac", "--server", legacySrv.URL, "--token", "tok", "--json")
+	if code != client.ExitOK || env["ok"] != true {
+		t.Fatalf("legacy fallback inspect failed: code=%d stderr=%s", code, stderr)
+	}
+	legacyFeed := env["data"].(map[string]any)["sparkle_feed"].(map[string]any)
+	if legacyFeed["status"] != "access_restricted" || legacyFeed["public_available"] != false {
+		t.Fatalf("unexpected legacy fallback sparkle_feed: %v", legacyFeed)
+	}
+}
+
+func TestCLIInstallPageOnlyLinksRegression(t *testing.T) {
+	ts, workDir := startTestAOTAServer(t)
+	cfgPath := filepath.Join(workDir, "cli-config.json")
+	t.Setenv("AOTA_SERVER", ts.URL)
+	t.Setenv("AOTA_UPLOAD_URL", ts.URL)
+	t.Setenv("AOTA_TOKEN", "test-admin-token")
+	t.Setenv("AOTA_CONFIG", cfgPath)
+
+	assertNoDirectLinks := func(label, out string) {
+		t.Helper()
+		for _, forbidden := range []string{"/d/", "download_url", "ios_install_url", "ios_manifest", "manifest.plist", "itms-services://", "Download URL:", "iOS Install:"} {
+			if strings.Contains(out, forbidden) {
+				t.Fatalf("%s must not contain %q, got:\n%s", label, forbidden, out)
+			}
+		}
+	}
+
+	distDir := filepath.Join(workDir, "dist")
+	if err := os.MkdirAll(distDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dmgPath := filepath.Join(distDir, "Orbit-2.0.0-arm64.dmg")
+	if err := os.WriteFile(dmgPath, []byte("dmg-install-page-test"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ipaColor := color.RGBA{R: 12, G: 120, B: 240, A: 255}
+	ipaPath := filepath.Join(distDir, "Orbit-2.0.0.ipa")
+	makeCLITestIPA(t, ipaPath, "2.0.0", "200", makeCLITestPNG(t, 64, 64, ipaColor))
+
+	wantPage := ts.URL + "/products/orbit-cli"
+
+	// 1. release publish (--json) with macOS + iOS artifacts
+	code, env, stdout, stderr := runCLI(t, "",
+		"release", "publish", "--product", "orbit-cli", "--product-name", "Orbit CLI",
+		"--version", "2.0.0", "--build", "200", "--create-missing", "--public",
+		dmgPath, ipaPath, "--json",
+	)
+	if code != client.ExitOK {
+		t.Fatalf("release publish --json failed: code=%d stderr=%s", code, stderr)
+	}
+	assertNoDirectLinks("release publish --json", stdout)
+	pubData := env["data"].(map[string]any)
+	if pubData["page_url"] != wantPage {
+		t.Fatalf("release publish page_url=%v, want %q", pubData["page_url"], wantPage)
+	}
+	pubResults := pubData["results"].([]any)
+	if len(pubResults) != 2 {
+		t.Fatalf("expected 2 publish results, got %d", len(pubResults))
+	}
+	var macRelID, iosRelID, iosVarID string
+	for _, raw := range pubResults {
+		it := raw.(map[string]any)
+		rid := it["release_id"].(string)
+		if got := it["release_url"]; got != wantPage+"?r="+rid {
+			t.Fatalf("publish item release_url=%v, want %q", got, wantPage+"?r="+rid)
+		}
+		if it["platform"] == "macos" {
+			macRelID = rid
+		} else if it["platform"] == "ios" {
+			iosRelID = rid
+			iosVarID = it["variant_id"].(string)
+		}
+	}
+	if macRelID == "" || iosRelID == "" || iosVarID == "" {
+		t.Fatalf("missing published release IDs: %+v", pubResults)
+	}
+
+	// 2. release publish (text)
+	dmgPath2 := filepath.Join(distDir, "Orbit-2.0.1-arm64.dmg")
+	if err := os.WriteFile(dmgPath2, []byte("dmg-install-page-test-2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, _, stdout, stderr = runCLI(t, "",
+		"release", "publish", "--product", "orbit-cli", "--version", "2.0.1", "--build", "201", dmgPath2,
+	)
+	if code != client.ExitOK {
+		t.Fatalf("release publish text failed: code=%d stderr=%s", code, stderr)
+	}
+	assertNoDirectLinks("release publish text", stdout)
+	if !strings.Contains(stdout, wantPage) || !strings.Contains(stdout, wantPage+"?r=rel_") {
+		t.Fatalf("release publish text missing install page URLs:\n%s", stdout)
+	}
+
+	// 3. release upload (--json and text) for iOS IPA
+	ipaPath2 := filepath.Join(distDir, "Orbit-2.0.2.ipa")
+	makeCLITestIPA(t, ipaPath2, "2.0.2", "202", makeCLITestPNG(t, 64, 64, ipaColor))
+	code, env, stdout, stderr = runCLI(t, "",
+		"release", "upload", ipaPath2, "--variant", iosVarID, "--version", "2.0.2", "--build", "202", "--json",
+	)
+	if code != client.ExitOK {
+		t.Fatalf("release upload --json failed: code=%d stderr=%s", code, stderr)
+	}
+	assertNoDirectLinks("release upload --json", stdout)
+	upData := env["data"].(map[string]any)
+	upRelID := upData["release"].(map[string]any)["id"].(string)
+	wantUpRel := wantPage + "?r=" + upRelID
+	upURLs := upData["urls"].(map[string]any)
+	if upURLs["page"] != wantPage || upURLs["release_page"] != wantUpRel || upData["page_url"] != wantPage || upData["release_url"] != wantUpRel {
+		t.Fatalf("unexpected release upload URLs: %+v", upData)
+	}
+
+	ipaPath3 := filepath.Join(distDir, "Orbit-2.0.3.ipa")
+	makeCLITestIPA(t, ipaPath3, "2.0.3", "203", makeCLITestPNG(t, 64, 64, ipaColor))
+	code, _, stdout, stderr = runCLI(t, "",
+		"release", "upload", ipaPath3, "--variant", iosVarID, "--version", "2.0.3", "--build", "203",
+	)
+	if code != client.ExitOK {
+		t.Fatalf("release upload text failed: code=%d stderr=%s", code, stderr)
+	}
+	assertNoDirectLinks("release upload text", stdout)
+	if !strings.Contains(stdout, "Page URL:     "+wantPage) || !strings.Contains(stdout, "Release URL:  "+wantPage+"?r=rel_") {
+		t.Fatalf("release upload text missing install page URLs:\n%s", stdout)
+	}
+
+	// 4. product list, product get / inspect (--json and text)
+	for _, cmd := range [][]string{
+		{"product", "list", "--json"},
+		{"product", "list"},
+		{"product", "get", "orbit-cli", "--json"},
+		{"product", "get", "orbit-cli"},
+		{"product", "inspect", "orbit-cli", "--json"},
+		{"product", "inspect", "orbit-cli"},
+	} {
+		code, _, stdout, stderr = runCLI(t, "", cmd...)
+		if code != client.ExitOK {
+			t.Fatalf("%v failed: code=%d stderr=%s", cmd, code, stderr)
+		}
+		assertNoDirectLinks(strings.Join(cmd, " "), stdout)
+		if !strings.Contains(stdout, wantPage) {
+			t.Fatalf("%v missing page URL %q:\n%s", cmd, wantPage, stdout)
+		}
+		if cmd[1] != "list" && !strings.Contains(stdout, wantPage+"?r=") {
+			t.Fatalf("%v missing release page URL %q:\n%s", cmd, wantPage+"?r=", stdout)
+		}
+	}
+
+	// 5. release list (--json and text)
+	for _, cmd := range [][]string{
+		{"release", "list", "orbit-cli", "--json"},
+		{"release", "list", "orbit-cli"},
+	} {
+		code, _, stdout, stderr = runCLI(t, "", cmd...)
+		if code != client.ExitOK {
+			t.Fatalf("%v failed: code=%d stderr=%s", cmd, code, stderr)
+		}
+		assertNoDirectLinks(strings.Join(cmd, " "), stdout)
+		if !strings.Contains(stdout, wantPage) || !strings.Contains(stdout, wantPage+"?r="+macRelID) || !strings.Contains(stdout, wantPage+"?r="+iosRelID) {
+			t.Fatalf("%v missing install page URLs:\n%s", cmd, stdout)
+		}
+	}
+
+	// 6. variant stats (--json and text)
+	for _, cmd := range [][]string{
+		{"variant", "stats", iosVarID, "--json"},
+		{"variant", "stats", iosVarID},
+	} {
+		code, _, stdout, stderr = runCLI(t, "", cmd...)
+		if code != client.ExitOK {
+			t.Fatalf("%v failed: code=%d stderr=%s", cmd, code, stderr)
+		}
+		assertNoDirectLinks(strings.Join(cmd, " "), stdout)
+		if !strings.Contains(stdout, wantPage) || !strings.Contains(stdout, wantPage+"?r="+iosRelID) {
+			t.Fatalf("%v missing install page URLs:\n%s", cmd, stdout)
+		}
+	}
+
+	// 7. release update (--json and text)
+	for _, cmd := range [][]string{
+		{"release", "update", iosRelID, "--changelog", "json notes", "--json"},
+		{"release", "update", iosRelID, "--changelog", "text notes"},
+	} {
+		code, _, stdout, stderr = runCLI(t, "", cmd...)
+		if code != client.ExitOK {
+			t.Fatalf("%v failed: code=%d stderr=%s", cmd, code, stderr)
+		}
+		assertNoDirectLinks(strings.Join(cmd, " "), stdout)
+		if !strings.Contains(stdout, wantPage) || !strings.Contains(stdout, wantPage+"?r="+iosRelID) {
+			t.Fatalf("%v missing install page URLs:\n%s", cmd, stdout)
+		}
+	}
+
+	// 8. release resign (queued and --wait, --json and text) against mock server
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/admin/api/products/orbit-cli":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": true,
+				"data": map[string]any{
+					"product": map[string]any{"id": "prd_mock", "slug": "orbit-cli", "name": "Orbit CLI"},
+					"variants": []map[string]any{{
+						"id": "var_mock", "product_id": "prd_mock", "platform": "ios",
+						"releases": []map[string]any{{"id": "rel_mock", "variant_id": "var_mock", "version": "2.0.0", "build": 200, "sha256": strings.Repeat("a", 64)}},
+					}},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/admin/api/releases/rel_mock/resign":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": true,
+				"data": map[string]any{
+					"release_id": "rel_mock", "variant_id": "var_mock", "product_id": "prd_mock",
+					"version": "2.0.0", "build": 200, "status": "queued", "via": "server", "sha256": strings.Repeat("a", 64),
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/admin/api/products/prd_mock":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": true,
+				"data": map[string]any{
+					"product": map[string]any{"id": "prd_mock", "slug": "orbit-cli"},
+					"variants": []map[string]any{{
+						"id": "var_mock", "product_id": "prd_mock", "platform": "ios",
+						"releases": []map[string]any{{"id": "rel_mock", "version": "2.0.0", "build": 200, "sha256": strings.Repeat("b", 64)}},
+					}},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mock.Close()
+
+	mockPage := mock.URL + "/products/orbit-cli"
+	mockRel := mockPage + "?r=rel_mock"
+	for _, cmd := range [][]string{
+		{"release", "resign", "--product", "orbit-cli", "--server", mock.URL, "--token", "tok", "--json"},
+		{"release", "resign", "--product", "orbit-cli", "--server", mock.URL, "--token", "tok"},
+		{"release", "resign", "--product", "orbit-cli", "--wait", "--timeout", "10s", "--server", mock.URL, "--token", "tok", "--json"},
+		{"release", "resign", "--product", "orbit-cli", "--wait", "--timeout", "10s", "--server", mock.URL, "--token", "tok"},
+	} {
+		code, _, stdout, stderr = runCLI(t, "", cmd...)
+		if code != client.ExitOK {
+			t.Fatalf("%v failed: code=%d stderr=%s", cmd, code, stderr)
+		}
+		assertNoDirectLinks(strings.Join(cmd, " "), stdout)
+		if !strings.Contains(stdout, mockPage) || !strings.Contains(stdout, mockRel) {
+			t.Fatalf("%v missing install page URLs:\n%s", cmd, stdout)
+		}
+	}
+
+	// 9. Verify the internal /d/<release_id> route still serves the uploaded file normally.
+	resp, err := http.Get(ts.URL + "/d/" + macRelID)
+	if err != nil {
+		t.Fatalf("GET /d/%s: %v", macRelID, err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "dmg-install-page-test" {
+		t.Fatalf("internal /d/%s route failed: status=%d body=%q", macRelID, resp.StatusCode, string(body))
 	}
 }
