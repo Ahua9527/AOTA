@@ -45,6 +45,8 @@ type uploadParams struct {
 	SparkleEdSignature                                          string
 	Build                                                       int64
 	IconBase64, Filename, SavedFilePath                         string
+	PreHash                                                     string
+	PreSize                                                     int64
 	BackfillIdentifier                                          bool
 	// ParsedIcon is the icon found in the package. IconBase64, sent with the
 	// upload, always applies. Otherwise a package icon fills an empty product
@@ -283,7 +285,8 @@ func SmartUpload(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			errJSON(c, http.StatusBadRequest, "BAD_FILE", err.Error())
 			return
 		}
-		_, copyErr := io.Copy(origTmp, src)
+		h := sha256.New()
+		written, copyErr := io.Copy(io.MultiWriter(origTmp, h), src)
 		src.Close()
 		if cerr := origTmp.Close(); copyErr == nil {
 			copyErr = cerr
@@ -293,6 +296,7 @@ func SmartUpload(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			errJSON(c, http.StatusInternalServerError, "IO", copyErr.Error())
 			return
 		}
+		preHash := hex.EncodeToString(h.Sum(nil))
 
 		parsed, err := parsePackage(ext, origPath, file.Filename, file.Size)
 		if err != nil {
@@ -308,6 +312,8 @@ func SmartUpload(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			return
 		}
 		p.SavedFilePath = origPath
+		p.PreHash = preHash
+		p.PreSize = written
 		p.Filename = smartUploadFilename(file.Filename, p.Version, ext)
 		p.Receipt = receipt
 		p.UploadChannel = "server"
@@ -333,16 +339,20 @@ func sanitizeFilename(s string) string {
 	return strings.Trim(out, ".")
 }
 
-func validateRasterIcon(data []byte) bool {
+func isValidRasterIconHeader(data []byte) bool {
 	if len(data) == 0 || len(data) > 5<<20 {
 		return false
 	}
 	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
-	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > 4096 || cfg.Height > 4096 ||
-		(format != "png" && format != "jpeg" && format != "gif" && format != "webp") {
+	return err == nil && cfg.Width > 0 && cfg.Height > 0 && cfg.Width <= 4096 && cfg.Height <= 4096 &&
+		(format == "png" || format == "jpeg" || format == "gif" || format == "webp")
+}
+
+func validateRasterIcon(data []byte) bool {
+	if !isValidRasterIconHeader(data) {
 		return false
 	}
-	_, _, err = image.Decode(bytes.NewReader(data))
+	_, _, err := image.Decode(bytes.NewReader(data))
 	return err == nil
 }
 
@@ -350,6 +360,24 @@ func validateRasterIcon(data []byte) bool {
 // longest edge (~3x Retina for the 88-92px hero tile) so 1024px App Store
 // assets extracted from IPAs/APKs do not stream hundreds of kilobytes per load.
 const maxProductIconDim = 256
+
+func downscaleImageToFit(img image.Image, maxDim int) (image.Image, int, int, bool) {
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= maxDim && h <= maxDim {
+		return img, w, h, false
+	}
+	if w >= h {
+		h = max(1, (h*maxDim+w/2)/w)
+		w = maxDim
+	} else {
+		w = max(1, (w*maxDim+h/2)/h)
+		h = maxDim
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, w, h))
+	draw.BiLinear.Scale(dst, dst.Bounds(), img, b, draw.Src, nil)
+	return dst, w, h, true
+}
 
 // normalizeRasterIconPNG validates a raster image (PNG, JPEG, GIF, or WebP),
 // downscales oversized icons to fit within maxProductIconDim (preserving aspect
@@ -367,26 +395,12 @@ func normalizeRasterIconPNG(data []byte) ([]byte, int, int, bool) {
 	if err != nil {
 		return nil, 0, 0, false
 	}
-	w, h := cfg.Width, cfg.Height
-	resized := false
-	if w > maxProductIconDim || h > maxProductIconDim {
-		if w >= h {
-			h = max(1, (h*maxProductIconDim+w/2)/w)
-			w = maxProductIconDim
-		} else {
-			w = max(1, (w*maxProductIconDim+h/2)/h)
-			h = maxProductIconDim
-		}
-		dst := image.NewNRGBA(image.Rect(0, 0, w, h))
-		draw.CatmullRom.Scale(dst, dst.Bounds(), img, img.Bounds(), draw.Over, nil)
-		img = dst
-		resized = true
-	}
+	img, w, h, resized := downscaleImageToFit(img, maxProductIconDim)
 	if format == "png" && !resized {
 		return data, w, h, true
 	}
 	var buf bytes.Buffer
-	enc := png.Encoder{CompressionLevel: png.BestCompression}
+	enc := png.Encoder{CompressionLevel: png.DefaultCompression}
 	if err := enc.Encode(&buf, img); err != nil {
 		return nil, 0, 0, false
 	}
@@ -452,11 +466,19 @@ func writeProductIcon(db *gorm.DB, productID, legacyAppID, variantID string, cus
 	if custom {
 		updates["icon_variant_id"] = ""
 	}
-	if err := db.Model(&store.Product{}).Where("id = ?", productID).Updates(updates).Error; err != nil {
-		return "", 0, 0, 0, err
+	dc := cacheFor(db)
+	if dc != nil {
+		dc.writeMu.Lock()
 	}
-	if legacyAppID != "" {
+	updateErr := db.Model(&store.Product{}).Where("id = ?", productID).Updates(updates).Error
+	if updateErr == nil && legacyAppID != "" {
 		_ = db.Model(&store.App{}).Where("id = ?", legacyAppID).Update("icon_path", iconPath).Error
+	}
+	if dc != nil {
+		dc.writeMu.Unlock()
+	}
+	if updateErr != nil {
+		return "", 0, 0, 0, updateErr
 	}
 	return iconPath, w, h, int64(len(pngBytes)), nil
 }
@@ -522,20 +544,19 @@ func doUpload(c *gin.Context, db *gorm.DB, cfg *config.Config, file *multipart.F
 		errJSON(c, http.StatusBadRequest, "BAD_REQUEST", "invalid filename")
 		return
 	}
-	preHash, preSize, ok := stageUploadFile(c, file, ext, p.SavedFilePath, destPath)
+	preHash, preSize, ok := stageUploadFile(c, file, ext, p.SavedFilePath, p.PreHash, p.PreSize, destPath)
 	if !ok {
 		return
 	}
 	if p.Receipt != nil {
-		sum := preHash
-		if sum == "" {
+		if preHash == "" {
 			var err error
-			if sum, _, err = hashReleaseFile(destPath); err != nil {
+			if preHash, preSize, err = hashReleaseFile(destPath); err != nil {
 				errJSON(c, http.StatusInternalServerError, "IO", err.Error())
 				return
 			}
 		}
-		if sum != p.Receipt.SourceSHA256 {
+		if preHash != p.Receipt.SourceSHA256 {
 			errJSON(c, http.StatusBadRequest, "SOURCE_SHA256_MISMATCH", "the uploaded file does not match source_sha256")
 			return
 		}
@@ -596,8 +617,7 @@ func finishUpload(ctx context.Context, db *gorm.DB, cfg *config.Config, p upload
 
 	var profile *store.ProvisioningProfile
 	if p.Platform == "ios" {
-		profile = readProvisioningProfile(release.ID, destPath)
-		release.DeviceFamily = readIPADeviceFamily(destPath)
+		profile, release.DeviceFamily = readIPAMetadata(release.ID, destPath)
 	}
 	iconData := extractUploadIcon(ctx, p, destPath, release.FileExt)
 
@@ -710,9 +730,6 @@ func recordRelease(db *gorm.DB, p uploadParams, release *store.Release, profile 
 		return nil
 	})
 	if txErr == nil {
-		if len(iconData) > 0 {
-			_, _, _, _, _ = writeProductIcon(db, p.ProductID, p.LegacyAppID, p.VariantID, false, iconData)
-		}
 		uploadExtra := map[string]any{
 			"upload_channel": coalesceFirstNonEmpty(p.UploadChannel, "server"),
 			"upload_source":  coalesceFirstNonEmpty(p.UploadSource, detectUploadSourceFromUA(ua)),
@@ -768,6 +785,11 @@ func recordRelease(db *gorm.DB, p uploadParams, release *store.Release, profile 
 	if txErr != nil {
 		return txErr
 	}
+	// Run icon normalization and S3/disk upload after releasing dc.writeMu so
+	// slow network I/O never blocks concurrent DB writers.
+	if len(iconData) > 0 {
+		_, _, _, _, _ = writeProductIcon(db, p.ProductID, p.LegacyAppID, p.VariantID, false, iconData)
+	}
 	var product store.Product
 	if err := db.Select("retain_releases").Where("id = ?", p.ProductID).First(&product).Error; err != nil {
 		log.Printf("[upload] WARN: retention skipped: %v", err)
@@ -792,7 +814,7 @@ func uploadResponse(c *gin.Context, db *gorm.DB, cfg *config.Config, p uploadPar
 	}
 }
 
-func stageUploadFile(c *gin.Context, file *multipart.FileHeader, ext, savedPath, destPath string) (string, int64, bool) {
+func stageUploadFile(c *gin.Context, file *multipart.FileHeader, ext, savedPath, preHash string, preSize int64, destPath string) (string, int64, bool) {
 	if savedPath != "" {
 		if requiresZipMagic(ext) && !hasZipMagicFile(savedPath) {
 			errJSON(c, http.StatusBadRequest, "BAD_FILE", "invalid archive")
@@ -805,7 +827,7 @@ func stageUploadFile(c *gin.Context, file *multipart.FileHeader, ext, savedPath,
 			}
 			_ = os.Remove(savedPath)
 		}
-		return "", 0, true
+		return preHash, preSize, true
 	}
 	src, err := file.Open()
 	if err != nil {
@@ -851,7 +873,7 @@ func extractUploadIcon(ctx context.Context, p uploadParams, destPath, ext string
 		if i := strings.Index(iconB64, "base64,"); i >= 0 {
 			iconB64 = iconB64[i+7:]
 		}
-		if data, err := base64.StdEncoding.DecodeString(iconB64); err == nil && validateRasterIcon(data) {
+		if data, err := base64.StdEncoding.DecodeString(iconB64); err == nil && isValidRasterIconHeader(data) {
 			return data
 		}
 		return nil
@@ -893,7 +915,7 @@ func extractReleasePackageIcon(ctx context.Context, ext, filePath, origName stri
 		if i := strings.Index(iconB64, "base64,"); i >= 0 {
 			iconB64 = iconB64[i+7:]
 		}
-		if data, err := base64.StdEncoding.DecodeString(iconB64); err == nil && validateRasterIcon(data) {
+		if data, err := base64.StdEncoding.DecodeString(iconB64); err == nil && isValidRasterIconHeader(data) {
 			return data
 		}
 		return nil
@@ -1004,6 +1026,53 @@ func coalesceFirstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+func parseIPADeviceFamily(plistBytes []byte) string {
+	if len(plistBytes) == 0 {
+		return ""
+	}
+	var info struct {
+		Family []int `plist:"UIDeviceFamily"`
+	}
+	if _, err := plist.Unmarshal(plistBytes, &info); err != nil {
+		return ""
+	}
+	iphone, ipad := len(info.Family) == 0 || slices.Contains(info.Family, 1), slices.Contains(info.Family, 2)
+	switch {
+	case iphone && ipad:
+		return "iphone,ipad"
+	case ipad:
+		return "ipad"
+	case iphone:
+		return "iphone"
+	}
+	return ""
+}
+
+// readIPAMetadata opens an IPA ZIP once to read both embedded.mobileprovision
+// and UIDeviceFamily from Info.plist.
+func readIPAMetadata(releaseID, ipaPath string) (*store.ProvisioningProfile, string) {
+	zr, err := zip.OpenReader(ipaPath)
+	if err != nil {
+		return nil, ""
+	}
+	defer zr.Close()
+	var provisionBytes, plistBytes []byte
+	for _, f := range zr.File {
+		if !strings.HasPrefix(f.Name, "Payload/") || strings.Count(f.Name, "/") != 2 {
+			continue
+		}
+		if provisionBytes == nil && strings.HasSuffix(f.Name, ".app/embedded.mobileprovision") {
+			provisionBytes = readZipLimited(f, maxArchiveMemberBytes)
+		} else if plistBytes == nil && strings.HasSuffix(f.Name, ".app/Info.plist") {
+			plistBytes = readZipLimited(f, maxArchiveMemberBytes)
+		}
+		if provisionBytes != nil && plistBytes != nil {
+			break
+		}
+	}
+	return parseProvisioningProfileToStore(releaseID, provisionBytes), parseIPADeviceFamily(plistBytes)
 }
 
 func readProvisioningProfile(releaseID, ipaPath string) *store.ProvisioningProfile {
