@@ -13,7 +13,6 @@ html {
   scroll-behavior: smooth;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
-  text-rendering: optimizeLegibility;
 }
 
 html,
@@ -942,8 +941,6 @@ select:focus-visible {
   position: fixed;
   inset: 0;
   background: var(--bg-mask);
-  backdrop-filter: blur(6px);
-  -webkit-backdrop-filter: blur(6px);
   z-index: 40;
   animation: fadeIn var(--duration-fast) var(--ease-out) both;
 }
@@ -978,8 +975,6 @@ select:focus-visible {
   inset: 0;
   z-index: 40;
   background: var(--bg-mask);
-  backdrop-filter: blur(6px);
-  -webkit-backdrop-filter: blur(6px);
   animation: fadeIn var(--duration-fast) var(--ease-out) both;
 }
 
@@ -1110,6 +1105,8 @@ select:focus-visible {
   gap: var(--space-3);
   text-align: left;
   cursor: pointer;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 56px;
   transition: background var(--duration-fast) var(--ease-out),
     border-color var(--duration-fast) var(--ease-out);
 }
@@ -2042,9 +2039,37 @@ select:focus-visible {
   text-align: left;
   cursor: pointer;
   color: var(--ink-1);
+  content-visibility: auto;
+  contain-intrinsic-size: auto 56px;
   transition: background var(--duration-fast) var(--ease-out),
     border-color var(--duration-fast) var(--ease-out),
     color var(--duration-fast) var(--ease-out);
+}
+
+.list-more-btn {
+  width: 100%;
+  min-height: 40px;
+  margin-top: var(--space-1);
+  padding: var(--space-2) var(--space-3);
+  border: var(--border-width-hairline) solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  color: var(--ink-2);
+  font-size: var(--text-caption-size);
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background var(--duration-fast) var(--ease-out),
+    border-color var(--duration-fast) var(--ease-out),
+    color var(--duration-fast) var(--ease-out);
+}
+
+.list-more-btn:hover {
+  background: var(--bg-subtle);
+  border-color: var(--border-strong);
+  color: var(--ink-1);
 }
 
 .ver-row:hover {
