@@ -4,12 +4,13 @@ import {
   checkAccessPasswordEdge,
   constantTimeEqualString,
   hashAccessPasswordEdge,
-  presignR2Url,
+  presignR2MultipartUrls,
   sha256Hex,
   signAccessGrant,
   signedR2Fetch,
 } from './crypto.ts'
 import {
+  deleteR2Keys,
   getOrCreateGrantKey,
   isPublicProduct,
   loadSettings,
@@ -29,6 +30,7 @@ import {
   randomHex,
   requestScheme,
   xmlEscape,
+  type D1PreparedStatement,
   type Env,
   type SystemSettingsRow,
 } from './env.ts'
@@ -69,18 +71,22 @@ async function authenticate(req: Request, env: Env): Promise<Principal | null> {
   }
   if (!token.startsWith('ffp_')) return null
   const hash = await sha256Hex(token)
-  const row = await env.DB.prepare('SELECT id, name FROM access_tokens WHERE token_hash = ? LIMIT 1')
+  const res = await env.DB.prepare(
+    'SELECT t.id, t.name, atp.product_id FROM access_tokens t LEFT JOIN access_token_products atp ON atp.token_id = t.id WHERE t.token_hash = ?',
+  )
     .bind(hash)
-    .first<{ id: string; name: string }>()
-  if (!row) return null
-  const prodRes = await env.DB.prepare('SELECT product_id FROM access_token_products WHERE token_id = ?')
-    .bind(row.id)
-    .all<{ product_id: string }>()
+    .all<{ id: string; name: string; product_id: string | null }>()
+  const rows = res.results ?? []
+  if (rows.length === 0) return null
+  const products = new Set<string>()
+  for (const r of rows) {
+    if (r.product_id) products.add(r.product_id)
+  }
   return {
     admin: false,
-    tokenID: row.id,
-    name: row.name,
-    products: new Set((prodRes.results ?? []).map((r) => r.product_id)),
+    tokenID: rows[0].id,
+    name: rows[0].name,
+    products,
   }
 }
 
@@ -356,19 +362,8 @@ async function buildDirectUploadView(
   return view
 }
 
-async function isVariantSigningRequired(env: Env, v: VariantRow): Promise<boolean> {
-  const pol = await env.DB.prepare('SELECT disabled FROM signing_policies WHERE variant_id = ? LIMIT 1')
-    .bind(v.id)
-    .first<{ disabled: number }>()
-  if (pol) return !pol.disabled
-  if (v.platform === 'ios') {
-    const sec = await env.DB.prepare(
-      "SELECT name FROM signing_secrets WHERE scope = 'team' AND name IN ('ios-distribution.pem', 'ios-distribution.p12') LIMIT 1",
-    ).first<{ name: string }>()
-    if (sec) return true
-  }
-  return false
-}
+const D1_IN_CHUNK = 80
+const D1_PAIR_CHUNK = 40
 
 async function formatTokenItems(
   env: Env,
@@ -376,16 +371,23 @@ async function formatTokenItems(
 ): Promise<Array<Record<string, unknown>>> {
   const byToken = new Map<string, Array<{ id: string; slug: string; name: string }>>()
   if (rows.length > 0) {
-    const ph = rows.map(() => '?').join(',')
-    const grants = await env.DB.prepare(
-      `SELECT atp.token_id, p.id, p.slug, p.name FROM access_token_products atp INNER JOIN products p ON p.id = atp.product_id WHERE atp.token_id IN (${ph}) ORDER BY p.name ASC`,
-    )
-      .bind(...rows.map((r) => r.id))
-      .all<{ token_id: string; id: string; slug: string; name: string }>()
-    for (const g of grants.results ?? []) {
-      const list = byToken.get(g.token_id) ?? []
-      list.push({ id: g.id, slug: g.slug, name: g.name })
-      byToken.set(g.token_id, list)
+    const stmts: D1PreparedStatement[] = []
+    for (let i = 0; i < rows.length; i += D1_IN_CHUNK) {
+      const chunk = rows.slice(i, i + D1_IN_CHUNK)
+      const ph = chunk.map(() => '?').join(',')
+      stmts.push(
+        env.DB.prepare(
+          `SELECT atp.token_id, p.id, p.slug, p.name FROM access_token_products atp INNER JOIN products p ON p.id = atp.product_id WHERE atp.token_id IN (${ph}) ORDER BY p.name ASC`,
+        ).bind(...chunk.map((r) => r.id)),
+      )
+    }
+    const batchRes = await env.DB.batch<{ token_id: string; id: string; slug: string; name: string }>(stmts)
+    for (const res of batchRes) {
+      for (const g of res.results ?? []) {
+        const list = byToken.get(g.token_id) ?? []
+        list.push({ id: g.id, slug: g.slug, name: g.name })
+        byToken.set(g.token_id, list)
+      }
     }
   }
   return rows.map((t) => {
@@ -401,6 +403,80 @@ async function formatTokenItems(
       updated_at: t.updated_at,
     }
   })
+}
+
+async function resolveProductsByKeys(
+  env: Env,
+  rawPids: string[],
+): Promise<{ products: Array<{ id: string; slug: string; name: string }> } | { missing: string }> {
+  if (rawPids.length === 0) return { products: [] }
+  const keys = rawPids.map((k) => String(k))
+  const uniqueKeys = Array.from(new Set(keys))
+  const stmts: D1PreparedStatement[] = []
+  for (let i = 0; i < uniqueKeys.length; i += D1_PAIR_CHUNK) {
+    const chunk = uniqueKeys.slice(i, i + D1_PAIR_CHUNK)
+    const ph = chunk.map(() => '?').join(',')
+    stmts.push(
+      env.DB.prepare(`SELECT id, slug, name FROM products WHERE id IN (${ph}) OR slug IN (${ph})`).bind(...chunk, ...chunk),
+    )
+  }
+  const byID = new Map<string, { id: string; slug: string; name: string }>()
+  const bySlug = new Map<string, { id: string; slug: string; name: string }>()
+  const batchRes = await env.DB.batch<{ id: string; slug: string; name: string }>(stmts)
+  for (const res of batchRes) {
+    for (const p of res.results ?? []) {
+      byID.set(p.id, p)
+      if (p.slug) bySlug.set(p.slug, p)
+    }
+  }
+  const resolved: Array<{ id: string; slug: string; name: string }> = []
+  const seen = new Set<string>()
+  for (const k of keys) {
+    const p = byID.get(k) ?? bySlug.get(k)
+    if (!p) return { missing: k.trim() }
+    if (!seen.has(p.id)) {
+      seen.add(p.id)
+      resolved.push(p)
+    }
+  }
+  return { products: resolved }
+}
+
+function buildTokenGrantInsertStmts(
+  env: Env,
+  tokenID: string,
+  products: Array<{ id: string }>,
+): D1PreparedStatement[] {
+  const stmts: D1PreparedStatement[] = []
+  for (let i = 0; i < products.length; i += D1_PAIR_CHUNK) {
+    const chunk = products.slice(i, i + D1_PAIR_CHUNK)
+    const vals = chunk.map(() => '(?, ?)').join(', ')
+    const args: unknown[] = []
+    for (const p of chunk) {
+      args.push(tokenID, p.id)
+    }
+    stmts.push(
+      env.DB.prepare(`INSERT OR IGNORE INTO access_token_products (token_id, product_id) VALUES ${vals}`).bind(...args),
+    )
+  }
+  return stmts
+}
+
+function formatTokenWithProducts(
+  row: { id: string; name: string; token_prefix: string; created_at: string; updated_at: string },
+  products: Array<{ id: string; slug: string; name: string }>,
+): Record<string, unknown> {
+  const sorted = [...products].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+  return {
+    id: row.id,
+    name: row.name,
+    token_prefix: row.token_prefix,
+    product_ids: sorted.map((p) => p.id),
+    products: sorted,
+    copyable: false,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  }
 }
 
 async function canAccessDetectedIssue(
@@ -593,7 +669,9 @@ async function handleUDIDCallback(req: Request, env: Env, url: URL): Promise<Res
         .run()
       dev = { id }
     } else {
-      await env.DB.prepare('UPDATE ios_devices SET verified_at = ?, last_ip = ?, model = COALESCE(NULLIF(?, ""), model), os_version = COALESCE(NULLIF(?, ""), os_version) WHERE id = ?')
+      await env.DB.prepare(
+        "UPDATE ios_devices SET verified_at = ?, last_ip = ?, model = COALESCE(NULLIF(?, ''), model), os_version = COALESCE(NULLIF(?, ''), os_version) WHERE id = ?",
+      )
         .bind(nowISO, clientIP(req), model, osVer, dev.id)
         .run()
     }
@@ -633,43 +711,64 @@ async function handleUDIDCallback(req: Request, env: Env, url: URL): Promise<Res
 
 async function handleUDIDStatus(req: Request, env: Env, url: URL): Promise<Response> {
   const cookies = parseCookies(req.headers.get('Cookie'))
+  const tokens = [cookies.aota_udid_device || '', cookies.aota_udid_pending || ''].filter((t) => t.length === 64)
+  if (tokens.length === 0) {
+    return okResponse({ bound: false, eligibility: 'unknown' }, 200, { 'Cache-Control': 'no-store' })
+  }
+
+  const nowISO = new Date().toISOString()
+  const hashes = await Promise.all(tokens.map((t) => sha256Hex(t)))
+  const relID = url.searchParams.get('release') || ''
+
+  const stmts: D1PreparedStatement[] = []
+  for (const hash of hashes) {
+    stmts.push(
+      env.DB.prepare(
+        'SELECT ds.device_id, d.ud_id FROM device_sessions ds LEFT JOIN ios_devices d ON d.id = ds.device_id WHERE ds.token_hash = ? AND ds.expires_at > ? LIMIT 1',
+      ).bind(hash, nowISO),
+      env.DB.prepare(
+        'SELECT n.device_id, d.ud_id FROM ud_id_nonces n LEFT JOIN ios_devices d ON d.id = n.device_id WHERE n.browser_token_hash = ? AND n.used = 1 AND n.expires_at > ? LIMIT 1',
+      ).bind(hash, nowISO),
+    )
+  }
+  const profIdx = relID ? stmts.length : -1
+  if (relID) {
+    stmts.push(
+      env.DB.prepare(
+        'SELECT provisions_all_devices, provisioned_devices FROM provisioning_profiles WHERE release_id = ? LIMIT 1',
+      ).bind(relID),
+    )
+  }
+
+  const results = await env.DB.batch(stmts)
   let bound = false
   let deviceID = ''
-  const nowISO = new Date().toISOString()
-  for (const tok of [cookies.aota_udid_device || '', cookies.aota_udid_pending || '']) {
-    if (tok.length !== 64) continue
-    const hash = await sha256Hex(tok)
-    const sess = await env.DB.prepare('SELECT device_id FROM device_sessions WHERE token_hash = ? AND expires_at > ? LIMIT 1')
-      .bind(hash, nowISO)
-      .first<{ device_id: string }>()
-    if (sess?.device_id) {
+  let deviceUDID = ''
+  for (let i = 0; i < hashes.length * 2; i++) {
+    const row = results[i]?.results?.[0] as { device_id?: string; ud_id?: string } | undefined
+    if (row?.device_id) {
       bound = true
-      deviceID = sess.device_id
-      break
-    }
-    const nonce = await env.DB.prepare('SELECT device_id FROM ud_id_nonces WHERE browser_token_hash = ? AND used = 1 AND expires_at > ? LIMIT 1')
-      .bind(hash, nowISO)
-      .first<{ device_id: string }>()
-    if (nonce?.device_id) {
-      bound = true
-      deviceID = nonce.device_id
+      deviceID = row.device_id
+      deviceUDID = row.ud_id || ''
       break
     }
   }
+
   let eligibility = 'unknown'
-  const relID = url.searchParams.get('release') || ''
-  if (relID && deviceID) {
-    const prof = await env.DB.prepare('SELECT provisions_all_devices, provisioned_devices FROM provisioning_profiles WHERE release_id = ? LIMIT 1')
-      .bind(relID)
-      .first<{ provisions_all_devices: number; provisioned_devices: string }>()
+  if (profIdx >= 0 && deviceID) {
+    const prof = results[profIdx]?.results?.[0] as { provisions_all_devices?: number; provisioned_devices?: string } | undefined
     if (prof) {
       if (prof.provisions_all_devices) {
         eligibility = 'eligible'
-      } else {
-        const dev = await env.DB.prepare('SELECT ud_id FROM ios_devices WHERE id = ? LIMIT 1').bind(deviceID).first<{ ud_id: string }>()
-        if (dev?.ud_id && prof.provisioned_devices) {
-          const listed = (JSON.parse(prof.provisioned_devices) as string[]).map((u) => u.toLowerCase())
-          eligibility = listed.includes(dev.ud_id.toLowerCase()) ? 'eligible' : 'unavailable'
+      } else if (deviceUDID && prof.provisioned_devices) {
+        try {
+          const parsed = JSON.parse(prof.provisioned_devices)
+          if (Array.isArray(parsed)) {
+            const target = deviceUDID.toLowerCase()
+            eligibility = parsed.some((u) => typeof u === 'string' && u.toLowerCase() === target) ? 'eligible' : 'unavailable'
+          }
+        } catch {
+          // ignore malformed JSON
         }
       }
     }
@@ -679,19 +778,28 @@ async function handleUDIDStatus(req: Request, env: Env, url: URL): Promise<Respo
 
 async function pruneRetention(env: Env, variantID: string, keepID: string, keep: number): Promise<void> {
   if (keep <= 0) return
+  const offset = Math.max(0, keep - 1)
   const res = await env.DB.prepare(
-    'SELECT id, storage_path FROM releases WHERE variant_id = ? AND id <> ? ORDER BY build DESC, created_at DESC',
+    'SELECT storage_path FROM releases WHERE variant_id = ? AND id <> ? ORDER BY build DESC, created_at DESC, id DESC LIMIT -1 OFFSET ?',
   )
-    .bind(variantID, keepID)
-    .all<{ id: string; storage_path: string }>()
-  const drop = (res.results ?? []).slice(Math.max(0, keep - 1))
-  for (const r of drop) {
-    await env.DB.prepare('DELETE FROM provisioning_profiles WHERE release_id = ?').bind(r.id).run()
-    await env.DB.prepare('DELETE FROM releases WHERE id = ?').bind(r.id).run()
-    if (r.storage_path?.startsWith('s3://')) {
-      await env.BUCKET.delete(r.storage_path.slice(5)).catch(() => {})
-    }
-  }
+    .bind(variantID, keepID, offset)
+    .all<{ storage_path: string }>()
+  const drop = res.results ?? []
+  if (drop.length === 0) return
+
+  await env.DB.batch([
+    env.DB.prepare(
+      'DELETE FROM provisioning_profiles WHERE release_id IN (SELECT id FROM releases WHERE variant_id = ? AND id <> ? ORDER BY build DESC, created_at DESC, id DESC LIMIT -1 OFFSET ?)',
+    ).bind(variantID, keepID, offset),
+    env.DB.prepare(
+      'DELETE FROM releases WHERE id IN (SELECT id FROM releases WHERE variant_id = ? AND id <> ? ORDER BY build DESC, created_at DESC, id DESC LIMIT -1 OFFSET ?)',
+    ).bind(variantID, keepID, offset),
+  ])
+
+  const r2Keys = drop
+    .map((r) => (r.storage_path?.startsWith('s3://') ? r.storage_path.slice(5) : ''))
+    .filter(Boolean)
+  await deleteR2Keys(env.BUCKET, r2Keys)
 }
 
 export async function handleStandaloneRoute(req: Request, env: Env, url: URL): Promise<Response> {
@@ -779,9 +887,8 @@ export async function handleStandaloneRoute(req: Request, env: Env, url: URL): P
       const clauses: string[] = []
       const args: unknown[] = []
       if (!principal.admin) {
-        const ids = Array.from(principal.products)
-        clauses.push(`id IN (${ids.map(() => '?').join(',')})`)
-        args.push(...ids)
+        clauses.push('EXISTS (SELECT 1 FROM access_token_products atp WHERE atp.token_id = ? AND atp.product_id = products.id)')
+        args.push(principal.tokenID)
       }
       const q = (url.searchParams.get('q') || '').trim()
       if (q) {
@@ -795,69 +902,128 @@ export async function handleStandaloneRoute(req: Request, env: Env, url: URL): P
         args.push(pubParam === 'true' ? 1 : 0)
       }
       const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : ''
-      const cntRow = await env.DB.prepare(`SELECT COUNT(*) AS cnt FROM products ${where}`).bind(...args).first<{ cnt: number }>()
-      const total = Number(cntRow?.cnt ?? 0)
-      const res = await env.DB.prepare(`SELECT * FROM products ${where} ORDER BY created_at DESC LIMIT ? OFFSET ?`)
-        .bind(...args, limit, offset)
-        .all<ProductRow>()
-      const rows = res.results ?? []
+      const [cntRes, rowsRes] = await env.DB.batch([
+        env.DB.prepare(`SELECT COUNT(*) AS cnt FROM products ${where}`).bind(...args),
+        env.DB.prepare(`SELECT * FROM products ${where} ORDER BY created_at DESC LIMIT ? OFFSET ?`).bind(...args, limit, offset),
+      ])
+      const total = Number((cntRes?.results?.[0] as { cnt?: number } | undefined)?.cnt ?? 0)
+      const rows = (rowsRes?.results ?? []) as unknown as ProductRow[]
 
-      const variantsByProd = new Map<string, VariantRow[]>()
-      const variantToProd = new Map<string, string>()
-      const allVariantIDs: string[] = []
-      if (rows.length > 0) {
-        const ph = rows.map(() => '?').join(',')
-        const varRes = await env.DB.prepare(
-          `SELECT * FROM variants WHERE product_id IN (${ph}) ORDER BY sort_order ASC, created_at ASC`,
-        )
-          .bind(...rows.map((p) => p.id))
-          .all<VariantRow>()
-        for (const v of varRes.results ?? []) {
-          const list = variantsByProd.get(v.product_id) ?? []
-          list.push(v)
-          variantsByProd.set(v.product_id, list)
-          allVariantIDs.push(v.id)
-          variantToProd.set(v.id, v.product_id)
-        }
-      }
-
+      const variantCountByProd = new Map<string, number>()
+      const platformsByProd = new Map<string, string[]>()
       const downloadsByProd = new Map<string, number>()
       const latestByProd = new Map<string, { version: string; build: number; created_at: string }>()
       const iosFamilyByProd = new Map<string, string>()
-      if (allVariantIDs.length > 0) {
-        const vph = allVariantIDs.map(() => '?').join(',')
-        const relRes = await env.DB.prepare(
-          `SELECT id, variant_id, version, build, download_count, created_at, device_family FROM releases WHERE variant_id IN (${vph}) ORDER BY build DESC, created_at DESC`,
-        )
-          .bind(...allVariantIDs)
-          .all<{ id: string; variant_id: string; version: string; build: number; download_count: number; created_at: string; device_family: string }>()
-        for (const r of relRes.results ?? []) {
-          const pid = variantToProd.get(r.variant_id)
-          if (!pid) continue
-          downloadsByProd.set(pid, (downloadsByProd.get(pid) ?? 0) + Number(r.download_count || 0))
-          if (!latestByProd.has(pid)) {
-            latestByProd.set(pid, { version: r.version || '', build: Number(r.build || 0), created_at: r.created_at })
+
+      if (rows.length > 0) {
+        const aggStmts: D1PreparedStatement[] = []
+        const chunkCount = Math.ceil(rows.length / D1_IN_CHUNK)
+        for (let c = 0; c < chunkCount; c++) {
+          const chunkIDs = rows.slice(c * D1_IN_CHUNK, (c + 1) * D1_IN_CHUNK).map((p) => p.id)
+          const ph = chunkIDs.map(() => '?').join(',')
+          // 0: Variant count + distinct platforms in (sort_order ASC, created_at ASC) order (<=5 rows/product).
+          aggStmts.push(
+            env.DB.prepare(
+              `WITH v AS (
+                 SELECT product_id, platform, sort_order, created_at,
+                        ROW_NUMBER() OVER (PARTITION BY product_id, platform ORDER BY sort_order ASC, created_at ASC) AS rn,
+                        COUNT(*) OVER (PARTITION BY product_id, platform) AS plat_cnt
+                 FROM variants
+                 WHERE product_id IN (${ph})
+               )
+               SELECT product_id, platform, plat_cnt
+               FROM v
+               WHERE rn = 1
+               ORDER BY product_id, sort_order ASC, created_at ASC`,
+            ).bind(...chunkIDs),
+          )
+          // 1: Aggregate download totals in SQL without transferring release rows.
+          aggStmts.push(
+            env.DB.prepare(
+              `SELECT v.product_id, COALESCE(SUM(r.download_count), 0) AS downloads
+               FROM variants v
+               INNER JOIN releases r ON r.variant_id = v.id
+               WHERE v.product_id IN (${ph})
+               GROUP BY v.product_id`,
+            ).bind(...chunkIDs),
+          )
+          // 2: Latest release per product via correlated top-1 per variant on idx_releases_var_build_created.
+          aggStmts.push(
+            env.DB.prepare(
+              `WITH v_latest AS (
+                 SELECT v.product_id,
+                        (SELECT r.id FROM releases r WHERE r.variant_id = v.id ORDER BY r.build DESC, r.created_at DESC LIMIT 1) AS rel_id
+                 FROM variants v
+                 WHERE v.product_id IN (${ph})
+               ),
+               ranked AS (
+                 SELECT vl.product_id, r.version, r.build, r.created_at,
+                        ROW_NUMBER() OVER (PARTITION BY vl.product_id ORDER BY r.build DESC, r.created_at DESC) AS rn
+                 FROM v_latest vl
+                 INNER JOIN releases r ON r.id = vl.rel_id
+               )
+               SELECT product_id, version, build, created_at
+               FROM ranked
+               WHERE rn = 1`,
+            ).bind(...chunkIDs),
+          )
+          // 3: Newest non-empty iOS device_family per product via correlated top-1 per iOS variant.
+          aggStmts.push(
+            env.DB.prepare(
+              `WITH v_fam AS (
+                 SELECT v.product_id,
+                        (SELECT r.id FROM releases r WHERE r.variant_id = v.id AND r.device_family <> '' ORDER BY r.build DESC, r.created_at DESC LIMIT 1) AS rel_id
+                 FROM variants v
+                 WHERE v.product_id IN (${ph}) AND v.platform = 'ios'
+               ),
+               ranked AS (
+                 SELECT vf.product_id, r.device_family,
+                        ROW_NUMBER() OVER (PARTITION BY vf.product_id ORDER BY r.build DESC, r.created_at DESC) AS rn
+                 FROM v_fam vf
+                 INNER JOIN releases r ON r.id = vf.rel_id
+               )
+               SELECT product_id, device_family
+               FROM ranked
+               WHERE rn = 1`,
+            ).bind(...chunkIDs),
+          )
+        }
+
+        const aggResults = await env.DB.batch(aggStmts)
+        for (let c = 0; c < chunkCount; c++) {
+          const base = c * 4
+          for (const vr of (aggResults[base]?.results ?? []) as Array<{ product_id: string; platform: string; plat_cnt: number }>) {
+            variantCountByProd.set(vr.product_id, (variantCountByProd.get(vr.product_id) ?? 0) + Number(vr.plat_cnt || 0))
+            const plats = platformsByProd.get(vr.product_id) ?? []
+            plats.push(vr.platform)
+            platformsByProd.set(vr.product_id, plats)
           }
-          if (!iosFamilyByProd.has(pid) && r.device_family) {
-            iosFamilyByProd.set(pid, r.device_family)
+          for (const dr of (aggResults[base + 1]?.results ?? []) as Array<{ product_id: string; downloads: number }>) {
+            downloadsByProd.set(dr.product_id, Number(dr.downloads || 0))
+          }
+          for (const lr of (aggResults[base + 2]?.results ?? []) as Array<{
+            product_id: string
+            version: string
+            build: number
+            created_at: string
+          }>) {
+            latestByProd.set(lr.product_id, {
+              version: lr.version || '',
+              build: Number(lr.build || 0),
+              created_at: lr.created_at,
+            })
+          }
+          for (const fr of (aggResults[base + 3]?.results ?? []) as Array<{ product_id: string; device_family: string }>) {
+            if (fr.device_family) iosFamilyByProd.set(fr.product_id, fr.device_family)
           }
         }
       }
 
       const items = rows.map((p) => {
-        const vs = variantsByProd.get(p.id) ?? []
-        const seen = new Set<string>()
-        const platforms: string[] = []
-        for (const v of vs) {
-          if (!seen.has(v.platform)) {
-            seen.add(v.platform)
-            platforms.push(v.platform)
-          }
-        }
         const item: Record<string, unknown> = {
           ...formatProduct(p),
-          variant_count: vs.length,
-          platforms,
+          variant_count: variantCountByProd.get(p.id) ?? 0,
+          platforms: platformsByProd.get(p.id) ?? [],
           downloads: downloadsByProd.get(p.id) ?? 0,
           ios_device_family: iosFamilyByProd.get(p.id) || '',
         }
@@ -916,25 +1082,22 @@ export async function handleStandaloneRoute(req: Request, env: Env, url: URL): P
       const p = await findProduct(env, decodeURIComponent(m[1]))
       if (!p || !canAccessProduct(principal, p.id)) return errResponse(404, 'NOT_FOUND', 'product not found')
       if (method === 'GET') {
-        const varRes = await env.DB.prepare('SELECT * FROM variants WHERE product_id = ? ORDER BY sort_order ASC, created_at ASC')
-          .bind(p.id)
-          .all<VariantRow>()
-        const variants = varRes.results ?? []
+        const [varRes, relRes] = await env.DB.batch([
+          env.DB.prepare('SELECT * FROM variants WHERE product_id = ? ORDER BY sort_order ASC, created_at ASC').bind(p.id),
+          env.DB.prepare(
+            'SELECT r.* FROM releases r INNER JOIN variants v ON v.id = r.variant_id WHERE v.product_id = ? ORDER BY r.build DESC, r.created_at DESC',
+          ).bind(p.id),
+        ])
+        const variants = (varRes?.results ?? []) as unknown as VariantRow[]
         const byVar = new Map<string, ReleaseRow[]>()
         let sizeBytes = 0
         let relCount = 0
-        if (variants.length > 0) {
-          const vp = variants.map(() => '?').join(',')
-          const relRes = await env.DB.prepare(`SELECT * FROM releases WHERE variant_id IN (${vp}) ORDER BY build DESC, created_at DESC`)
-            .bind(...variants.map((v) => v.id))
-            .all<ReleaseRow>()
-          for (const r of relRes.results ?? []) {
-            sizeBytes += Number(r.size_bytes || 0)
-            relCount++
-            const list = byVar.get(r.variant_id) ?? []
-            list.push(r)
-            byVar.set(r.variant_id, list)
-          }
+        for (const r of (relRes?.results ?? []) as unknown as ReleaseRow[]) {
+          sizeBytes += Number(r.size_bytes || 0)
+          relCount++
+          const list = byVar.get(r.variant_id) ?? []
+          list.push(r)
+          byVar.set(r.variant_id, list)
         }
         return okResponse({
           product: formatProduct(p),
@@ -991,21 +1154,29 @@ export async function handleStandaloneRoute(req: Request, env: Env, url: URL): P
         return okResponse({ product: formatProduct(fresh) })
       }
       if (method === 'DELETE') {
-        const varRes = await env.DB.prepare('SELECT id FROM variants WHERE product_id = ?').bind(p.id).all<{ id: string }>()
-        for (const v of varRes.results ?? []) {
-          const relRes = await env.DB.prepare('SELECT id, storage_path FROM releases WHERE variant_id = ?').bind(v.id).all<{ id: string; storage_path: string }>()
-          for (const r of relRes.results ?? []) {
-            await env.DB.prepare('DELETE FROM provisioning_profiles WHERE release_id = ?').bind(r.id).run()
-            if (r.storage_path?.startsWith('s3://')) await env.BUCKET.delete(r.storage_path.slice(5)).catch(() => {})
-          }
-          await env.DB.prepare('DELETE FROM releases WHERE variant_id = ?').bind(v.id).run()
-        }
-        await env.DB.prepare('DELETE FROM variants WHERE product_id = ?').bind(p.id).run()
-        await env.DB.prepare('DELETE FROM access_token_products WHERE product_id = ?').bind(p.id).run()
-        await env.DB.prepare('DELETE FROM product_webhooks WHERE product_id = ?').bind(p.id).run()
-        await env.DB.prepare('DELETE FROM share_links WHERE product_id = ?').bind(p.id).run()
-        await env.DB.prepare('DELETE FROM products WHERE id = ?').bind(p.id).run()
-        if (p.icon_path?.startsWith('s3://')) await env.BUCKET.delete(p.icon_path.slice(5)).catch(() => {})
+        const relRes = await env.DB.prepare(
+          "SELECT r.storage_path FROM releases r INNER JOIN variants v ON v.id = r.variant_id WHERE v.product_id = ? AND r.storage_path LIKE 's3://%'",
+        )
+          .bind(p.id)
+          .all<{ storage_path: string }>()
+        await env.DB.batch([
+          env.DB.prepare(
+            'DELETE FROM provisioning_profiles WHERE release_id IN (SELECT r.id FROM releases r INNER JOIN variants v ON v.id = r.variant_id WHERE v.product_id = ?)',
+          ).bind(p.id),
+          env.DB.prepare('DELETE FROM device_app_bindings WHERE variant_id IN (SELECT id FROM variants WHERE product_id = ?)').bind(p.id),
+          env.DB.prepare('DELETE FROM ud_id_nonces WHERE variant_id IN (SELECT id FROM variants WHERE product_id = ?)').bind(p.id),
+          env.DB.prepare('DELETE FROM releases WHERE variant_id IN (SELECT id FROM variants WHERE product_id = ?)').bind(p.id),
+          env.DB.prepare('DELETE FROM variants WHERE product_id = ?').bind(p.id),
+          env.DB.prepare('DELETE FROM access_token_products WHERE product_id = ?').bind(p.id),
+          env.DB.prepare('DELETE FROM product_webhooks WHERE product_id = ?').bind(p.id),
+          env.DB.prepare('DELETE FROM share_links WHERE product_id = ?').bind(p.id),
+          env.DB.prepare('DELETE FROM products WHERE id = ?').bind(p.id),
+        ])
+        const r2Keys = (relRes.results ?? [])
+          .map((r) => (r.storage_path?.startsWith('s3://') ? r.storage_path.slice(5) : ''))
+          .filter(Boolean)
+        if (p.icon_path?.startsWith('s3://')) r2Keys.push(p.icon_path.slice(5))
+        await deleteR2Keys(env.BUCKET, r2Keys)
         return okResponse({ deleted: true })
       }
     }
@@ -1057,9 +1228,8 @@ export async function handleStandaloneRoute(req: Request, env: Env, url: URL): P
       let where = ''
       const args: unknown[] = []
       if (!principal.admin) {
-        const ids = Array.from(principal.products)
-        where = `WHERE v.product_id IN (${ids.map(() => '?').join(',')})`
-        args.push(...ids)
+        where = 'WHERE EXISTS (SELECT 1 FROM access_token_products atp WHERE atp.token_id = ? AND atp.product_id = v.product_id)'
+        args.push(principal.tokenID)
       }
       const res = await env.DB.prepare(
         `SELECT v.id, v.platform, v.arch, v.installer_type, v.identifier, v.display_name, v.product_id, p.name AS product_name FROM variants v LEFT JOIN products p ON p.id = v.product_id ${where} ORDER BY v.sort_order ASC, v.created_at ASC`,
@@ -1174,17 +1344,22 @@ export async function handleStandaloneRoute(req: Request, env: Env, url: URL): P
         return okResponse({ variant: formatVariant(updated) })
       }
       // DELETE variant cascade
-      const relRes = await env.DB.prepare('SELECT id, storage_path FROM releases WHERE variant_id = ?')
+      const relRes = await env.DB.prepare(
+        "SELECT storage_path FROM releases WHERE variant_id = ? AND storage_path LIKE 's3://%'",
+      )
         .bind(v.id)
-        .all<{ id: string; storage_path: string }>()
-      for (const r of relRes.results ?? []) {
-        await env.DB.prepare('DELETE FROM provisioning_profiles WHERE release_id = ?').bind(r.id).run()
-        if (r.storage_path?.startsWith('s3://')) await env.BUCKET.delete(r.storage_path.slice(5)).catch(() => {})
-      }
-      await env.DB.prepare('DELETE FROM device_app_bindings WHERE variant_id = ?').bind(v.id).run()
-      await env.DB.prepare('DELETE FROM ud_id_nonces WHERE variant_id = ?').bind(v.id).run()
-      await env.DB.prepare('DELETE FROM releases WHERE variant_id = ?').bind(v.id).run()
-      await env.DB.prepare('DELETE FROM variants WHERE id = ?').bind(v.id).run()
+        .all<{ storage_path: string }>()
+      await env.DB.batch([
+        env.DB.prepare('DELETE FROM provisioning_profiles WHERE release_id IN (SELECT id FROM releases WHERE variant_id = ?)').bind(v.id),
+        env.DB.prepare('DELETE FROM device_app_bindings WHERE variant_id = ?').bind(v.id),
+        env.DB.prepare('DELETE FROM ud_id_nonces WHERE variant_id = ?').bind(v.id),
+        env.DB.prepare('DELETE FROM releases WHERE variant_id = ?').bind(v.id),
+        env.DB.prepare('DELETE FROM variants WHERE id = ?').bind(v.id),
+      ])
+      const r2Keys = (relRes.results ?? [])
+        .map((r) => (r.storage_path?.startsWith('s3://') ? r.storage_path.slice(5) : ''))
+        .filter(Boolean)
+      await deleteR2Keys(env.BUCKET, r2Keys)
       return okResponse({ deleted: true })
     }
 
@@ -1226,9 +1401,11 @@ export async function handleStandaloneRoute(req: Request, env: Env, url: URL): P
         const updated = (await env.DB.prepare('SELECT * FROM releases WHERE id = ? LIMIT 1').bind(r.id).first<ReleaseRow>())!
         return okResponse({ release: { ...formatRelease(updated), variant_id: updated.variant_id } })
       }
-      await env.DB.prepare('DELETE FROM provisioning_profiles WHERE release_id = ?').bind(r.id).run()
-      await env.DB.prepare('DELETE FROM releases WHERE id = ?').bind(r.id).run()
-      if (r.storage_path?.startsWith('s3://')) await env.BUCKET.delete(r.storage_path.slice(5)).catch(() => {})
+      await env.DB.batch([
+        env.DB.prepare('DELETE FROM provisioning_profiles WHERE release_id = ?').bind(r.id),
+        env.DB.prepare('DELETE FROM releases WHERE id = ?').bind(r.id),
+      ])
+      if (r.storage_path?.startsWith('s3://')) await deleteR2Keys(env.BUCKET, [r.storage_path.slice(5)])
       return okResponse({ deleted: true })
     }
 
@@ -1241,8 +1418,68 @@ export async function handleStandaloneRoute(req: Request, env: Env, url: URL): P
       if (!vid || !fileName || size <= 0) {
         return errResponse(400, 'BAD_REQUEST', 'variant_id, file_name and a positive size are required')
       }
-      const v = await env.DB.prepare('SELECT * FROM variants WHERE id = ? LIMIT 1').bind(vid).first<VariantRow>()
-      const p = v ? await env.DB.prepare('SELECT * FROM products WHERE id = ? LIMIT 1').bind(v.product_id).first<ProductRow>() : null
+      const [vRes, polRes, secRes, recRes, settingsRes] = await env.DB.batch([
+        env.DB.prepare(
+          `SELECT v.*,
+                  p.id AS _p_id, p.slug AS _p_slug, p.name AS _p_name, p.description AS _p_description,
+                  p.icon_path AS _p_icon_path, p.icon_variant_id AS _p_icon_variant_id, p.icon_custom AS _p_icon_custom,
+                  p.published AS _p_published, p.legacy_app_id AS _p_legacy_app_id,
+                  p.created_at AS _p_created_at, p.updated_at AS _p_updated_at,
+                  p.retain_releases AS _p_retain_releases, p.access_mode AS _p_access_mode,
+                  p.password_hash AS _p_password_hash, p.access_version AS _p_access_version
+           FROM variants v
+           INNER JOIN products p ON p.id = v.product_id
+           WHERE v.id = ?
+           LIMIT 1`,
+        ).bind(vid),
+        env.DB.prepare('SELECT disabled FROM signing_policies WHERE variant_id = ? LIMIT 1').bind(vid),
+        env.DB.prepare(
+          "SELECT name FROM signing_secrets WHERE scope = 'team' AND name IN ('ios-distribution.pem', 'ios-distribution.p12') LIMIT 1",
+        ),
+        env.DB.prepare('SELECT release_id, source_sha256 FROM upload_receipts WHERE variant_id = ? AND request_key = ? LIMIT 1').bind(
+          vid,
+          typeof body?.request_key === 'string' ? body.request_key.trim() : '',
+        ),
+        env.DB.prepare('SELECT * FROM system_settings WHERE id = ? LIMIT 1').bind('default'),
+      ])
+      type JoinedVP = VariantRow & {
+        _p_id: string
+        _p_slug: string
+        _p_name: string
+        _p_description: string
+        _p_icon_path: string
+        _p_icon_variant_id: string
+        _p_icon_custom: number
+        _p_published: number
+        _p_legacy_app_id: string | null
+        _p_created_at: string
+        _p_updated_at: string
+        _p_retain_releases: number
+        _p_access_mode: string
+        _p_password_hash: string
+        _p_access_version: number
+      }
+      const vpRow = (vRes?.results?.[0] as JoinedVP | undefined) ?? null
+      const v: VariantRow | null = vpRow
+      const p: ProductRow | null = vpRow
+        ? {
+            id: vpRow._p_id,
+            slug: vpRow._p_slug,
+            name: vpRow._p_name,
+            description: vpRow._p_description,
+            icon_path: vpRow._p_icon_path,
+            icon_variant_id: vpRow._p_icon_variant_id,
+            icon_custom: vpRow._p_icon_custom,
+            published: vpRow._p_published,
+            legacy_app_id: vpRow._p_legacy_app_id,
+            created_at: vpRow._p_created_at,
+            updated_at: vpRow._p_updated_at,
+            retain_releases: vpRow._p_retain_releases,
+            access_mode: vpRow._p_access_mode,
+            password_hash: vpRow._p_password_hash,
+            access_version: vpRow._p_access_version,
+          }
+        : null
       if (!v || !p || !canAccessProduct(principal, p.id)) return errResponse(400, 'BAD_REQUEST', 'variant not found')
       const ext = detectExt(fileName)
       if (!(ALLOWED_EXTS[v.platform] || []).includes(ext)) return errResponse(400, 'BAD_REQUEST', 'file extension mismatch')
@@ -1251,15 +1488,15 @@ export async function handleStandaloneRoute(req: Request, env: Env, url: URL): P
       if (sparkleSig === null) {
         return errResponse(400, 'BAD_REQUEST', 'sparkle_ed_signature must be valid base64 for a 64-byte Ed25519 signature')
       }
-      if (await isVariantSigningRequired(env, v)) {
+      const pol = (polRes?.results?.[0] as { disabled: number } | undefined) ?? null
+      const signingRequired = pol ? !pol.disabled : v.platform === 'ios' && Boolean(secRes?.results?.[0])
+      if (signingRequired) {
         return computeRequired('Server-side signing')
       }
       const requestKey = typeof body?.request_key === 'string' ? body.request_key.trim() : ''
       const sourceSHA = typeof body?.source_sha256 === 'string' ? body.source_sha256.trim().toLowerCase() : ''
       if (requestKey) {
-        const rec = await env.DB.prepare('SELECT release_id, source_sha256 FROM upload_receipts WHERE variant_id = ? AND request_key = ? LIMIT 1')
-          .bind(v.id, requestKey)
-          .first<{ release_id: string; source_sha256: string }>()
+        const rec = (recRes?.results?.[0] as { release_id: string; source_sha256: string } | undefined) ?? null
         if (rec) {
           if (sourceSHA && rec.source_sha256 && sourceSHA !== rec.source_sha256.toLowerCase()) {
             return errResponse(409, 'REQUEST_KEY_CONFLICT', 'request_key was already used with a different source_sha256')
@@ -1273,7 +1510,8 @@ export async function handleStandaloneRoute(req: Request, env: Env, url: URL): P
           return okResponse({ replayed: true, result: await buildUploadResultPayload(req, env, p, v, existingRel) })
         }
       }
-      const r2Creds = resolveR2Creds(env, await loadSettings(env))
+      const settings = (settingsRes?.results?.[0] as SystemSettingsRow | undefined) ?? null
+      const r2Creds = resolveR2Creds(env, settings)
       if (!r2Creds) return errResponse(409, 'DIRECT_UPLOAD_UNAVAILABLE', 'configure R2 S3 credentials for direct multipart upload')
 
       const safeName = safeUploadName(fileName, ext)
@@ -1293,14 +1531,7 @@ export async function handleStandaloneRoute(req: Request, env: Env, url: URL): P
       const uploadId = initXML.match(/<UploadId>([^<]+)<\/UploadId>/)?.[1]
       if (!uploadId) return errResponse(502, 'S3', 'R2 did not return an UploadId')
 
-      const parts = []
-      for (let i = 1; i <= partCount; i++) {
-        const partURL = await presignR2Url(r2Creds, 'PUT', objectKey, DIRECT_URL_TTL, {
-          partNumber: String(i),
-          uploadId,
-        })
-        parts.push({ number: i, url: partURL })
-      }
+      const parts = await presignR2MultipartUrls(r2Creds, objectKey, uploadId, partCount, DIRECT_URL_TTL)
       const now = new Date().toISOString()
       await env.DB.prepare(
         'INSERT INTO upload_sessions (id, product_id, variant_id, release_id, file_name, size_bytes, part_size, object_key, multipart_id, s3_endpoint, s3_bucket, smart, update_icon, version, build, channel, min_os, changelog, sparkle_ed_signature, client_ip, user_agent, identifier, request_key, source_sha256, transfer_ms, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)',
@@ -1382,20 +1613,28 @@ export async function handleStandaloneRoute(req: Request, env: Env, url: URL): P
         lan_only: 0,
         created_at: now,
       }
-      await env.DB.prepare(
-        'INSERT INTO releases (id, app_id, variant_id, version, build, changelog, min_os, size_bytes, sha256, storage_path, file_name, file_ext, mime_type, notarized, sparkle_ed_signature, download_count, channel, device_family, lan_only, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, 0, ?)',
-      )
-        .bind(rel.id, '', rel.variant_id, rel.version, rel.build, rel.changelog, rel.min_os, rel.size_bytes, rel.sha256, rel.storage_path, rel.file_name, rel.file_ext, rel.mime_type, rel.sparkle_ed_signature, rel.channel, '', now)
-        .run()
+      const completeStmts: D1PreparedStatement[] = [
+        env.DB.prepare(
+          'INSERT INTO releases (id, app_id, variant_id, version, build, changelog, min_os, size_bytes, sha256, storage_path, file_name, file_ext, mime_type, notarized, sparkle_ed_signature, download_count, channel, device_family, lan_only, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, 0, ?)',
+        ).bind(
+          rel.id, '', rel.variant_id, rel.version, rel.build, rel.changelog, rel.min_os, rel.size_bytes,
+          rel.sha256, rel.storage_path, rel.file_name, rel.file_ext, rel.mime_type,
+          rel.sparkle_ed_signature, rel.channel, '', now,
+        ),
+      ]
       if (s.request_key) {
-        await env.DB.prepare(
-          'INSERT OR IGNORE INTO upload_receipts (variant_id, request_key, source_sha256, fingerprint, release_id, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+        completeStmts.push(
+          env.DB.prepare(
+            'INSERT OR IGNORE INTO upload_receipts (variant_id, request_key, source_sha256, fingerprint, release_id, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+          ).bind(rel.variant_id, String(s.request_key), String(s.source_sha256 || ''), '', rel.id, now),
         )
-          .bind(rel.variant_id, String(s.request_key), String(s.source_sha256 || ''), '', rel.id, now)
-          .run()
       }
-      await env.DB.prepare("UPDATE upload_sessions SET status = 'done', updated_at = ? WHERE id = ?").bind(now, String(s.id)).run()
-      const p = await findProduct(env, String(s.product_id))
+      completeStmts.push(
+        env.DB.prepare("UPDATE upload_sessions SET status = 'done', updated_at = ? WHERE id = ?").bind(now, String(s.id)),
+        env.DB.prepare('SELECT * FROM products WHERE id = ? LIMIT 1').bind(String(s.product_id)),
+      )
+      const completeRes = await env.DB.batch(completeStmts)
+      const p = (completeRes[completeRes.length - 1]?.results?.[0] as ProductRow | undefined) ?? null
       if (p && p.retain_releases > 0) await pruneRetention(env, rel.variant_id, rel.id, p.retain_releases)
       return okResponse(await buildDirectUploadView(req, env, { ...s, status: 'done', updated_at: now }), 202)
     }
@@ -1817,28 +2056,23 @@ export async function handleStandaloneRoute(req: Request, env: Env, url: URL): P
       const name = typeof body?.name === 'string' ? body.name.trim() : ''
       if (!name || Array.from(name).length > 128) return errResponse(400, 'BAD_REQUEST', 'name must be 1 to 128 characters')
       const rawPids = Array.isArray(body?.product_ids) ? (body!.product_ids as string[]) : []
-      const resolved: ProductRow[] = []
-      const seen = new Set<string>()
-      for (const pid of rawPids) {
-        const p = await findProduct(env, String(pid))
-        if (!p) return errResponse(400, 'BAD_REQUEST', `product not found: ${String(pid).trim()}`)
-        if (!seen.has(p.id)) {
-          seen.add(p.id)
-          resolved.push(p)
-        }
+      const resProds = await resolveProductsByKeys(env, rawPids)
+      if ('missing' in resProds) {
+        return errResponse(400, 'BAD_REQUEST', `product not found: ${resProds.missing}`)
       }
+      const resolved = resProds.products
       const secret = `ffp_${randomHex(24)}`
       const id = `tok_${randomHex(8)}`
       const now = new Date().toISOString()
-      await env.DB.prepare('INSERT INTO access_tokens (id, name, token_hash, token_prefix, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)')
-        .bind(id, name, await sha256Hex(secret), secret.slice(0, 12), now, now)
-        .run()
-      for (const p of resolved) {
-        await env.DB.prepare('INSERT OR IGNORE INTO access_token_products (token_id, product_id) VALUES (?, ?)')
-          .bind(id, p.id)
-          .run()
-      }
-      const [item] = await formatTokenItems(env, [{ id, name, token_prefix: secret.slice(0, 12), created_at: now, updated_at: now }])
+      const tokenHash = await sha256Hex(secret)
+      const prefix = secret.slice(0, 12)
+      await env.DB.batch([
+        env.DB.prepare(
+          'INSERT INTO access_tokens (id, name, token_hash, token_prefix, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+        ).bind(id, name, tokenHash, prefix, now, now),
+        ...buildTokenGrantInsertStmts(env, id, resolved),
+      ])
+      const item = formatTokenWithProducts({ id, name, token_prefix: prefix, created_at: now, updated_at: now }, resolved)
       return okResponse({ token: { ...item, token: secret } }, 201)
     }
     if ((m = pathname.match(/^\/admin\/api\/tokens\/([^/]+)$/)) && (method === 'PUT' || method === 'DELETE')) {
@@ -1848,8 +2082,10 @@ export async function handleStandaloneRoute(req: Request, env: Env, url: URL): P
         .first<{ id: string; name: string; token_prefix: string; created_at: string; updated_at: string }>()
       if (!existing) return errResponse(404, 'NOT_FOUND', 'token not found')
       if (method === 'DELETE') {
-        await env.DB.prepare('DELETE FROM access_token_products WHERE token_id = ?').bind(tid).run()
-        await env.DB.prepare('DELETE FROM access_tokens WHERE id = ?').bind(tid).run()
+        await env.DB.batch([
+          env.DB.prepare('DELETE FROM access_token_products WHERE token_id = ?').bind(tid),
+          env.DB.prepare('DELETE FROM access_tokens WHERE id = ?').bind(tid),
+        ])
         return okResponse({ deleted: true })
       }
       const body = await parseJSON(req)
@@ -1859,25 +2095,21 @@ export async function handleStandaloneRoute(req: Request, env: Env, url: URL): P
         name = body.name.trim()
         if (!name || Array.from(name).length > 128) return errResponse(400, 'BAD_REQUEST', 'name must be 1 to 128 characters')
       }
-      if (Array.isArray(body.product_ids)) {
-        const resolved: ProductRow[] = []
-        const seen = new Set<string>()
-        for (const pid of body.product_ids as string[]) {
-          const p = await findProduct(env, String(pid))
-          if (!p) return errResponse(400, 'BAD_REQUEST', `product not found: ${String(pid).trim()}`)
-          if (!seen.has(p.id)) {
-            seen.add(p.id)
-            resolved.push(p)
-          }
-        }
-        await env.DB.prepare('DELETE FROM access_token_products WHERE token_id = ?').bind(tid).run()
-        for (const p of resolved) {
-          await env.DB.prepare('INSERT OR IGNORE INTO access_token_products (token_id, product_id) VALUES (?, ?)')
-            .bind(tid, p.id)
-            .run()
-        }
-      }
       const now = new Date().toISOString()
+      if (Array.isArray(body.product_ids)) {
+        const resProds = await resolveProductsByKeys(env, body.product_ids as string[])
+        if ('missing' in resProds) {
+          return errResponse(400, 'BAD_REQUEST', `product not found: ${resProds.missing}`)
+        }
+        const resolved = resProds.products
+        await env.DB.batch([
+          env.DB.prepare('DELETE FROM access_token_products WHERE token_id = ?').bind(tid),
+          ...buildTokenGrantInsertStmts(env, tid, resolved),
+          env.DB.prepare('UPDATE access_tokens SET name = ?, updated_at = ? WHERE id = ?').bind(name, now, tid),
+        ])
+        const item = formatTokenWithProducts({ ...existing, name, updated_at: now }, resolved)
+        return okResponse({ token: item })
+      }
       await env.DB.prepare('UPDATE access_tokens SET name = ?, updated_at = ? WHERE id = ?').bind(name, now, tid).run()
       const [item] = await formatTokenItems(env, [{ ...existing, name, updated_at: now }])
       return okResponse({ token: item })

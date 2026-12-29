@@ -107,7 +107,15 @@ function renderDingTalkCard(pl: WebhookPayload): Record<string, unknown> {
   }
 }
 
-export async function sendWebhook(ep: WebhookEndpoint, payload: WebhookPayload): Promise<void> {
+const WEBHOOK_TIMEOUT_MS = 10_000
+const WEBHOOK_CONCURRENCY = 10
+const D1_BATCH_CHUNK = 50
+
+export async function sendWebhook(
+  ep: WebhookEndpoint,
+  payload: WebhookPayload,
+  timeoutMs = WEBHOOK_TIMEOUT_MS,
+): Promise<void> {
   let targetUrl = ep.url
   let bodyStr: string
   const headers: Record<string, string> = {
@@ -132,12 +140,20 @@ export async function sendWebhook(ep: WebhookEndpoint, payload: WebhookPayload):
     }
   }
 
-  const resp = await fetch(targetUrl, {
-    method: 'POST',
-    headers,
-    body: bodyStr,
-    redirect: 'manual',
-  })
+  const controller = new AbortController()
+  const timer = timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : undefined
+  let resp: Response
+  try {
+    resp = await fetch(targetUrl, {
+      method: 'POST',
+      headers,
+      body: bodyStr,
+      redirect: 'manual',
+      signal: controller.signal,
+    })
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
   if (resp.status < 200 || resp.status >= 300) {
     throw new Error(`endpoint returned HTTP ${resp.status}`)
   }
@@ -151,95 +167,155 @@ export async function sendWebhook(ep: WebhookEndpoint, payload: WebhookPayload):
 
 const WEBHOOK_QUIET_MS = 2 * 60 * 1000
 
+interface PendingWebhookRow {
+  product_id: string
+  kind: string
+  url: string
+  secret: string
+  notified_at: string
+  product_slug: string
+  product_name: string
+  product_published: number
+  product_access_mode: string
+  variant_platform: string
+  variant_arch: string
+  variant_published: number
+  release_id: string
+  variant_id: string
+  version: string
+  build: number
+  channel: string
+  changelog: string
+  size_bytes: number
+  sha256: string
+  created_at: string
+}
+
+async function runBounded<T>(items: T[], concurrency: number, worker: (item: T) => Promise<void>): Promise<void> {
+  if (items.length === 0) return
+  let nextIdx = 0
+  const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (true) {
+      const idx = nextIdx++
+      if (idx >= items.length) break
+      await worker(items[idx])
+    }
+  })
+  await Promise.all(workers)
+}
+
 export async function deliverPendingWebhooks(
   db: D1Database,
   primaryDomain: string,
   downloadBase: string,
   nowMs = Date.now(),
 ): Promise<{ delivered: number; failed: number }> {
-  const hookRes = await db
-    .prepare('SELECT product_id, kind, url, secret, notified_at FROM product_webhooks')
-    .all<{ product_id: string; kind: string; url: string; secret: string; notified_at: string }>()
-  const hooks = hookRes.results ?? []
+  // Single-query fast idle gate using idx_releases_created_at (returns null when no webhook has new releases).
+  const gate = await db
+    .prepare(
+      "SELECT (SELECT MIN(COALESCE(notified_at, '')) FROM product_webhooks) AS min_notified FROM releases WHERE created_at > (SELECT MIN(COALESCE(notified_at, '')) FROM product_webhooks) LIMIT 1",
+    )
+    .first<{ min_notified: string | null }>()
+  if (!gate || gate.min_notified === null) {
+    return { delivered: 0, failed: 0 }
+  }
+
+  // Active path: start from releases via idx_releases_created_at and CROSS JOIN upward by PK.
+  const candRes = await db
+    .prepare(
+      `SELECT
+        pw.product_id, pw.kind, pw.url, pw.secret, pw.notified_at,
+        p.slug AS product_slug, p.name AS product_name, p.published AS product_published, p.access_mode AS product_access_mode,
+        v.platform AS variant_platform, v.arch AS variant_arch, v.published AS variant_published,
+        r.id AS release_id, r.variant_id, r.version, r.build, r.channel, r.changelog, r.size_bytes, r.sha256, r.created_at
+      FROM releases r
+      CROSS JOIN variants v ON v.id = r.variant_id
+      CROSS JOIN products p ON p.id = v.product_id
+      CROSS JOIN product_webhooks pw ON pw.product_id = p.id
+      WHERE r.created_at > ?
+        AND r.created_at > COALESCE(pw.notified_at, '')
+      ORDER BY pw.product_id ASC, r.created_at ASC`,
+    )
+    .bind(gate.min_notified)
+    .all<PendingWebhookRow>()
+
+  const rows = candRes.results ?? []
+  if (rows.length === 0) return { delivered: 0, failed: 0 }
+
+  const byProduct = new Map<string, PendingWebhookRow[]>()
+  for (const row of rows) {
+    const list = byProduct.get(row.product_id)
+    if (list) list.push(row)
+    else byProduct.set(row.product_id, [row])
+  }
+
+  const cursorUpdates: Array<{ productID: string; cursor: string }> = []
+  const deliveryTasks: Array<{ productID: string; cursor: string; ep: WebhookEndpoint; payload: WebhookPayload }> = []
+
+  for (const [productID, group] of byProduct.entries()) {
+    const newest = group[group.length - 1]
+    const newestMs = Date.parse(newest.created_at)
+    if (!Number.isFinite(newestMs) || nowMs - newestMs < WEBHOOK_QUIET_MS) continue
+
+    const cursor = newest.created_at
+    const isPublic = !newest.product_access_mode || newest.product_access_mode === 'public'
+    const key = newest.product_slug || productID
+    const visible = group.filter((r) => Boolean(r.product_published) && Boolean(r.variant_published))
+    if (visible.length === 0) {
+      cursorUpdates.push({ productID, cursor })
+      continue
+    }
+
+    const payload: WebhookPayload = {
+      event: 'release.published',
+      product: { id: productID, slug: newest.product_slug, name: newest.product_name, url: `${primaryDomain}/products/${key}` },
+      releases: visible.map((r) => {
+        const pageURL = `${primaryDomain}/products/${key}?r=${r.release_id}&variant=${r.variant_id}`
+        return {
+          id: r.release_id,
+          variant_id: r.variant_id,
+          platform: r.variant_platform,
+          arch: r.variant_arch || undefined,
+          version: r.version,
+          build: r.build,
+          channel: r.channel || undefined,
+          changelog: (r.changelog || '').trim(),
+          size_bytes: r.size_bytes,
+          sha256: r.sha256,
+          created_at: r.created_at,
+          page_url: pageURL,
+          download_url: isPublic ? `${downloadBase}/d/${r.release_id}` : pageURL,
+        }
+      }),
+    }
+    deliveryTasks.push({
+      productID,
+      cursor,
+      ep: { kind: newest.kind === 'dingtalk' ? 'dingtalk' : 'json', url: newest.url, secret: newest.secret || '' },
+      payload,
+    })
+  }
+
   let delivered = 0
   let failed = 0
-  for (const h of hooks) {
+  await runBounded(deliveryTasks, WEBHOOK_CONCURRENCY, async (task) => {
     try {
-      const prod = await db
-        .prepare('SELECT id, slug, name, published, access_mode FROM products WHERE id = ?')
-        .bind(h.product_id)
-        .first<{ id: string; slug: string; name: string; published: number; access_mode: string }>()
-      if (!prod) continue
-      const varRes = await db
-        .prepare('SELECT id, platform, arch, published FROM variants WHERE product_id = ?')
-        .bind(prod.id)
-        .all<{ id: string; platform: string; arch: string; published: number }>()
-      const variants = varRes.results ?? []
-      if (variants.length === 0) continue
-      const varMap = new Map(variants.map((v) => [v.id, v]))
-      const placeholders = variants.map(() => '?').join(',')
-      const relRes = await db
-        .prepare(
-          `SELECT id, variant_id, version, build, channel, changelog, size_bytes, sha256, created_at FROM releases WHERE variant_id IN (${placeholders}) AND created_at > ? ORDER BY created_at ASC`,
-        )
-        .bind(...variants.map((v) => v.id), h.notified_at || '')
-        .all<{
-          id: string
-          variant_id: string
-          version: string
-          build: number
-          channel: string
-          changelog: string
-          size_bytes: number
-          sha256: string
-          created_at: string
-        }>()
-      const rels = relRes.results ?? []
-      if (rels.length === 0) continue
-      const newestMs = Date.parse(rels[rels.length - 1].created_at)
-      if (!Number.isFinite(newestMs) || nowMs - newestMs < WEBHOOK_QUIET_MS) continue
-
-      const cursor = rels[rels.length - 1].created_at
-      const isPublic = !prod.access_mode || prod.access_mode === 'public'
-      const key = prod.slug || prod.id
-      const visible = rels.filter((r) => Boolean(prod.published) && Boolean(varMap.get(r.variant_id)?.published))
-      if (visible.length > 0) {
-        const payload: WebhookPayload = {
-          event: 'release.published',
-          product: { id: prod.id, slug: prod.slug, name: prod.name, url: `${primaryDomain}/products/${key}` },
-          releases: visible.map((r) => {
-            const v = varMap.get(r.variant_id)!
-            const pageURL = `${primaryDomain}/products/${key}?r=${r.id}&variant=${r.variant_id}`
-            return {
-              id: r.id,
-              variant_id: r.variant_id,
-              platform: v.platform,
-              arch: v.arch || undefined,
-              version: r.version,
-              build: r.build,
-              channel: r.channel || undefined,
-              changelog: (r.changelog || '').trim(),
-              size_bytes: r.size_bytes,
-              sha256: r.sha256,
-              created_at: r.created_at,
-              page_url: pageURL,
-              download_url: isPublic ? `${downloadBase}/d/${r.id}` : pageURL,
-            }
-          }),
-        }
-        await sendWebhook(
-          { kind: h.kind === 'dingtalk' ? 'dingtalk' : 'json', url: h.url, secret: h.secret || '' },
-          payload,
-        )
-        delivered++
-      }
-      await db
-        .prepare('UPDATE product_webhooks SET notified_at = ? WHERE product_id = ?')
-        .bind(cursor, h.product_id)
-        .run()
+      await sendWebhook(task.ep, task.payload)
+      delivered++
+      cursorUpdates.push({ productID: task.productID, cursor: task.cursor })
     } catch {
       failed++
     }
+  })
+
+  for (let i = 0; i < cursorUpdates.length; i += D1_BATCH_CHUNK) {
+    const chunk = cursorUpdates.slice(i, i + D1_BATCH_CHUNK)
+    await db.batch(
+      chunk.map((u) =>
+        db.prepare('UPDATE product_webhooks SET notified_at = ? WHERE product_id = ?').bind(u.cursor, u.productID),
+      ),
+    )
   }
+
   return { delivered, failed }
 }
