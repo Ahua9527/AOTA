@@ -16,24 +16,38 @@ import (
 	"github.com/Ahua9527/AOTA/internal/lancache"
 )
 
-// RunLANResigns runs on the office cache. Every 30 seconds it takes the
-// server's re-signing jobs for new devices, re-signs the builds it holds and
-// uploads them to S3 (see lan_resign.go).
+// RunLANResigns runs on the office cache. Every 30 seconds it takes a bounded
+// batch of the server's re-signing jobs for new devices, re-signs the builds
+// it holds and uploads them to S3 (see lan_resign.go).
 func RunLANResigns(ctx context.Context, dir, origin string, key []byte) {
-	hc := &http.Client{Timeout: 2 * time.Minute}
+	originTransport := http.DefaultTransport.(*http.Transport).Clone()
+	originTransport.MaxIdleConns = 16
+	originTransport.MaxIdleConnsPerHost = 8
+	originTransport.IdleConnTimeout = 90 * time.Second
+	hc := &http.Client{Timeout: 2 * time.Minute, Transport: originTransport}
+	uploader := &client.Client{UploadHTTP: lancache.NewUploadHTTPClient(16)}
 	for {
 		var claim struct {
 			Jobs []lanResignClaim `json:"jobs"`
 		}
-		if err := lancache.PostJSON(ctx, hc, origin, key, "", "/internal/lan-cache/resign/claim", gin.H{}, &claim); err != nil {
-			log.Printf("[lan-cache] take re-signing jobs: %v", err)
+		claimErr := lancache.PostJSON(ctx, hc, origin, key, "", "/internal/lan-cache/resign/claim", gin.H{}, &claim)
+		if claimErr != nil {
+			log.Printf("[lan-cache] take re-signing jobs: %v", claimErr)
 		}
+		finished := 0
 		for _, job := range claim.Jobs {
-			if err := resignOnCache(ctx, hc, dir, origin, key, job); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			if err := resignOnCache(ctx, hc, uploader, dir, origin, key, job); err != nil {
 				log.Printf("[lan-cache] re-sign %s: %v", job.ReleaseID, err)
 			} else {
+				finished++
 				log.Printf("[lan-cache] re-signed %s", job.ReleaseID)
 			}
+		}
+		if claimErr == nil && len(claim.Jobs) > 0 && finished > 0 && ctx.Err() == nil {
+			continue
 		}
 		select {
 		case <-ctx.Done():
@@ -45,7 +59,10 @@ func RunLANResigns(ctx context.Context, dir, origin string, key []byte) {
 
 // resignOnCache re-signs one build. On failure it tells the server, which
 // then re-signs the build itself when it can.
-func resignOnCache(ctx context.Context, hc *http.Client, dir, origin string, key []byte, job lanResignClaim) error {
+func resignOnCache(ctx context.Context, hc *http.Client, uploader *client.Client, dir, origin string, key []byte, job lanResignClaim) error {
+	if uploader == nil {
+		uploader = &client.Client{UploadHTTP: lancache.NewUploadHTTPClient(16)}
+	}
 	post := func(path string, body, out any) error {
 		return lancache.PostJSON(ctx, hc, origin, key, "", "/internal/lan-cache/resign/"+path, body, out)
 	}
@@ -90,9 +107,32 @@ func resignOnCache(ctx context.Context, hc *http.Client, dir, origin string, key
 		return fail(errors.New("could not store the re-signed build in the office cache"))
 	}
 
-	// A LAN-only build's pending upload switches to the new file below.
-	lancache.PendingMu.Lock()
-	defer lancache.PendingMu.Unlock()
+	return commitResignedBuild(ctx, uploader, dir, job.ReleaseID, sha, size, profile, dst, post, fail)
+}
+
+// commitResignedBuild coordinates per-release locking across start/upload/finish.
+// For public S3 builds (!start.LANOnly), it releases the per-release lock before
+// uploading parts to S3 so .pending operations and other releases never block.
+func commitResignedBuild(
+	ctx context.Context,
+	uploader *client.Client,
+	dir, releaseID, sha string,
+	size int64,
+	profile []byte,
+	dst string,
+	post func(path string, body, out any) error,
+	fail func(error) error,
+) error {
+	lancache.LockRelease(releaseID)
+	locked := true
+	unlock := func() {
+		if locked {
+			locked = false
+			lancache.UnlockRelease(releaseID)
+		}
+	}
+	defer unlock()
+
 	var start struct {
 		LANOnly  bool   `json:"lan_only"`
 		Key      string `json:"key"`
@@ -102,17 +142,19 @@ func resignOnCache(ctx context.Context, hc *http.Client, dir, origin string, key
 			URL string `json:"url"`
 		} `json:"parts"`
 	}
-	if err := post("start", gin.H{"release_id": job.ReleaseID, "size": size}, &start); err != nil {
+	if err := post("start", gin.H{"release_id": releaseID, "size": size}, &start); err != nil {
+		unlock()
 		return fail(err)
 	}
-	finish["sha256"], finish["size"], finish["profile"] = sha, size, profile
+	finish := gin.H{"release_id": releaseID, "sha256": sha, "size": size, "profile": profile}
 	if !start.LANOnly {
+		unlock()
 		finish["key"], finish["upload_id"] = start.Key, start.UploadID
 		f, err := os.Open(dst)
 		if err != nil {
 			return fail(err)
 		}
-		etags, err := (&client.Client{UploadHTTP: &http.Client{}}).UploadParts(ctx, f, size, start.PartSize, len(start.Parts), func(i int) string { return start.Parts[i].URL }, nil)
+		etags, err := uploader.UploadParts(ctx, f, size, start.PartSize, len(start.Parts), func(i int) string { return start.Parts[i].URL }, nil)
 		f.Close()
 		if err != nil {
 			return fail(err)
@@ -123,7 +165,7 @@ func resignOnCache(ctx context.Context, hc *http.Client, dir, origin string, key
 		return err
 	}
 	if start.LANOnly {
-		return lancache.AddPending(dir, lancache.Pending{ReleaseID: job.ReleaseID, SHA256: sha})
+		return lancache.AddPending(dir, lancache.Pending{ReleaseID: releaseID, SHA256: sha})
 	}
 	return nil
 }

@@ -1,3 +1,4 @@
+import { useDeferredValue, useMemo, useState } from 'react'
 import { Command } from 'cmdk'
 import { useTranslation } from 'react-i18next'
 import { Icon } from './Icon'
@@ -5,6 +6,71 @@ import { getLocale, setLocale } from '../i18n'
 import { navigate } from '../lib/router'
 import { useTheme } from '../lib/theme'
 import type { ProductSummary } from '../types'
+
+const MAX_PALETTE_PRODUCTS = 40
+
+interface IndexedProduct {
+  product: ProductSummary
+  nameLower: string
+  slugLower: string
+  haystack: string
+}
+
+function isSubsequence(needle: string, haystack: string): boolean {
+  let j = 0
+  for (let i = 0; i < haystack.length && j < needle.length; i++) {
+    if (haystack.charCodeAt(i) === needle.charCodeAt(j)) j++
+  }
+  return j === needle.length
+}
+
+export function filterPaletteProducts(indexed: IndexedProduct[], rawQuery: string, limit = MAX_PALETTE_PRODUCTS): {
+  items: ProductSummary[]
+  totalMatched: number
+} {
+  const q = rawQuery.trim().toLowerCase()
+  if (!q) {
+    return {
+      items: indexed.slice(0, limit).map((x) => x.product),
+      totalMatched: indexed.length,
+    }
+  }
+  const tokens = q.split(/\s+/).filter(Boolean)
+  const prefix: ProductSummary[] = []
+  const substring: ProductSummary[] = []
+  const fuzzy: ProductSummary[] = []
+  let totalMatched = 0
+
+  for (let i = 0; i < indexed.length; i++) {
+    const item = indexed[i]
+    if (item.nameLower.startsWith(q) || item.slugLower.startsWith(q)) {
+      totalMatched++
+      if (prefix.length < limit) prefix.push(item.product)
+      continue
+    }
+    let allTokensMatch = true
+    for (let k = 0; k < tokens.length; k++) {
+      if (!item.haystack.includes(tokens[k])) {
+        allTokensMatch = false
+        break
+      }
+    }
+    if (allTokensMatch) {
+      totalMatched++
+      if (prefix.length + substring.length < limit) substring.push(item.product)
+      continue
+    }
+    if (tokens.length === 1 && isSubsequence(q, item.haystack)) {
+      totalMatched++
+      if (prefix.length + substring.length + fuzzy.length < limit) fuzzy.push(item.product)
+    }
+  }
+
+  return {
+    items: [...prefix, ...substring, ...fuzzy].slice(0, limit),
+    totalMatched,
+  }
+}
 
 export function CommandPalette({
   open, onClose, products, isAdmin, onCreateProduct, onLogout,
@@ -18,13 +84,40 @@ export function CommandPalette({
 }) {
   const { t, i18n } = useTranslation()
   const { resolved, setMode } = useTheme()
+  const [search, setSearch] = useState('')
+  const deferredSearch = useDeferredValue(search)
   const nextLocale = (i18n.language === 'en' ? 'en' : getLocale()) === 'en' ? 'zh-CN' : 'en'
   const nextTheme = resolved === 'dark' ? 'light' : 'dark'
+
+  const indexedProducts = useMemo<IndexedProduct[]>(
+    () =>
+      products.map((p) => {
+        const nameLower = p.name.toLowerCase()
+        const slugLower = p.slug.toLowerCase()
+        return {
+          product: p,
+          nameLower,
+          slugLower,
+          haystack: `${nameLower} ${slugLower} ${(p.description || '').toLowerCase()}`,
+        }
+      }),
+    [products],
+  )
+
+  const { items: visibleProducts, totalMatched } = useMemo(
+    () => filterPaletteProducts(indexedProducts, deferredSearch, MAX_PALETTE_PRODUCTS),
+    [indexedProducts, deferredSearch],
+  )
 
   const run = (fn: () => void) => {
     onClose()
     fn()
   }
+
+  const productsHeading =
+    totalMatched > visibleProducts.length
+      ? `${t('palette.groupProducts')} (${visibleProducts.length}/${totalMatched})`
+      : t('palette.groupProducts')
 
   return (
     <Command.Dialog
@@ -38,6 +131,8 @@ export function CommandPalette({
         <Icon name="search" size={16} className="palette-search-icon" />
         <Command.Input
           className="palette-input"
+          value={search}
+          onValueChange={setSearch}
           placeholder={t('palette.placeholder')}
           aria-label={t('palette.placeholder')}
         />
@@ -121,9 +216,9 @@ export function CommandPalette({
           </Command.Group>
         ) : null}
 
-        {products.length > 0 ? (
-          <Command.Group heading={t('palette.groupProducts')} className="palette-group">
-            {products.map((p) => (
+        {visibleProducts.length > 0 ? (
+          <Command.Group heading={productsHeading} className="palette-group">
+            {visibleProducts.map((p) => (
               <Command.Item
                 key={p.id}
                 value={`${p.name} ${p.slug} ${p.description || ''}`}
@@ -153,7 +248,7 @@ export function CommandPalette({
           <Command.Item
             value={`${t('palette.switchLang')} language locale english chinese`}
             className="palette-row"
-            onSelect={() => run(() => setLocale(nextLocale))}
+            onSelect={() => run(() => void setLocale(nextLocale))}
           >
             <span className="palette-row-icon"><Icon name="globe" size={16} /></span>
             <span className="palette-row-label">{t('palette.switchLang')}</span>

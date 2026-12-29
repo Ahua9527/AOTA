@@ -7,6 +7,8 @@ import (
 	"log"
 	"net/http"
 	"path"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -28,9 +30,15 @@ import (
 // re-sign it; its job waits for the cache. The queue is kept in memory.
 
 const (
-	lanResignClaimWait  = 3 * time.Minute
-	lanResignFinishWait = 30 * time.Minute
+	lanResignClaimWait         = 3 * time.Minute
+	lanResignFinishWait        = 30 * time.Minute
+	lanResignDefaultClaimBatch = 4
+	lanResignMaxClaimBatch     = 8
 )
+
+// claimOpenSigningSecret is a variable so tests can verify shared team secrets
+// (such as the team iOS .p12) are decrypted only once per claim response.
+var claimOpenSigningSecret = openSigningSecret
 
 type lanResignJob struct {
 	rel     store.Release
@@ -75,6 +83,12 @@ func checkLANResign(db *gorm.DB, cfg *config.Config, id string) {
 	wait := lanResignClaimWait - time.Since(job.queued)
 	if !job.claimed.IsZero() {
 		wait = lanResignFinishWait - time.Since(job.claimed)
+	}
+	if wait <= 0 && job.claimed.IsZero() && hasClaimedLANResignLocked() {
+		// The office cache is alive and actively processing a bounded batch;
+		// keep remaining queued jobs waiting for their turn instead of
+		// triggering a redundant server-side re-sign storm.
+		job.queued, wait = time.Now(), lanResignClaimWait
 	}
 	if wait > 0 || cur.LANOnly {
 		if wait <= 0 {
@@ -134,27 +148,109 @@ type lanResignClaim struct {
 	Signing   lanPublishKit `json:"signing"`
 }
 
-// LANResignClaim gives the cache the queued jobs with their signing materials.
-func LANResignClaim(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		lanResign.Lock()
-		var rels []store.Release
-		for _, job := range lanResign.jobs {
-			if job.claimed.IsZero() {
-				job.claimed = time.Now()
-				rels = append(rels, job.rel)
+func hasClaimedLANResignLocked() bool {
+	for _, job := range lanResign.jobs {
+		if !job.claimed.IsZero() {
+			return true
+		}
+	}
+	return false
+}
+
+type claimSecretKey struct {
+	scope string
+	name  string
+}
+
+func decryptClaimSigningFiles(key []byte, secrets []store.SigningSecret, cache map[claimSecretKey][]byte) (map[string][]byte, error) {
+	files := make(map[string][]byte, len(secrets))
+	for _, s := range secrets {
+		name := s.Name
+		if s.Scope == teamSigningScope {
+			if name = teamSecretLayout["ios"][s.Name]; name == "" {
+				continue
 			}
 		}
+		ck := claimSecretKey{scope: s.Scope, name: s.Name}
+		data, ok := cache[ck]
+		if !ok {
+			var err error
+			data, err = claimOpenSigningSecret(key, s)
+			if err != nil {
+				return nil, err
+			}
+			cache[ck] = data
+		}
+		files[name] = data
+	}
+	return files, nil
+}
+
+// LANResignClaim gives the cache a bounded batch of queued jobs with their
+// signing materials, decrypting shared team secrets once per claim response.
+func LANResignClaim(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		limit := lanResignDefaultClaimBatch
+		if raw := strings.TrimSpace(c.Query("limit")); raw != "" {
+			n, err := strconv.Atoi(raw)
+			if err != nil || n < 1 {
+				errJSON(c, http.StatusBadRequest, "BAD_REQUEST", "limit must be a positive integer")
+				return
+			}
+			if n > lanResignMaxClaimBatch {
+				n = lanResignMaxClaimBatch
+			}
+			limit = n
+		}
+		lanResign.Lock()
+		var unclaimed []*lanResignJob
+		for _, job := range lanResign.jobs {
+			if job.claimed.IsZero() {
+				unclaimed = append(unclaimed, job)
+			}
+		}
+		sort.Slice(unclaimed, func(i, j int) bool {
+			if !unclaimed[i].queued.Equal(unclaimed[j].queued) {
+				return unclaimed[i].queued.Before(unclaimed[j].queued)
+			}
+			return unclaimed[i].rel.ID < unclaimed[j].rel.ID
+		})
+		now := time.Now()
+		n := min(limit, len(unclaimed))
+		rels := make([]store.Release, 0, n)
+		for i := range n {
+			unclaimed[i].claimed = now
+			rels = append(rels, unclaimed[i].rel)
+		}
+		// Refresh queued timestamps on remaining unclaimed jobs so they do not
+		// expire while the cache processes this bounded batch.
+		for i := n; i < len(unclaimed); i++ {
+			unclaimed[i].queued = now
+		}
 		lanResign.Unlock()
+
 		out := make([]lanResignClaim, 0, len(rels))
+		if len(rels) == 0 {
+			okJSON(c, http.StatusOK, gin.H{"jobs": out})
+			return
+		}
+		decrypted := make(map[claimSecretKey][]byte)
+		sources := make(map[string]*signingSource)
 		for _, rel := range rels {
-			src, err := findSigningSource(db, cfg.Server.SigningDir, rel.VariantID, "ios")
+			src, cached := sources[rel.VariantID]
+			var err error
+			if !cached {
+				src, err = findSigningSource(db, cfg.Server.SigningDir, rel.VariantID, "ios")
+				if err == nil {
+					sources[rel.VariantID] = src
+				}
+			}
 			var files map[string][]byte
 			if err == nil && (src == nil || !src.fromDB) {
 				err = errors.New("the variant no longer has an iOS signing policy")
 			}
 			if err == nil {
-				files, err = signingMaterialFiles(cfg.Server.SecretKey, "ios", src.secrets)
+				files, err = decryptClaimSigningFiles(cfg.Server.SecretKey, src.secrets, decrypted)
 			}
 			if err != nil {
 				finishLANResign(db, cfg, rel, err)

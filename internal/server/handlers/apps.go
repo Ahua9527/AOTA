@@ -58,55 +58,111 @@ func LegacyAppRedirect(db *gorm.DB) gin.HandlerFunc {
 	}
 }
 
+type cachedAppDetail struct {
+	defaultBody []byte
+	appRaw      json.RawMessage
+	itemsRaw    json.RawMessage
+	relIDs      map[string]struct{}
+}
+
+type appDetailLoad struct {
+	status  int
+	errCode string
+	errMsg  string
+	data    cachedAppDetail
+}
+
 func AppDetailJSON(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		var app store.App
-		if db.Where("id = ?", c.Param("appID")).First(&app).Error != nil || !app.Published {
-			errJSON(c, http.StatusNotFound, "NOT_FOUND", "app not found")
-			return
-		}
-		if legacyAppLocked(db, app.ID) {
-			errJSON(c, http.StatusForbidden, "ACCESS_REQUIRED", "this app's install page requires a password or a share link; use /api/products")
-			return
-		}
-		var rels []store.Release
-		_ = db.Where("app_id = ?", app.ID).Order("build desc, created_at desc").Limit(10).Find(&rels).Error
+		appID := c.Param("appID")
 		selID := c.Query("r")
-		var selected *store.Release
-		for i := range rels {
-			if selID != "" && rels[i].ID == selID {
-				selected = &rels[i]
-				break
-			}
-		}
-		if selected == nil && len(rels) > 0 {
-			selected = &rels[0]
-		}
 		domains := resolvePublicDomains(c, db, cfg)
-		iconURL := ""
-		if app.IconPath != "" {
-			iconURL = domains.Primary + "/icon/" + app.ID
-		}
-		urls := gin.H{}
-		if selected != nil {
-			urls = legacyReleaseURLs(app.ID, selected.ID, domains)
-		}
-		profileMap := loadProfilesForReleases(db, app.Platform == "ios", rels)
-		items := make([]gin.H, 0, len(rels))
-		for _, r := range rels {
-			it := gin.H{
-				"id": r.ID, "version": r.Version, "build": r.Build, "created_at": r.CreatedAt,
-				"download_count": r.DownloadCount, "channel": r.Channel, "min_os": r.MinOS, "changelog": r.Changelog,
-				"urls": legacyReleaseURLs(app.ID, r.ID, domains),
+		cacheKey := "app:" + appID + "\x00" + domains.Primary + "\x00" + domains.DownloadBase
+
+		writeAppDetail := func(ca cachedAppDetail) {
+			if selID != "" {
+				if _, ok := ca.relIDs[selID]; ok {
+					okJSON(c, http.StatusOK, gin.H{
+						"app":      ca.appRaw,
+						"releases": ca.itemsRaw,
+						"urls":     legacyReleaseURLs(appID, selID, domains),
+					})
+					return
+				}
 			}
-			if p, ok := profileMap[r.ID]; ok {
-				it["provisioning_profile"] = formatProvisioningProfile(p)
-			}
-			items = append(items, it)
+			c.Data(http.StatusOK, "application/json; charset=utf-8", ca.defaultBody)
 		}
-		appH := legacyAppPayload(app, iconURL)
-		appH["icon_url"] = iconURL
-		okJSON(c, http.StatusOK, gin.H{"app": appH, "releases": items, "urls": urls})
+
+		ca, gen, ok := cacheGet[cachedAppDetail](db, cacheKey)
+		if ok {
+			writeAppDetail(ca)
+			return
+		}
+
+		res, _ := cacheDo(db, cacheKey, gen, func() (appDetailLoad, error) {
+			if cached, _, hit := cacheGet[cachedAppDetail](db, cacheKey); hit {
+				return appDetailLoad{status: http.StatusOK, data: cached}, nil
+			}
+			var app store.App
+			if db.Where("id = ?", appID).Take(&app).Error != nil || !app.Published {
+				return appDetailLoad{status: http.StatusNotFound, errCode: "NOT_FOUND", errMsg: "app not found"}, nil
+			}
+			if legacyAppLocked(db, app.ID) {
+				return appDetailLoad{status: http.StatusForbidden, errCode: "ACCESS_REQUIRED", errMsg: "this app's install page requires a password or a share link; use /api/products"}, nil
+			}
+			var rels []store.Release
+			_ = db.Where("app_id = ?", app.ID).Order("build desc, created_at desc").Limit(10).Find(&rels).Error
+			iconURL := ""
+			if app.IconPath != "" {
+				iconURL = domains.Primary + "/icon/" + app.ID
+			}
+			urls := gin.H{}
+			if len(rels) > 0 {
+				urls = legacyReleaseURLs(app.ID, rels[0].ID, domains)
+			}
+			profileMap := loadProfilesForReleases(db, app.Platform == "ios", rels)
+			items := make([]gin.H, 0, len(rels))
+			relIDs := make(map[string]struct{}, len(rels))
+			for _, r := range rels {
+				relIDs[r.ID] = struct{}{}
+				it := gin.H{
+					"id": r.ID, "version": r.Version, "build": r.Build, "created_at": r.CreatedAt,
+					"download_count": r.DownloadCount, "channel": r.Channel, "min_os": r.MinOS, "changelog": r.Changelog,
+					"urls": legacyReleaseURLs(app.ID, r.ID, domains),
+				}
+				if p, ok := profileMap[r.ID]; ok {
+					it["provisioning_profile"] = formatProvisioningProfile(p)
+				}
+				items = append(items, it)
+			}
+			appH := legacyAppPayload(app, iconURL)
+			appH["icon_url"] = iconURL
+			appRaw, err := json.Marshal(appH)
+			if err != nil {
+				return appDetailLoad{status: http.StatusInternalServerError, errCode: "ENCODE", errMsg: err.Error()}, nil
+			}
+			itemsRaw, err := json.Marshal(items)
+			if err != nil {
+				return appDetailLoad{status: http.StatusInternalServerError, errCode: "ENCODE", errMsg: err.Error()}, nil
+			}
+			defaultBody, err := json.Marshal(gin.H{"ok": true, "data": gin.H{"app": json.RawMessage(appRaw), "releases": json.RawMessage(itemsRaw), "urls": urls}})
+			if err != nil {
+				return appDetailLoad{status: http.StatusInternalServerError, errCode: "ENCODE", errMsg: err.Error()}, nil
+			}
+			built := cachedAppDetail{
+				defaultBody: defaultBody,
+				appRaw:      appRaw,
+				itemsRaw:    itemsRaw,
+				relIDs:      relIDs,
+			}
+			cachePut(db, cacheKey, gen, built)
+			return appDetailLoad{status: http.StatusOK, data: built}, nil
+		})
+		if res.status != http.StatusOK {
+			errJSON(c, res.status, res.errCode, res.errMsg)
+			return
+		}
+		writeAppDetail(res.data)
 	}
 }
 

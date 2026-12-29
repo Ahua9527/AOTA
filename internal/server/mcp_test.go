@@ -1,7 +1,10 @@
 package server_test
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -9,15 +12,22 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 
 	"github.com/Ahua9527/AOTA/internal/config"
+	"github.com/Ahua9527/AOTA/internal/issuereport"
 	"github.com/Ahua9527/AOTA/internal/server"
+	"github.com/Ahua9527/AOTA/internal/server/handlers"
+	"github.com/Ahua9527/AOTA/internal/server/middleware"
 	"github.com/Ahua9527/AOTA/internal/store"
 )
 
@@ -400,5 +410,554 @@ func TestMCPWebhookTools(t *testing.T) {
 	callOK(personalSess, "aota_delete_product_webhook", map[string]any{"product": "mine", "confirm": mine.ID}, &view)
 	if view.Configured {
 		t.Fatalf("expected product webhook removed, got %+v", view)
+	}
+}
+
+func TestMCPPersonalTokenConcurrentMultiTenantIsolation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "mt.db")), &gorm.Config{Logger: logger.Discard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Serialize SQLite writes smoothly across 32 concurrent goroutines.
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { sqlDB.Close() })
+	if err := store.AutoMigrate(db); err != nil {
+		t.Fatal(err)
+	}
+
+	prodA := store.Product{ID: "prd_tenant_a", Slug: "tenant-a", Name: "Tenant A App", Published: true}
+	prodB := store.Product{ID: "prd_tenant_b", Slug: "tenant-b", Name: "Tenant B App", Published: true}
+	_ = db.Create(&prodA).Error
+	_ = db.Create(&prodB).Error
+	now := time.Now().UTC()
+	_ = db.Create(&store.DetectedIssue{
+		ID: "iss_tenant_a", Fingerprint: "fp_a", Source: "upload", Operation: issuereport.OperationUpload,
+		Category: "upload_error", Severity: "high", ErrorMessage: "tenant A error", Summary: "tenant A error",
+		SuggestedTitle: "[upload] tenant A error", ProductID: prodA.ID, Status: issuereport.StatusOpen,
+		FirstSeenAt: now, LastSeenAt: now,
+	}).Error
+	_ = db.Create(&store.DetectedIssue{
+		ID: "iss_tenant_b", Fingerprint: "fp_b", Source: "upload", Operation: issuereport.OperationUpload,
+		Category: "upload_error", Severity: "high", ErrorMessage: "tenant B error", Summary: "tenant B error",
+		SuggestedTitle: "[upload] tenant B error", ProductID: prodB.ID, Status: issuereport.StatusOpen,
+		FirstSeenAt: now, LastSeenAt: now,
+	}).Error
+
+	tokA := "ffp_tenant_a_secret_000001"
+	tokB := "ffp_tenant_b_secret_000002"
+	_ = db.Create(&store.AccessToken{ID: "tok_a", Name: "Tenant A", TokenHash: middleware.HashToken(tokA), TokenPrefix: "ffp_tena"}).Error
+	_ = db.Create(&store.AccessToken{ID: "tok_b", Name: "Tenant B", TokenHash: middleware.HashToken(tokB), TokenPrefix: "ffp_tenb"}).Error
+	_ = db.Create(&store.AccessTokenProduct{TokenID: "tok_a", ProductID: prodA.ID}).Error
+	_ = db.Create(&store.AccessTokenProduct{TokenID: "tok_b", ProductID: prodB.ID}).Error
+
+	cfg := config.Default()
+	cfg.Auth.AdminTokens = []string{"test-admin"}
+	cfg.Server.MCPEnabled = true
+	cfg.Server.PrimaryDomain = "http://localhost:8000"
+
+	router := gin.New()
+	server.RegisterRoutes(router, db, cfg)
+
+	callMCPHTTP := func(token, body string) (int, struct {
+		Result *struct {
+			IsError           bool            `json:"isError"`
+			StructuredContent json.RawMessage `json:"structuredContent"`
+		} `json:"result"`
+	}) {
+		req := httptest.NewRequest(http.MethodPost, "http://localhost:8000/mcp", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		var env struct {
+			Result *struct {
+				IsError           bool            `json:"isError"`
+				StructuredContent json.RawMessage `json:"structuredContent"`
+			} `json:"result"`
+		}
+		_ = json.Unmarshal(w.Body.Bytes(), &env)
+		return w.Code, env
+	}
+
+	const workers = 32
+	const iters = 6
+	errCh := make(chan error, workers*iters*5)
+	var wg sync.WaitGroup
+
+	for wIdx := 0; wIdx < workers; wIdx++ {
+		wg.Add(1)
+		isA := wIdx%2 == 0
+		go func(idx int, tenantA bool) {
+			defer wg.Done()
+			tok, ownSlug, ownID, otherSlug, otherID, ownIssueID, otherIssueID := tokA, "tenant-a", prodA.ID, "tenant-b", prodB.ID, "iss_tenant_a", "iss_tenant_b"
+			if !tenantA {
+				tok, ownSlug, ownID, otherSlug, otherID, ownIssueID, otherIssueID = tokB, "tenant-b", prodB.ID, "tenant-a", prodA.ID, "iss_tenant_b", "iss_tenant_a"
+			}
+			for it := 0; it < iters; it++ {
+				// 1. aota_list_products must ONLY contain caller's own products (never the other tenant's).
+				code, listResp := callMCPHTTP(tok, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"aota_list_products","arguments":{}}}`)
+				if code != http.StatusOK || listResp.Result == nil || listResp.Result.IsError {
+					errCh <- fmt.Errorf("worker %d list failed: code=%d resp=%+v", idx, code, listResp)
+					return
+				}
+				var listOut struct {
+					Items []struct {
+						ID string `json:"id"`
+					} `json:"items"`
+				}
+				_ = json.Unmarshal(listResp.Result.StructuredContent, &listOut)
+				sawOwn := false
+				for _, item := range listOut.Items {
+					if item.ID == otherID {
+						errCh <- fmt.Errorf("CROSS-TENANT LEAK: worker %d (%s) saw other product %s", idx, ownID, otherID)
+						return
+					}
+					if item.ID == ownID {
+						sawOwn = true
+					}
+				}
+				if !sawOwn {
+					errCh <- fmt.Errorf("worker %d missing own product %s in %+v", idx, ownID, listOut.Items)
+					return
+				}
+
+				// 2. aota_inspect_product on own product succeeds and sees only own issue.
+				code, ownInspect := callMCPHTTP(tok, fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"aota_inspect_product","arguments":{"product":%q}}}`, ownSlug))
+				if code != http.StatusOK || ownInspect.Result == nil || ownInspect.Result.IsError {
+					errCh <- fmt.Errorf("worker %d inspect own failed: code=%d resp=%+v", idx, code, ownInspect)
+					return
+				}
+				if strings.Contains(string(ownInspect.Result.StructuredContent), otherIssueID) || !strings.Contains(string(ownInspect.Result.StructuredContent), ownIssueID) {
+					errCh <- fmt.Errorf("worker %d inspect issues mismatch: %s", idx, string(ownInspect.Result.StructuredContent))
+					return
+				}
+
+				// 3. aota_inspect_product on OTHER tenant's product MUST fail!
+				code, otherInspect := callMCPHTTP(tok, fmt.Sprintf(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"aota_inspect_product","arguments":{"product":%q}}}`, otherSlug))
+				if code != http.StatusOK || otherInspect.Result == nil || !otherInspect.Result.IsError {
+					errCh <- fmt.Errorf("CROSS-TENANT LEAK: worker %d inspected %s without error", idx, otherSlug)
+					return
+				}
+
+				// 4. aota_list_detected_issues must ONLY return caller's issues.
+				code, issResp := callMCPHTTP(tok, `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"aota_list_detected_issues","arguments":{}}}`)
+				if code != http.StatusOK || issResp.Result == nil || issResp.Result.IsError {
+					errCh <- fmt.Errorf("worker %d list issues failed: code=%d", idx, code)
+					return
+				}
+				if strings.Contains(string(issResp.Result.StructuredContent), otherIssueID) {
+					errCh <- fmt.Errorf("CROSS-TENANT ISSUE LEAK: worker %d saw %s", idx, otherIssueID)
+					return
+				}
+			}
+		}(wIdx, isA)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	// Verify aota_create_product via shared memberSrv grants only the creating token, never leaking to the other token.
+	code, createResp := callMCPHTTP(tokA, `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"aota_create_product","arguments":{"name":"Tenant A Private","slug":"tenant-a-private"}}}`)
+	if code != http.StatusOK || createResp.Result == nil || createResp.Result.IsError {
+		t.Fatalf("create product for tenant A failed: code=%d resp=%+v", code, createResp)
+	}
+	code, bInspect := callMCPHTTP(tokB, `{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"aota_inspect_product","arguments":{"product":"tenant-a-private"}}}`)
+	if code != http.StatusOK || bInspect.Result == nil || !bInspect.Result.IsError {
+		t.Fatalf("tenant B must not see product created by tenant A: code=%d resp=%+v", code, bInspect)
+	}
+
+	// Verify strict fail-closed behavior when invoking shared memberSrv directly without principal in context.
+	sharedSrv := handlers.NewMCPServer(db, cfg, nil)
+	cTrans, sTrans := mcp.NewInMemoryTransports()
+	if _, err := sharedSrv.Connect(t.Context(), sTrans, nil); err != nil {
+		t.Fatal(err)
+	}
+	directClient := mcp.NewClient(&mcp.Implementation{Name: "fail-closed-test", Version: "1"}, nil)
+	directSess, err := directClient.Connect(t.Context(), cTrans, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer directSess.Close()
+	for _, toolCall := range []struct {
+		name string
+		args map[string]any
+	}{
+		{"aota_list_products", nil},
+		{"aota_inspect_product", map[string]any{"product": "tenant-a"}},
+		{"aota_list_detected_issues", nil},
+	} {
+		res, err := directSess.CallTool(t.Context(), &mcp.CallToolParams{Name: toolCall.name, Arguments: toolCall.args})
+		if err == nil && !res.IsError {
+			t.Fatalf("shared memberSrv %s without ctx principal MUST fail closed, got %+v", toolCall.name, res.StructuredContent)
+		}
+	}
+
+	// Verify backward compatibility: NewMCPServer with a non-nil personal principal works without ctx principal.
+	directPrincipal := &middleware.Principal{TokenID: "tok_a", Name: "Tenant A", Products: map[string]bool{prodA.ID: true}}
+	fixedSrv := handlers.NewMCPServer(db, cfg, directPrincipal)
+	fcTrans, fsTrans := mcp.NewInMemoryTransports()
+	if _, err := fixedSrv.Connect(t.Context(), fsTrans, nil); err != nil {
+		t.Fatal(err)
+	}
+	fixedClient := mcp.NewClient(&mcp.Implementation{Name: "compat-test", Version: "1"}, nil)
+	fixedSess, err := fixedClient.Connect(t.Context(), fcTrans, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fixedSess.Close()
+	res, err := fixedSess.CallTool(t.Context(), &mcp.CallToolParams{Name: "aota_inspect_product", Arguments: map[string]any{"product": "tenant-a"}})
+	if err != nil || res.IsError {
+		t.Fatalf("fixed principal backward compat failed: err=%v res=%+v", err, res)
+	}
+	deniedRes, err := fixedSess.CallTool(t.Context(), &mcp.CallToolParams{Name: "aota_inspect_product", Arguments: map[string]any{"product": "tenant-b"}})
+	if err == nil && !deniedRes.IsError {
+		t.Fatalf("fixed principal should not access tenant-b: %+v", deniedRes)
+	}
+}
+
+type sqlCountingLogger struct {
+	queries atomic.Int64
+	maxArgs atomic.Int64
+	delay   time.Duration
+}
+
+func (l *sqlCountingLogger) LogMode(logger.LogLevel) logger.Interface { return l }
+func (l *sqlCountingLogger) Info(context.Context, string, ...any)     {}
+func (l *sqlCountingLogger) Warn(context.Context, string, ...any)     {}
+func (l *sqlCountingLogger) Error(context.Context, string, ...any)    {}
+func (l *sqlCountingLogger) Trace(_ context.Context, _ time.Time, fc func() (string, int64), _ error) {
+	l.queries.Add(1)
+	if sqlStr, _ := fc(); sqlStr != "" {
+		if idx := strings.Index(sqlStr, "IN ("); idx >= 0 {
+			if end := strings.IndexByte(sqlStr[idx:], ')'); end > 0 {
+				cnt := int64(strings.Count(sqlStr[idx:idx+end], ",") + 1)
+				for {
+					cur := l.maxArgs.Load()
+					if cnt <= cur || l.maxArgs.CompareAndSwap(cur, cnt) {
+						break
+					}
+				}
+			}
+		}
+	}
+	if l.delay > 0 {
+		time.Sleep(l.delay)
+	}
+}
+
+func seedHugeAccountDB(tb testing.TB, lg logger.Interface, cacheTTL time.Duration) (*gorm.DB, *config.Config, *gin.Engine) {
+	tb.Helper()
+	db, err := gorm.Open(sqlite.Open(filepath.Join(tb.TempDir(), "huge.db")), &gorm.Config{Logger: lg})
+	if err != nil {
+		tb.Fatal(err)
+	}
+	sqlDB, _ := db.DB()
+	tb.Cleanup(func() { sqlDB.Close() })
+	if err := store.AutoMigrate(db); err != nil {
+		tb.Fatal(err)
+	}
+	handlers.ConfigureDBReadCache(db, cacheTTL)
+
+	cfg := config.Default()
+	cfg.Auth.AdminTokens = []string{"admin-tok"}
+	cfg.Server.MCPEnabled = true
+	cfg.Server.PrimaryDomain = "http://localhost:8000"
+
+	prod := store.Product{ID: "prd_huge", Slug: "huge-app", Name: "Huge App", Published: true}
+	_ = db.Create(&prod).Error
+	now := time.Now().UTC()
+	for i := 0; i < 4; i++ {
+		v := store.Variant{ID: fmt.Sprintf("var_h%d", i), ProductID: prod.ID, Platform: []string{"ios", "android", "macos", "windows"}[i], Published: true, SortOrder: i}
+		_ = db.Create(&v).Error
+		rels := make([]store.Release, 100)
+		pps := make([]store.ProvisioningProfile, 0, 100)
+		for j := 0; j < 100; j++ {
+			rid := fmt.Sprintf("rel_h%d_%03d", i, j)
+			rels[j] = store.Release{ID: rid, VariantID: v.ID, Version: fmt.Sprintf("1.%d.%d", i, j), Build: int64(j + 1), CreatedAt: now.Add(-time.Duration(j) * time.Minute)}
+			pps = append(pps, store.ProvisioningProfile{
+				ID: fmt.Sprintf("pp_h%d_%03d", i, j), ReleaseID: rid, BundleID: "com.huge.app", ProfileType: "ad-hoc",
+				ProvisionedDevices: `["00008030-0011223344556677","00008030-1122334455667788"]`,
+				Certificates:       `[{"name":"Apple Distribution","serial":"1234"}]`,
+				Entitlements:       `{"application-identifier":"TEAM.com.huge.app"}`,
+			})
+		}
+		_ = db.CreateInBatches(rels, 100).Error
+		_ = db.CreateInBatches(pps, 100).Error
+	}
+	sessions := make([]store.UploadSession, 200)
+	issues := make([]store.DetectedIssue, 200)
+	for i := 0; i < 200; i++ {
+		sid := fmt.Sprintf("upl_fail_%03d", i)
+		ts := now.Add(-time.Duration(i) * time.Minute)
+		sessions[i] = store.UploadSession{
+			ID: sid, ProductID: prod.ID, VariantID: "var_h0", FileName: "App.ipa",
+			Status: "failed", ErrorStatus: 422, ErrorCode: "SIGNING_FAILED",
+			ErrorMessage: fmt.Sprintf("signing failed #%d", i), CreatedAt: ts, UpdatedAt: ts,
+		}
+		issues[i] = store.DetectedIssue{
+			ID: fmt.Sprintf("iss_huge_%03d", i), Fingerprint: fmt.Sprintf("fp_%03d", i),
+			Source: "upload", Operation: issuereport.OperationUpload, Category: "signing_error", Severity: "high",
+			ErrorCode: "SIGNING_FAILED", ErrorMessage: fmt.Sprintf("signing failed #%d", i),
+			Summary: fmt.Sprintf("signing failed #%d", i), SuggestedTitle: fmt.Sprintf("[upload] SIGNING_FAILED: signing failed #%d", i),
+			Labels: "bug,auto-detected,area/upload,area/signing", ProductID: prod.ID, VariantID: "var_h0",
+			ContextJSON: fmt.Sprintf(`{"file_ext":".ipa","smart_upload":"false","upload_session_id":"%s"}`, sid),
+			Occurrences: 1, Status: issuereport.StatusOpen, FirstSeenAt: ts, LastSeenAt: ts,
+		}
+	}
+	_ = db.CreateInBatches(sessions, 100).Error
+	_ = db.CreateInBatches(issues, 100).Error
+
+	g := gin.New()
+	server.RegisterRoutes(g, db, cfg)
+	return db, cfg, g
+}
+
+func TestHugeAccountSQLBudgetAndD1SafeParams(t *testing.T) {
+	gin.SetMode(gin.ReleaseMode)
+	for _, cacheTTL := range []time.Duration{30 * time.Second, 0} {
+		cl := &sqlCountingLogger{}
+		_, _, g := seedHugeAccountDB(t, cl, cacheTTL)
+
+		// Warm up sync cache once.
+		w0 := httptest.NewRecorder()
+		req0 := httptest.NewRequest(http.MethodGet, "/admin/api/detected-issues", nil)
+		req0.Header.Set("X-Auth-Token", "admin-tok")
+		g.ServeHTTP(w0, req0)
+		if w0.Code != http.StatusOK {
+			t.Fatalf("warmup detected-issues: %d", w0.Code)
+		}
+		mcpBody := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"aota_inspect_product","arguments":{"product":"huge-app"}}}`
+		mw0 := httptest.NewRecorder()
+		mreq0 := httptest.NewRequest(http.MethodPost, "http://localhost:8000/mcp", strings.NewReader(mcpBody))
+		mreq0.Header.Set("Authorization", "Bearer admin-tok")
+		mreq0.Header.Set("Content-Type", "application/json")
+		mreq0.Header.Set("Accept", "application/json, text/event-stream")
+		g.ServeHTTP(mw0, mreq0)
+		if mw0.Code != http.StatusOK {
+			t.Fatalf("warmup inspect: %d", mw0.Code)
+		}
+
+		// Measure steady-state queries with rtt=0 (fast unit test).
+		cl.queries.Store(0)
+		cl.maxArgs.Store(0)
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/admin/api/detected-issues", nil)
+		req.Header.Set("X-Auth-Token", "admin-tok")
+		g.ServeHTTP(w, req)
+		qIssues := cl.queries.Load()
+		if w.Code != http.StatusOK || qIssues > 3 {
+			t.Fatalf("cacheTTL=%v AdminListDetectedIssues: status=%d queries=%d want <= 3", cacheTTL, w.Code, qIssues)
+		}
+
+		cl.queries.Store(0)
+		cl.maxArgs.Store(0)
+		mw := httptest.NewRecorder()
+		mreq := httptest.NewRequest(http.MethodPost, "http://localhost:8000/mcp", strings.NewReader(mcpBody))
+		mreq.Header.Set("Authorization", "Bearer admin-tok")
+		mreq.Header.Set("Content-Type", "application/json")
+		mreq.Header.Set("Accept", "application/json, text/event-stream")
+		g.ServeHTTP(mw, mreq)
+		qInspect := cl.queries.Load()
+		maxIN := cl.maxArgs.Load()
+		if mw.Code != http.StatusOK || qInspect > 6 {
+			t.Fatalf("cacheTTL=%v aota_inspect_product: status=%d queries=%d want <= 6", cacheTTL, mw.Code, qInspect)
+		}
+		if maxIN > 10 {
+			t.Fatalf("cacheTTL=%v aota_inspect_product max IN params = %d (must not query 400 provisioning_profiles)", cacheTTL, maxIN)
+		}
+		t.Logf("AFTER Huge (cacheTTL=%v): AdminListDetectedIssues queries=%d | aota_inspect_product queries=%d maxINParams=%d",
+			cacheTTL, qIssues, qInspect, maxIN)
+	}
+}
+
+func BenchmarkMCPPersonalToken(b *testing.B) {
+	gin.SetMode(gin.ReleaseMode)
+	db, err := gorm.Open(sqlite.Open(filepath.Join(b.TempDir(), "mcp_bench.db")), &gorm.Config{Logger: logger.Discard})
+	if err != nil {
+		b.Fatal(err)
+	}
+	sqlDB, _ := db.DB()
+	b.Cleanup(func() { sqlDB.Close() })
+	_ = store.AutoMigrate(db)
+
+	cfg := config.Default()
+	cfg.Auth.AdminTokens = []string{"admin-tok"}
+	cfg.Server.MCPEnabled = true
+	cfg.Server.PrimaryDomain = "http://localhost:8000"
+
+	prodA := store.Product{ID: "prd_a", Slug: "app-a", Name: "App A", Published: true}
+	prodB := store.Product{ID: "prd_b", Slug: "app-b", Name: "App B", Published: true}
+	_ = db.Create(&prodA).Error
+	_ = db.Create(&prodB).Error
+	tokA := "ffp_bench_token_a_1234567890"
+	tokB := "ffp_bench_token_b_1234567890"
+	_ = db.Create(&store.AccessToken{ID: "tok_a", Name: "A", TokenHash: middleware.HashToken(tokA), TokenPrefix: "ffp_benc"}).Error
+	_ = db.Create(&store.AccessToken{ID: "tok_b", Name: "B", TokenHash: middleware.HashToken(tokB), TokenPrefix: "ffp_benc"}).Error
+	_ = db.Create(&store.AccessTokenProduct{TokenID: "tok_a", ProductID: prodA.ID}).Error
+	_ = db.Create(&store.AccessTokenProduct{TokenID: "tok_b", ProductID: prodB.ID}).Error
+
+	g := gin.New()
+	server.RegisterRoutes(g, db, cfg)
+	payload := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"aota_list_products","arguments":{}}}`)
+
+	b.Run("serial", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			w := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "http://localhost:8000/mcp", bytes.NewReader(payload))
+			req.Header.Set("Authorization", "Bearer "+tokA)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept", "application/json, text/event-stream")
+			g.ServeHTTP(w, req)
+			if w.Code != http.StatusOK {
+				b.Fatalf("code=%d body=%s", w.Code, w.Body.String())
+			}
+		}
+	})
+
+	b.Run("concurrent_32", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		var wg sync.WaitGroup
+		perWorker := b.N / 32
+		if perWorker < 1 {
+			perWorker = 1
+		}
+		for gIdx := 0; gIdx < 32; gIdx++ {
+			wg.Add(1)
+			tok := tokA
+			if gIdx%2 == 1 {
+				tok = tokB
+			}
+			go func(token string) {
+				defer wg.Done()
+				for j := 0; j < perWorker; j++ {
+					w := httptest.NewRecorder()
+					req := httptest.NewRequest(http.MethodPost, "http://localhost:8000/mcp", bytes.NewReader(payload))
+					req.Header.Set("Authorization", "Bearer "+token)
+					req.Header.Set("Content-Type", "application/json")
+					req.Header.Set("Accept", "application/json, text/event-stream")
+					g.ServeHTTP(w, req)
+					if w.Code != http.StatusOK {
+						b.Errorf("code=%d", w.Code)
+					}
+				}
+			}(tok)
+		}
+		wg.Wait()
+	})
+}
+
+func BenchmarkHugeAccount(b *testing.B) {
+	gin.SetMode(gin.ReleaseMode)
+	_, _, g := seedHugeAccountDB(b, logger.Discard, 30*time.Second)
+
+	// Warm once so steady-state sync cache is populated.
+	w0 := httptest.NewRecorder()
+	r0 := httptest.NewRequest(http.MethodGet, "/admin/api/detected-issues", nil)
+	r0.Header.Set("X-Auth-Token", "admin-tok")
+	g.ServeHTTP(w0, r0)
+
+	b.Run("AdminListDetectedIssues", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			w := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "/admin/api/detected-issues", nil)
+			req.Header.Set("X-Auth-Token", "admin-tok")
+			g.ServeHTTP(w, req)
+			if w.Code != http.StatusOK {
+				b.Fatalf("code=%d", w.Code)
+			}
+		}
+	})
+
+	b.Run("MCPInspectProduct_Admin", func(b *testing.B) {
+		payload := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"aota_inspect_product","arguments":{"product":"huge-app"}}}`)
+		// Warm once
+		mw0 := httptest.NewRecorder()
+		mr0 := httptest.NewRequest(http.MethodPost, "http://localhost:8000/mcp", bytes.NewReader(payload))
+		mr0.Header.Set("Authorization", "Bearer admin-tok")
+		mr0.Header.Set("Content-Type", "application/json")
+		mr0.Header.Set("Accept", "application/json, text/event-stream")
+		g.ServeHTTP(mw0, mr0)
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			w := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "http://localhost:8000/mcp", bytes.NewReader(payload))
+			req.Header.Set("Authorization", "Bearer admin-tok")
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept", "application/json, text/event-stream")
+			g.ServeHTTP(w, req)
+			if w.Code != http.StatusOK {
+				b.Fatalf("code=%d", w.Code)
+			}
+		}
+	})
+}
+
+func BenchmarkHugeAccountSimulatedD1RTT(b *testing.B) {
+	gin.SetMode(gin.ReleaseMode)
+	for _, cacheTTL := range []time.Duration{30 * time.Second, 0} {
+		cl := &sqlCountingLogger{}
+		_, _, g := seedHugeAccountDB(b, cl, cacheTTL)
+
+		// Warm steady-state cache once before injecting 30ms simulated D1 RTT.
+		w0 := httptest.NewRecorder()
+		r0 := httptest.NewRequest(http.MethodGet, "/admin/api/detected-issues", nil)
+		r0.Header.Set("X-Auth-Token", "admin-tok")
+		g.ServeHTTP(w0, r0)
+		mcpBody := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"aota_inspect_product","arguments":{"product":"huge-app"}}}`)
+		mw0 := httptest.NewRecorder()
+		mr0 := httptest.NewRequest(http.MethodPost, "http://localhost:8000/mcp", bytes.NewReader(mcpBody))
+		mr0.Header.Set("Authorization", "Bearer admin-tok")
+		mr0.Header.Set("Content-Type", "application/json")
+		mr0.Header.Set("Accept", "application/json, text/event-stream")
+		g.ServeHTTP(mw0, mr0)
+
+		cl.delay = 30 * time.Millisecond
+
+		b.Run(fmt.Sprintf("AdminListDetectedIssues_cacheTTL=%v", cacheTTL), func(b *testing.B) {
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				cl.queries.Store(0)
+				w := httptest.NewRecorder()
+				req := httptest.NewRequest(http.MethodGet, "/admin/api/detected-issues", nil)
+				req.Header.Set("X-Auth-Token", "admin-tok")
+				g.ServeHTTP(w, req)
+				if w.Code != http.StatusOK {
+					b.Fatalf("code=%d", w.Code)
+				}
+				b.ReportMetric(float64(cl.queries.Load()), "sql/op")
+			}
+		})
+
+		b.Run(fmt.Sprintf("MCPInspectProduct_cacheTTL=%v", cacheTTL), func(b *testing.B) {
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				cl.queries.Store(0)
+				w := httptest.NewRecorder()
+				req := httptest.NewRequest(http.MethodPost, "http://localhost:8000/mcp", bytes.NewReader(mcpBody))
+				req.Header.Set("Authorization", "Bearer admin-tok")
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("Accept", "application/json, text/event-stream")
+				g.ServeHTTP(w, req)
+				if w.Code != http.StatusOK {
+					b.Fatalf("code=%d", w.Code)
+				}
+				b.ReportMetric(float64(cl.queries.Load()), "sql/op")
+			}
+		})
 	}
 }

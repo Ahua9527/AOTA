@@ -112,34 +112,76 @@ func setTokenSecret(t *store.AccessToken, key []byte, secret string) error {
 	return err
 }
 
+const (
+	tokenProductResolveBatch = 40 // 40 * 2 (id IN + slug IN) = 80 params, safe under D1's 100-param limit.
+	tokenProductInsertBatch  = 40 // 40 * 2 (token_id, product_id) = 80 params, safe under D1's 100-param limit.
+)
+
 func tokenProducts(db *gorm.DB, tokenIDs []string) (map[string][]store.Product, error) {
+	out := make(map[string][]store.Product, len(tokenIDs))
+	if len(tokenIDs) == 0 {
+		return out, nil
+	}
 	type row struct {
 		TokenID string
 		store.Product
 	}
-	var rows []row
-	err := db.Table("access_token_products").
-		Select("access_token_products.token_id, products.*").
-		Joins("INNER JOIN products ON products.id = access_token_products.product_id").
-		Where("access_token_products.token_id IN ?", tokenIDs).Order("products.name asc").Scan(&rows).Error
-	out := make(map[string][]store.Product, len(tokenIDs))
-	for _, r := range rows {
-		out[r.TokenID] = append(out[r.TokenID], r.Product)
+	for _, chunk := range chunkStrings(tokenIDs, sqlInChunkSize) {
+		var rows []row
+		if err := db.Table("access_token_products").
+			Select("access_token_products.token_id, products.*").
+			Joins("INNER JOIN products ON products.id = access_token_products.product_id").
+			Where("access_token_products.token_id IN ?", chunk).Order("products.name asc").Scan(&rows).Error; err != nil {
+			return nil, err
+		}
+		for _, r := range rows {
+			out[r.TokenID] = append(out[r.TokenID], r.Product)
+		}
 	}
-	return out, err
+	return out, nil
 }
 
 // resolveTokenProducts maps product IDs or slugs to products, rejecting unknown keys.
 func resolveTokenProducts(db *gorm.DB, keys []string) ([]store.Product, error) {
-	seen := map[string]bool{}
-	products := make([]store.Product, 0, len(keys))
-	for _, key := range keys {
-		p, err := findAdminProduct(db, key)
-		if isMissingRecord(err) {
-			return nil, inputError("product not found: " + strings.TrimSpace(key))
+	if len(keys) == 0 {
+		return []store.Product{}, nil
+	}
+	uniqueKeys := make([]string, 0, len(keys))
+	seenKeys := make(map[string]struct{}, len(keys))
+	for _, raw := range keys {
+		k := strings.TrimSpace(raw)
+		if _, exists := seenKeys[k]; exists {
+			continue
 		}
-		if err != nil {
+		seenKeys[k] = struct{}{}
+		uniqueKeys = append(uniqueKeys, k)
+	}
+
+	byID := make(map[string]store.Product, len(uniqueKeys))
+	bySlug := make(map[string]store.Product, len(uniqueKeys))
+	for _, chunk := range chunkStrings(uniqueKeys, tokenProductResolveBatch) {
+		var batch []store.Product
+		if err := db.Where("id IN ? OR slug IN ?", chunk, chunk).Find(&batch).Error; err != nil {
 			return nil, err
+		}
+		for _, p := range batch {
+			byID[p.ID] = p
+			if p.Slug != "" {
+				bySlug[p.Slug] = p
+			}
+		}
+	}
+
+	seen := make(map[string]bool, len(keys))
+	products := make([]store.Product, 0, len(keys))
+	for _, raw := range keys {
+		k := strings.TrimSpace(raw)
+		p, ok := byID[k]
+		if !ok {
+			p, ok = bySlug[k]
+		}
+		if !ok {
+			return nil, inputError("product not found: " + k)
 		}
 		if !seen[p.ID] {
 			seen[p.ID] = true
@@ -160,16 +202,22 @@ func validTokenName(input *string) (string, error) {
 	return name, nil
 }
 
+func insertTokenProducts(tx *gorm.DB, tokenID string, products []store.Product) error {
+	if len(products) == 0 {
+		return nil
+	}
+	rows := make([]store.AccessTokenProduct, len(products))
+	for i, p := range products {
+		rows[i] = store.AccessTokenProduct{TokenID: tokenID, ProductID: p.ID}
+	}
+	return tx.CreateInBatches(rows, tokenProductInsertBatch).Error
+}
+
 func replaceTokenProducts(tx *gorm.DB, tokenID string, products []store.Product) error {
 	if err := tx.Where("token_id = ?", tokenID).Delete(&store.AccessTokenProduct{}).Error; err != nil {
 		return err
 	}
-	for _, p := range products {
-		if err := tx.Create(&store.AccessTokenProduct{TokenID: tokenID, ProductID: p.ID}).Error; err != nil {
-			return err
-		}
-	}
-	return nil
+	return insertTokenProducts(tx, tokenID, products)
 }
 
 func AdminListAccessTokens(db *gorm.DB) gin.HandlerFunc {
@@ -229,7 +277,7 @@ func AdminCreateAccessToken(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			if err := tx.Create(&t).Error; err != nil {
 				return err
 			}
-			return replaceTokenProducts(tx, t.ID, products)
+			return insertTokenProducts(tx, t.ID, products)
 		})
 		middleware.InvalidateAuthCache(db)
 		if err != nil {

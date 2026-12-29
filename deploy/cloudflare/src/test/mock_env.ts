@@ -19,8 +19,14 @@ function assertAllowedD1SQL(sql: string): void {
   }
 }
 
+export const D1_MAX_BIND_PARAMS = 100
+
 export class MockD1Database implements D1Database {
   db: DatabaseSync
+  rttCount = 0
+  statementCount = 0
+  maxBindParams = 0
+  strictBindLimit = true
 
   constructor(applyInit = true) {
     this.db = new DatabaseSync(':memory:')
@@ -30,17 +36,32 @@ export class MockD1Database implements D1Database {
     }
   }
 
+  resetMetrics(): void {
+    this.rttCount = 0
+    this.statementCount = 0
+    this.maxBindParams = 0
+  }
+
+  recordBindParams(count: number): void {
+    if (count > this.maxBindParams) this.maxBindParams = count
+    if (this.strictBindLimit && count > D1_MAX_BIND_PARAMS) {
+      throw new Error(`D1_ERROR: too many SQL variables (${count} > ${D1_MAX_BIND_PARAMS})`)
+    }
+  }
+
   prepare(query: string): D1PreparedStatement {
     assertAllowedD1SQL(query)
-    return new MockD1Statement(this.db, query, [])
+    return new MockD1Statement(this, query, [])
   }
 
   async batch<T = Record<string, unknown>>(statements: D1PreparedStatement[]): Promise<D1Result<T>[]> {
+    this.rttCount++
     const out: D1Result<T>[] = []
     this.db.exec('SAVEPOINT aota_batch')
     try {
       for (const s of statements) {
-        out.push(await s.all<T>())
+        const ms = s as MockD1Statement
+        out.push(ms.executeInBatch<T>())
       }
       this.db.exec('RELEASE SAVEPOINT aota_batch')
     } catch (err) {
@@ -59,12 +80,14 @@ export class MockD1Database implements D1Database {
 }
 
 class MockD1Statement implements D1PreparedStatement {
+  owner: MockD1Database
   db: DatabaseSync
   query: string
   values: unknown[]
 
-  constructor(db: DatabaseSync, query: string, values: unknown[]) {
-    this.db = db
+  constructor(owner: MockD1Database, query: string, values: unknown[]) {
+    this.owner = owner
+    this.db = owner.db
     this.query = query
     this.values = values
   }
@@ -75,10 +98,30 @@ class MockD1Statement implements D1PreparedStatement {
       if (v === undefined) return null
       return v
     })
-    return new MockD1Statement(this.db, this.query, norm)
+    return new MockD1Statement(this.owner, this.query, norm)
+  }
+
+  executeInBatch<T = Record<string, unknown>>(): D1Result<T> {
+    this.owner.recordBindParams(this.values.length)
+    this.owner.statementCount++
+    const stmt = this.db.prepare(this.query)
+    if (stmt.columns().length > 0) {
+      const rows = stmt.all(...(this.values as [])) as T[]
+      const plain = rows.map((r) => ({ ...(r as Record<string, unknown>) }) as T)
+      return { success: true, results: plain, meta: { changes: 0, last_row_id: 0 } }
+    }
+    const info = stmt.run(...(this.values as []))
+    return {
+      success: true,
+      results: [],
+      meta: { changes: Number(info.changes), last_row_id: Number(info.lastInsertRowid) },
+    }
   }
 
   async all<T = Record<string, unknown>>(): Promise<D1Result<T>> {
+    this.owner.rttCount++
+    this.owner.recordBindParams(this.values.length)
+    this.owner.statementCount++
     const stmt = this.db.prepare(this.query)
     const rows = stmt.all(...(this.values as [])) as T[]
     const plain = rows.map((r) => ({ ...(r as Record<string, unknown>) }) as T)
@@ -86,6 +129,9 @@ class MockD1Statement implements D1PreparedStatement {
   }
 
   async first<T = Record<string, unknown>>(colName?: string): Promise<T | null> {
+    this.owner.rttCount++
+    this.owner.recordBindParams(this.values.length)
+    this.owner.statementCount++
     const stmt = this.db.prepare(this.query)
     const row = stmt.get(...(this.values as [])) as Record<string, unknown> | undefined
     if (!row) return null
@@ -99,6 +145,9 @@ class MockD1Statement implements D1PreparedStatement {
   }
 
   async run<T = Record<string, unknown>>(): Promise<D1Result<T>> {
+    this.owner.rttCount++
+    this.owner.recordBindParams(this.values.length)
+    this.owner.statementCount++
     const stmt = this.db.prepare(this.query)
     if (/\bRETURNING\b/i.test(this.query)) {
       const rows = stmt.all(...(this.values as [])) as T[]
@@ -114,11 +163,25 @@ class MockD1Statement implements D1PreparedStatement {
 }
 
 export class MockR2Bucket implements R2Bucket {
-  objects = new Map<string, { data: Uint8Array; contentType?: string }>()
+  objects = new Map<string, { data: Uint8Array; contentType?: string; etag: string }>()
+  deleteCalls = 0
+  getCalls = 0
 
-  async get(key: string, options?: { range?: { offset?: number; length?: number; suffix?: number } }): Promise<R2ObjectBody | null> {
+  async get(
+    key: string,
+    options?: { range?: { offset?: number; length?: number; suffix?: number }; onlyIf?: { etagDoesNotMatch?: string } },
+  ): Promise<R2ObjectBody | null> {
+    this.getCalls++
     const entry = this.objects.get(key)
     if (!entry) return null
+    if (options?.onlyIf?.etagDoesNotMatch && options.onlyIf.etagDoesNotMatch === entry.etag) {
+      return {
+        size: entry.data.length,
+        etag: entry.etag,
+        httpEtag: entry.etag,
+        httpMetadata: { contentType: entry.contentType },
+      } as unknown as R2ObjectBody
+    }
     let slice = entry.data
     if (options?.range) {
       const start = options.range.offset ?? 0
@@ -133,7 +196,8 @@ export class MockR2Bucket implements R2Bucket {
         },
       }),
       size: entry.data.length,
-      etag: `"mock-${entry.data.length}"`,
+      etag: entry.etag,
+      httpEtag: entry.etag,
       httpMetadata: { contentType: entry.contentType },
       async arrayBuffer() {
         return slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength)
@@ -158,10 +222,17 @@ export class MockR2Bucket implements R2Bucket {
     } else {
       data = new Uint8Array(await new Response(value as BodyInit).arrayBuffer())
     }
-    this.objects.set(key, { data, contentType: options?.httpMetadata?.contentType })
+    let hash = 2166136261
+    for (let i = 0; i < data.length; i++) {
+      hash ^= data[i]
+      hash = Math.imul(hash, 16777619) >>> 0
+    }
+    const etag = `"mock-${data.length}-${hash.toString(16)}"`
+    this.objects.set(key, { data, contentType: options?.httpMetadata?.contentType, etag })
   }
 
   async delete(keys: string | string[]): Promise<void> {
+    this.deleteCalls++
     for (const k of Array.isArray(keys) ? keys : [keys]) {
       this.objects.delete(k)
     }
@@ -170,7 +241,7 @@ export class MockR2Bucket implements R2Bucket {
   async head(key: string): Promise<{ size: number; etag: string } | null> {
     const entry = this.objects.get(key)
     if (!entry) return null
-    return { size: entry.data.length, etag: `"mock-${entry.data.length}"` }
+    return { size: entry.data.length, etag: entry.etag }
   }
 }
 

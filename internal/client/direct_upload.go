@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -21,12 +22,20 @@ import (
 var errDirectUnavailable = errors.New("direct upload unavailable")
 
 const (
-	directPartWorkers  = 6
-	directPartAttempts = 3
-	directPollInterval = 3 * time.Second
+	directPartWorkers      = 6
+	directPartAttempts     = 3
+	directCompleteAttempts = 3
 	// directPollRetries rides out about two minutes of failed status checks,
 	// such as a server restart while it processes the package.
 	directPollRetries = 40
+)
+
+var (
+	directPollInitialInterval = 150 * time.Millisecond
+	directPollMaxInterval     = 3 * time.Second
+	directPartStallTimeout    = 30 * time.Second
+	directPartRetryBase       = 2 * time.Second
+	directCompleteRetryBase   = 500 * time.Millisecond
 )
 
 type directUploadStart struct {
@@ -105,24 +114,62 @@ func (c *Client) directUpload(ctx context.Context, req UploadRequest) (*UploadRe
 	for i, etag := range etags {
 		parts[i] = map[string]any{"number": i + 1, "etag": etag}
 	}
-	var status directUploadStatus
-	if err := c.doJSON(ctx, http.MethodPost, "/admin/api/uploads/"+url.PathEscape(up.ID)+"/complete", nil, map[string]any{"parts": parts}, &status); err != nil {
+	status, err := c.completeDirectUpload(ctx, up.ID, parts)
+	if err != nil {
 		return nil, err
 	}
 	return c.waitDirectUpload(ctx, status)
 }
 
+// completeDirectUpload completes an S3 multipart upload on the server, retrying
+// transient network errors and 5xx responses because the endpoint is idempotent.
+func (c *Client) completeDirectUpload(ctx context.Context, uploadID string, parts []map[string]any) (directUploadStatus, error) {
+	path := "/admin/api/uploads/" + url.PathEscape(uploadID) + "/complete"
+	payload := map[string]any{"parts": parts}
+	var lastErr error
+	for attempt := range directCompleteAttempts {
+		if attempt > 0 {
+			delay := directCompleteRetryBase << (attempt - 1)
+			select {
+			case <-ctx.Done():
+				return directUploadStatus{}, ctx.Err()
+			case <-time.After(delay):
+			}
+		}
+		var status directUploadStatus
+		err := c.doJSON(ctx, http.MethodPost, path, nil, payload, &status)
+		if err == nil {
+			return status, nil
+		}
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) || (apiErr.StatusCode != 0 && apiErr.StatusCode < 500) {
+			return directUploadStatus{}, err
+		}
+		lastErr = err
+	}
+	return directUploadStatus{}, lastErr
+}
+
 // UploadParts PUTs each part to its presigned URL, a few at a time, and
 // returns the ETags in part order.
 func (c *Client) UploadParts(ctx context.Context, f *os.File, size, partSize int64, count int, partURL func(int) string, onProgress func(sent, total int64)) ([]string, error) {
-	var mu sync.Mutex
-	var sent int64
-	report := func(delta int64) {
-		if onProgress != nil {
-			mu.Lock()
-			sent += delta
-			onProgress(sent, size)
-			mu.Unlock()
+	var sent atomic.Int64
+	var lastReported atomic.Int64
+	var cbMu sync.Mutex
+	var report func(int64)
+	if onProgress != nil {
+		reportStep := max(size/100, int64(256<<10))
+		report = func(delta int64) {
+			totalSent := sent.Add(delta)
+			if delta < 0 || totalSent >= size || totalSent-lastReported.Load() >= reportStep {
+				cbMu.Lock()
+				cur := sent.Load()
+				if delta < 0 || cur >= size || cur-lastReported.Load() >= reportStep {
+					lastReported.Store(cur)
+					onProgress(cur, size)
+				}
+				cbMu.Unlock()
+			}
 		}
 	}
 	etags := make([]string, count)
@@ -155,14 +202,14 @@ func (c *Client) putPart(ctx context.Context, part *io.SectionReader, partURL st
 			select {
 			case <-ctx.Done():
 				return "", ctx.Err()
-			case <-time.After(time.Duration(attempt) * 2 * time.Second):
+			case <-time.After(time.Duration(attempt) * directPartRetryBase):
 			}
 		}
-		attemptCtx, cancel := context.WithTimeout(ctx, attemptTimeout)
-		body := &countingReader{r: io.NewSectionReader(part, 0, part.Size()), report: report}
+		body := &countingReader{r: io.NewSectionReader(part, 0, part.Size()), size: part.Size(), report: report}
+		attemptCtx, stopWatchdog, stalled := startStallWatchdog(ctx, attemptTimeout, directPartStallTimeout, body.n.Load, body.done)
 		req, err := http.NewRequestWithContext(attemptCtx, http.MethodPut, partURL, body)
 		if err != nil {
-			cancel()
+			stopWatchdog()
 			return "", err
 		}
 		req.ContentLength = part.Size()
@@ -171,21 +218,84 @@ func (c *Client) putPart(ctx context.Context, part *io.SectionReader, partURL st
 			detail, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 			resp.Body.Close()
 			if etag := resp.Header.Get("ETag"); resp.StatusCode == http.StatusOK && etag != "" {
-				cancel()
+				stopWatchdog()
 				return etag, nil
 			}
 			err = fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(detail)))
+		} else if stalled.Load() {
+			err = fmt.Errorf("upload stalled for %s: %w", directPartStallTimeout, err)
 		}
-		cancel()
-		report(-body.n)
+		stopWatchdog()
+		if report != nil {
+			if n := body.n.Load(); n > 0 {
+				report(-n)
+			}
+		}
 		lastErr = err
 	}
 	return "", lastErr
 }
 
-// waitDirectUpload polls until the server has processed the package.
+// startStallWatchdog wraps parent with an overall attempt timeout and cancels
+// the attempt early if bytesRead makes no forward progress for stallTimeout
+// while the request body is still being transmitted (bodyDone() == false).
+// Once all body bytes have been delivered to the transport, the watchdog
+// disarms so Transport.ResponseHeaderTimeout governs waiting for the server
+// response.
+func startStallWatchdog(parent context.Context, timeout, stallTimeout time.Duration, bytesRead func() int64, bodyDone func() bool) (context.Context, func(), *atomic.Bool) {
+	attemptCtx, cancel := context.WithTimeout(parent, timeout)
+	var stalled atomic.Bool
+	if stallTimeout <= 0 || bodyDone() {
+		return attemptCtx, cancel, &stalled
+	}
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		checkEvery := min(stallTimeout/4, time.Second)
+		if checkEvery < 10*time.Millisecond {
+			checkEvery = 10 * time.Millisecond
+		}
+		ticker := time.NewTicker(checkEvery)
+		defer ticker.Stop()
+		lastBytes := bytesRead()
+		lastProgress := time.Now()
+		for {
+			select {
+			case <-done:
+				return
+			case <-attemptCtx.Done():
+				return
+			case now := <-ticker.C:
+				if bodyDone() {
+					return
+				}
+				cur := bytesRead()
+				if cur != lastBytes {
+					lastBytes = cur
+					lastProgress = now
+				} else if now.Sub(lastProgress) >= stallTimeout {
+					stalled.Store(true)
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	stop := func() {
+		close(done)
+		cancel()
+		wg.Wait()
+	}
+	return attemptCtx, stop, &stalled
+}
+
+// waitDirectUpload polls until the server has processed the package, starting
+// with short exponential backoff so fast server processing completes promptly.
 func (c *Client) waitDirectUpload(ctx context.Context, s directUploadStatus) (*UploadResult, error) {
 	retries := 0
+	interval := directPollInitialInterval
 	for {
 		switch s.Status {
 		case "done":
@@ -196,11 +306,14 @@ func (c *Client) waitDirectUpload(ctx context.Context, s directUploadStatus) (*U
 		case "failed":
 			return nil, &APIError{StatusCode: s.Error.Status, Code: s.Error.Code, Message: s.Error.Message}
 		}
+		timer := time.NewTimer(interval)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return nil, ctx.Err()
-		case <-time.After(directPollInterval):
+		case <-timer.C:
 		}
+		interval = min(interval*2, directPollMaxInterval)
 		var next directUploadStatus
 		err := c.doJSON(ctx, http.MethodGet, "/admin/api/uploads/"+url.PathEscape(s.ID), nil, nil, &next)
 		var apiErr *APIError
@@ -217,15 +330,26 @@ func (c *Client) waitDirectUpload(ctx context.Context, s directUploadStatus) (*U
 
 type countingReader struct {
 	r      io.Reader
-	n      int64
+	size   int64
+	n      atomic.Int64
+	eof    atomic.Bool
 	report func(int64)
 }
 
 func (r *countingReader) Read(b []byte) (int, error) {
 	n, err := r.r.Read(b)
 	if n > 0 {
-		r.n += int64(n)
-		r.report(int64(n))
+		r.n.Add(int64(n))
+		if r.report != nil {
+			r.report(int64(n))
+		}
+	}
+	if errors.Is(err, io.EOF) {
+		r.eof.Store(true)
 	}
 	return n, err
+}
+
+func (r *countingReader) done() bool {
+	return r.eof.Load() || r.n.Load() >= r.size
 }

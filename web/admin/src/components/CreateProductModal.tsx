@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Field, Modal, useFeedback } from './Feedback'
+import { Field, useFeedback } from './Feedback'
+import { Modal } from './Modal'
 import { createProduct } from '../lib/api'
 import { slugify } from '../lib/format'
 import { navigate } from '../lib/router'
