@@ -1,7 +1,6 @@
 package server
 
 import (
-	"context"
 	"net"
 	"net/http"
 	"net/url"
@@ -14,19 +13,17 @@ import (
 	"gorm.io/gorm"
 )
 
-type principalKey struct{}
-
 // mcpHTTPHandler serves MCP to configured admin tokens and personal tokens.
 // Requests must target the primary domain, a configured secondary domain, or
 // loopback; reverse proxies must forward the original Host header.
 func mcpHTTPHandler(db *gorm.DB, cfg *config.Config) http.Handler {
 	adminSrv := handlers.NewMCPServer(db, cfg, &middleware.Principal{Admin: true})
+	memberSrv := handlers.NewMCPServer(db, cfg, nil)
 	transport := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
-		p := r.Context().Value(principalKey{}).(*middleware.Principal)
-		if p.Admin {
+		if p, ok := handlers.MCPPrincipalFromContext(r.Context()); ok && p.Admin {
 			return adminSrv
 		}
-		return handlers.NewMCPServer(db, cfg, p)
+		return memberSrv
 	}, &mcp.StreamableHTTPOptions{
 		Stateless:                  true,
 		JSONResponse:               true,
@@ -73,6 +70,6 @@ func mcpHTTPHandler(db *gorm.DB, cfg *config.Config) http.Handler {
 			http.Error(w, "valid AOTA credentials required", http.StatusUnauthorized)
 			return
 		}
-		transport.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalKey{}, p)))
+		transport.ServeHTTP(w, r.WithContext(handlers.WithMCPPrincipal(r.Context(), p)))
 	})
 }
