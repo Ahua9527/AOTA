@@ -104,12 +104,13 @@ const (
 type cacheDomain uint8
 
 const (
-	cacheDomainCatalog  cacheDomain = iota // prod:, latest:, app:, appcast:, mmeta:, mxml:
+	cacheDomainCatalog  cacheDomain = iota // prod:, latest:, app:, appcast:, mmeta:, mxml:, dlmeta:
 	cacheDomainAdmin                       // aprod:
 	cacheDomainSettings                    // settings, dom:
 	cacheDomainIcons                       // icon:
 	cacheDomainElig                        // elig:
 	cacheDomainKeys                        // key:
+	cacheDomainIssues                      // sync_failed_uploads:
 	cacheDomainCount
 )
 
@@ -129,6 +130,8 @@ func domainForKey(key string) cacheDomain {
 		return cacheDomainKeys
 	case strings.HasPrefix(key, "aprod:"):
 		return cacheDomainAdmin
+	case strings.HasPrefix(key, "sync_failed_uploads:"):
+		return cacheDomainIssues
 	default:
 		return cacheDomainCatalog
 	}
@@ -136,17 +139,19 @@ func domainForKey(key string) cacheDomain {
 
 // invalidationMaskForTable maps a GORM table write to only the cache domains
 // whose cached values depend on that table. Writes to high-churn operational
-// tables (events, UDID nonces, device sessions, upload/resign jobs, webhooks,
+// tables (events, UDID nonces, device sessions, resign jobs, webhooks,
 // etc.) return 0 so they never flush public read caches. Empty or unknown table
 // names fail safe by invalidating every domain.
 func invalidationMaskForTable(table string) uint8 {
 	table = strings.Trim(strings.ToLower(strings.TrimSpace(table)), "\"` ")
 	switch table {
 	case "events", "ud_id_nonces", "device_sessions", "ios_devices", "device_app_bindings",
-		"upload_sessions", "upload_receipts", "resign_jobs", "detected_issues",
+		"upload_receipts", "resign_jobs",
 		"object_cleanup_tasks", "object_cleanups", "product_webhooks", "admin_webhooks",
 		"auth_tokens", "signing_policies", "signing_secrets":
 		return 0
+	case "upload_sessions", "detected_issues":
+		return domainBit(cacheDomainIssues)
 	case "system_settings":
 		return domainBit(cacheDomainSettings)
 	case "server_keys":
@@ -185,11 +190,12 @@ type cacheDomainBucket struct {
 // for writes that skip GORM callbacks (the download counter) without a shared
 // cache-wide expiration cliff, and the entry cap bounds memory per domain.
 type dbReadCache struct {
-	mu      sync.RWMutex
-	writeMu sync.Mutex
-	domains [cacheDomainCount]cacheDomainBucket
-	ttl     time.Duration
-	sf      singleflight.Group
+	mu           sync.RWMutex
+	writeMu      sync.Mutex
+	domains      [cacheDomainCount]cacheDomainBucket
+	telemetryGen uint64
+	ttl          time.Duration
+	sf           singleflight.Group
 }
 
 var dbCaches sync.Map // *sql.DB -> *dbReadCache
@@ -213,9 +219,7 @@ func cacheFor(db *gorm.DB) *dbReadCache {
 					table = tx.Statement.Schema.Table
 				}
 			}
-			if mask := invalidationMaskForTable(table); mask != 0 {
-				c.invalidateMask(mask)
-			}
+			c.invalidateForTable(table)
 		}
 		_ = db.Callback().Create().After("gorm:create").Register("aota:cache_inv_create", inv)
 		_ = db.Callback().Update().After("gorm:update").Register("aota:cache_inv_update", inv)
@@ -239,6 +243,7 @@ func ConfigureDBReadCache(db *gorm.DB, ttl time.Duration) {
 			dc.domains[i].entries = nil
 			dc.domains[i].gen++
 		}
+		dc.telemetryGen++
 	}
 	dc.mu.Unlock()
 }
@@ -251,7 +256,35 @@ func (c *dbReadCache) enabled() bool {
 }
 
 func (c *dbReadCache) invalidate() {
-	c.invalidateMask(cacheDomainAllMask)
+	c.mu.Lock()
+	for d := cacheDomain(0); d < cacheDomainCount; d++ {
+		c.domains[d].entries = nil
+		c.domains[d].gen++
+	}
+	c.telemetryGen++
+	c.mu.Unlock()
+}
+
+func (c *dbReadCache) invalidateForTable(table string) {
+	norm := strings.Trim(strings.ToLower(strings.TrimSpace(table)), "\"` ")
+	mask := invalidationMaskForTable(norm)
+	bumpTelemetry := norm != "events"
+	if mask == 0 && !bumpTelemetry {
+		return
+	}
+	c.mu.Lock()
+	if mask != 0 {
+		for d := cacheDomain(0); d < cacheDomainCount; d++ {
+			if mask&domainBit(d) != 0 {
+				c.domains[d].entries = nil
+				c.domains[d].gen++
+			}
+		}
+	}
+	if bumpTelemetry {
+		c.telemetryGen++
+	}
+	c.mu.Unlock()
 }
 
 func (c *dbReadCache) invalidateMask(mask uint8) {
