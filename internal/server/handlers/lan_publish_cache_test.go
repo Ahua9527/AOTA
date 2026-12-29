@@ -5,8 +5,10 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -495,6 +497,190 @@ func TestLANPublishCacheStreamsSinglePassAnyFieldOrder(t *testing.T) {
 			t.Fatalf("leftover temp dir %s after mismatch", e.Name())
 		}
 	}
+}
+
+// Verify multipart field ordering parity (fields before app_file vs app_file
+// before trailing fields) across all fields on both /upload and /smart-upload,
+// and verify early client disconnects/aborts leak zero temp files.
+func TestLANPublishCacheFieldOrderParityAndEarlyDisconnectCleanup(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	payload := bytes.Repeat([]byte("multipart-order-parity-"), 4096)
+	sha := receiptSHA(payload)
+	edSig := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0xab}, 64))
+
+	orderedFields := [][2]string{
+		{"variant_id", "var_linux"},
+		{"version", "3.4.5"},
+		{"build", "99"},
+		{"channel", "canary"},
+		{"min_os", "linux-6.1"},
+		{"changelog", "release notes line 1\nline 2"},
+		{"update_icon", "true"},
+		{"sparkle_ed_signature", edSig},
+		{"request_key", "parity-key"},
+		{"source_sha256", sha},
+	}
+
+	buildBody := func(fileFirst bool, reqKey string) (*bytes.Buffer, string) {
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		writeFields := func() {
+			for _, kv := range orderedFields {
+				val := kv[1]
+				if kv[0] == "request_key" {
+					val = reqKey
+				}
+				if err := mw.WriteField(kv[0], val); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		writeFile := func() {
+			fw, err := mw.CreateFormFile("app_file", "pkg.tar.gz")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := fw.Write(payload); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if fileFirst {
+			writeFile()
+			writeFields()
+		} else {
+			writeFields()
+			writeFile()
+		}
+		if err := mw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return &buf, mw.FormDataContentType()
+	}
+
+	for _, endpoint := range []string{"/upload", "/smart-upload"} {
+		t.Run("parity_"+strings.TrimPrefix(endpoint, "/"), func(t *testing.T) {
+			f := &fakeLANOrigin{receipts: true}
+			f.reset()
+			origin := f.start(t)
+			dir := t.TempDir()
+			h := LANPublishHandler(dir, origin.URL, []byte("key"), make(chan struct{}, 4), http.NotFoundHandler())
+
+			runOne := func(fileFirst bool, key string) (map[string]any, map[string]any) {
+				f.reset()
+				body, ct := buildBody(fileFirst, key)
+				req := httptest.NewRequest(http.MethodPost, endpoint, body)
+				req.Header.Set("Content-Type", ct)
+				req.Header.Set("X-Auth-Token", "token")
+				rr := httptest.NewRecorder()
+				h.ServeHTTP(rr, req)
+				if rr.Code != http.StatusCreated {
+					t.Fatalf("endpoint=%s fileFirst=%v: %d %s", endpoint, fileFirst, rr.Code, rr.Body)
+				}
+				f.mu.Lock()
+				prepCopy := map[string]any{}
+				for k, v := range f.bodies["/admin/api/lan-publish/prepare"] {
+					prepCopy[k] = v
+				}
+				commitCopy := map[string]any{}
+				for k, v := range f.bodies["/admin/api/lan-publish/commit"] {
+					commitCopy[k] = v
+				}
+				f.mu.Unlock()
+				return prepCopy, commitCopy
+			}
+
+			prepBefore, commitBefore := runOne(false, "order-key-same")
+			prepAfter, commitAfter := runOne(true, "order-key-same")
+
+			// Normalize timing fields and smart timestamped filename before comparing.
+			for _, m := range []map[string]any{commitBefore, commitAfter} {
+				delete(m, "duration_ms")
+				delete(m, "transfer_ms")
+				if endpoint == "/smart-upload" {
+					if fn, _ := m["file_name"].(string); !strings.HasPrefix(fn, "pkg") || !strings.HasSuffix(fn, "_3.4.5.tar.gz") {
+						t.Fatalf("unexpected smart file_name: %q", fn)
+					}
+					delete(m, "file_name")
+				}
+			}
+
+			b1, _ := json.Marshal(prepBefore)
+			b2, _ := json.Marshal(prepAfter)
+			if !bytes.Equal(b1, b2) {
+				t.Fatalf("prepare mismatch between field orders:\nfields-first: %s\nfile-first:   %s", b1, b2)
+			}
+			c1, _ := json.Marshal(commitBefore)
+			c2, _ := json.Marshal(commitAfter)
+			if !bytes.Equal(c1, c2) {
+				t.Fatalf("commit mismatch between field orders:\nfields-first: %s\nfile-first:   %s", c1, c2)
+			}
+			gotSmart, _ := commitAfter["smart"].(bool)
+			// Explicitly confirm key fields were not silently dropped.
+			if commitAfter["version"] != "3.4.5" || commitAfter["build"] != float64(99) ||
+				commitAfter["channel"] != "canary" || commitAfter["min_os"] != "linux-6.1" ||
+				commitAfter["changelog"] != "release notes line 1\nline 2" ||
+				commitAfter["update_icon"] != true ||
+				commitAfter["sparkle_ed_signature"] != edSig ||
+				gotSmart != (endpoint == "/smart-upload") {
+				t.Fatalf("missing or corrupted fields in file-first commit: %s", c2)
+			}
+		})
+	}
+
+	t.Run("early_client_disconnect_leaks_no_temp_files", func(t *testing.T) {
+		f := &fakeLANOrigin{receipts: true}
+		f.reset()
+		origin := f.start(t)
+		dir := t.TempDir()
+		emptyTmp := t.TempDir()
+		t.Setenv("TMPDIR", emptyTmp)
+		h := LANPublishHandler(dir, origin.URL, []byte("key"), make(chan struct{}, 2), http.NotFoundHandler())
+
+		fullBody, ct := buildBody(true, "abort-key")
+		raw := fullBody.Bytes()
+
+		// Case A: client disconnects midway through streaming app_file bytes.
+		midFileCut := len(payload) / 2
+		errReader := io.MultiReader(bytes.NewReader(raw[:midFileCut]), &failingReader{err: errors.New("connection reset by peer")})
+		reqA := httptest.NewRequest(http.MethodPost, "/upload", errReader)
+		reqA.Header.Set("Content-Type", ct)
+		reqA.Header.Set("X-Auth-Token", "token")
+		rrA := httptest.NewRecorder()
+		h.ServeHTTP(rrA, reqA)
+		if rrA.Code == http.StatusCreated || rrA.Code == http.StatusOK {
+			t.Fatalf("mid-file abort unexpectedly succeeded: %d %s", rrA.Code, rrA.Body)
+		}
+
+		// Case B: app_file completes, then client disconnects while sending trailing form fields.
+		trailingCut := len(raw) - 40
+		reqB := httptest.NewRequest(http.MethodPost, "/upload", bytes.NewReader(raw[:trailingCut]))
+		reqB.Header.Set("Content-Type", ct)
+		reqB.Header.Set("X-Auth-Token", "token")
+		rrB := httptest.NewRecorder()
+		h.ServeHTTP(rrB, reqB)
+		if rrB.Code != http.StatusBadRequest {
+			t.Fatalf("truncated trailing fields: got %d %s, want 400", rrB.Code, rrB.Body)
+		}
+
+		if f.called("/admin/api/lan-publish/prepare") || f.called("/admin/api/lan-publish/commit") {
+			t.Fatal("aborted upload should not have called origin prepare/commit")
+		}
+		if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+			t.Fatalf("cache dir leaked files after aborted uploads: entries=%v err=%v", entries, err)
+		}
+		if tmpEntries, err := os.ReadDir(emptyTmp); err != nil || len(tmpEntries) != 0 {
+			t.Fatalf("TMPDIR should remain empty after aborted uploads: entries=%v err=%v", tmpEntries, err)
+		}
+	})
+}
+
+type failingReader struct {
+	err error
+}
+
+func (f *failingReader) Read([]byte) (int, error) {
+	return 0, f.err
 }
 
 func TestLANPublishCacheUploadConfigCachingAndExpiry(t *testing.T) {

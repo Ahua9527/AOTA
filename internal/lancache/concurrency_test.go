@@ -507,6 +507,297 @@ func TestNewUploadHTTPClientHTTP11MultiConnReuse(t *testing.T) {
 	}
 }
 
+func TestPerReleaseLockMapEvictsToZeroAndBoundsMemory(t *testing.T) {
+	// Concurrent churn across 10,000 distinct releases plus contended shared IDs.
+	const workers = 16
+	const perWorker = 625 // 10,000 distinct release IDs total
+	var wg sync.WaitGroup
+	for w := range workers {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := range perWorker {
+				id := fmt.Sprintf("rel_churn_%d_%d", worker, i)
+				LockRelease(id)
+				UnlockRelease(id)
+				// Also contend on a small shared set to exercise waiters > 1 -> 0 eviction.
+				shared := fmt.Sprintf("rel_shared_%d", i%4)
+				LockRelease(shared)
+				UnlockRelease(shared)
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	activeLen, touchLen := releaseLocks.sizes()
+	if activeLen != 0 || touchLen != 0 {
+		t.Fatalf("after 10k release lock/unlock cycles: active=%d lastTouch=%d, want 0 and 0", activeLen, touchLen)
+	}
+
+	// Mid-scan touch tracking must also stay strictly bounded and clear when scan ends.
+	origMax := maxReleaseTouchEntries
+	maxReleaseTouchEntries = 32
+	t.Cleanup(func() { maxReleaseTouchEntries = origMax })
+
+	_ = releaseLocks.beginScan()
+	for i := range 256 {
+		id := fmt.Sprintf("rel_midscan_%03d", i)
+		LockRelease(id)
+		UnlockRelease(id)
+		aLen, tLen := releaseLocks.sizes()
+		if aLen != 0 {
+			releaseLocks.endScan()
+			t.Fatalf("iteration %d: active=%d, want 0", i, aLen)
+		}
+		if tLen > maxReleaseTouchEntries {
+			releaseLocks.endScan()
+			t.Fatalf("iteration %d: lastTouch=%d exceeded cap %d", i, tLen, maxReleaseTouchEntries)
+		}
+	}
+	releaseLocks.endScan()
+
+	activeLen, touchLen = releaseLocks.sizes()
+	if activeLen != 0 || touchLen != 0 {
+		t.Fatalf("after endScan: active=%d lastTouch=%d, want 0 and 0", activeLen, touchLen)
+	}
+}
+
+func TestHoldsFileCacheUpperBoundAndModificationInvalidation(t *testing.T) {
+	origMax := maxFileHashCacheEntries
+	maxFileHashCacheEntries = 32
+	t.Cleanup(func() { maxFileHashCacheEntries = origMax })
+
+	dir := t.TempDir()
+	// Verify strict upper bound across 300 distinct files.
+	for i := range 300 {
+		data := []byte(fmt.Sprintf("bounded-cache-payload-%04d", i))
+		sha := digest(data)
+		p := filepath.Join(dir, sha)
+		if err := os.WriteFile(p, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if !holdsFile(dir, LANOnly{ID: fmt.Sprintf("rel_cap_%04d", i), SHA256: sha, Size: int64(len(data))}) {
+			t.Fatalf("holdsFile returned false for valid file %d", i)
+		}
+		if n := fileHashCacheLen(); n > maxFileHashCacheEntries {
+			t.Fatalf("fileHashCacheLen() = %d exceeded upper bound %d", n, maxFileHashCacheEntries)
+		}
+	}
+
+	// Verify immediate invalidation on truncation, replacement, and size modification.
+	good := bytes.Repeat([]byte("G"), 4096)
+	badSameSize := bytes.Repeat([]byte("B"), 4096)
+	sha := digest(good)
+	target := filepath.Join(dir, sha)
+
+	// 1. Write valid file -> cached as valid.
+	if err := os.WriteFile(target, good, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t1 := time.Now().Add(-3 * time.Hour)
+	if err := os.Chtimes(target, t1, t1); err != nil {
+		t.Fatal(err)
+	}
+	rel := LANOnly{ID: "rel_mut", SHA256: sha, Size: int64(len(good))}
+	if !holdsFile(dir, rel) {
+		t.Fatal("holdsFile = false for valid initial file")
+	}
+	if !hasCachedFileHash(target) {
+		t.Fatal("expected valid file to be cached")
+	}
+
+	// 2. Truncate file -> must immediately return false and evict stale entry.
+	if err := os.Truncate(target, int64(len(good)/2)); err != nil {
+		t.Fatal(err)
+	}
+	if holdsFile(dir, rel) {
+		t.Fatal("holdsFile = true after file truncation")
+	}
+	if hasCachedFileHash(target) {
+		t.Fatal("stale hash cache entry survived truncation")
+	}
+
+	// 3. Replace with wrong content of original size -> cached as mismatch (false).
+	if err := os.WriteFile(target, badSameSize, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t2 := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(target, t2, t2); err != nil {
+		t.Fatal(err)
+	}
+	if holdsFile(dir, rel) {
+		t.Fatal("holdsFile = true for corrupt same-size replacement")
+	}
+	beforeHit := holdsFileBytesHashed.Load()
+	if holdsFile(dir, rel) {
+		t.Fatal("cached mismatch should stay false")
+	}
+	if holdsFileBytesHashed.Load() != beforeHit {
+		t.Fatal("unchanged corrupt file was re-hashed instead of hitting cache")
+	}
+
+	// 4. Replace again with valid bytes + newer mtime -> immediately invalidates and returns true.
+	if err := os.WriteFile(target, good, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t3 := time.Now().Add(-1 * time.Hour)
+	if err := os.Chtimes(target, t3, t3); err != nil {
+		t.Fatal(err)
+	}
+	if !holdsFile(dir, rel) {
+		t.Fatal("holdsFile = false after repairing file with new mtime")
+	}
+}
+
+func TestSyncFilesMidStreamFailuresLeaveNoTempOrPoisonedHashCache(t *testing.T) {
+	origTimeout := stallTimeout
+	origWorkers := syncWorkers
+	stallTimeout = 200 * time.Millisecond
+	syncWorkers = 6
+	t.Cleanup(func() {
+		stallTimeout = origTimeout
+		syncWorkers = origWorkers
+	})
+
+	abortPayload := bytes.Repeat([]byte("A"), 16<<10)
+	truncPayload := bytes.Repeat([]byte("T"), 16<<10)
+	overPayload := bytes.Repeat([]byte("O"), 16<<10)
+	corruptPayload := bytes.Repeat([]byte("C"), 16<<10)
+	stallPayload := bytes.Repeat([]byte("S"), 16<<10)
+	healthy1 := bytes.Repeat([]byte("1"), 16<<10)
+	healthy2 := bytes.Repeat([]byte("2"), 16<<10)
+
+	var serveValid atomic.Bool
+	s3Srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if serveValid.Load() {
+			switch r.URL.Path {
+			case "/abort":
+				_, _ = w.Write(abortPayload)
+			case "/trunc":
+				_, _ = w.Write(truncPayload)
+			case "/over":
+				_, _ = w.Write(overPayload)
+			case "/corrupt":
+				_, _ = w.Write(corruptPayload)
+			case "/stall":
+				_, _ = w.Write(stallPayload)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+			return
+		}
+		switch r.URL.Path {
+		case "/abort":
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(abortPayload)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(abortPayload[:len(abortPayload)/2])
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			panic(http.ErrAbortHandler)
+		case "/trunc":
+			// Chunked response that ends cleanly early (truncated body).
+			_, _ = w.Write(truncPayload[:len(truncPayload)/2])
+		case "/over":
+			// Oversized response with extra trailing bytes.
+			_, _ = w.Write(overPayload)
+			_, _ = w.Write([]byte("extra-bytes"))
+		case "/corrupt":
+			// Exact expected size, wrong content.
+			_, _ = w.Write(bytes.Repeat([]byte("X"), len(corruptPayload)))
+		case "/stall":
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(stallPayload)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(stallPayload[:len(stallPayload)/4])
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			<-r.Context().Done()
+		case "/healthy1":
+			_, _ = w.Write(healthy1)
+		case "/healthy2":
+			_, _ = w.Write(healthy2)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer s3Srv.Close()
+
+	failedFiles := []struct {
+		name string
+		data []byte
+		path string
+	}{
+		{"abort", abortPayload, "/abort"},
+		{"trunc", truncPayload, "/trunc"},
+		{"over", overPayload, "/over"},
+		{"corrupt", corruptPayload, "/corrupt"},
+		{"stall", stallPayload, "/stall"},
+	}
+
+	feed := []File{
+		{SHA256: digest(healthy1), Size: int64(len(healthy1)), URL: s3Srv.URL + "/healthy1"},
+		{SHA256: digest(healthy2), Size: int64(len(healthy2)), URL: s3Srv.URL + "/healthy2"},
+	}
+	for _, ff := range failedFiles {
+		feed = append(feed, File{SHA256: digest(ff.data), Size: int64(len(ff.data)), URL: s3Srv.URL + ff.path})
+	}
+	f := &fakeServer{feed: feed, lanOnly: []LANOnly{}, parts: map[string][]byte{}}
+	origin := f.start(t)
+	dir := t.TempDir()
+
+	if err := syncFiles(context.Background(), s3Srv.Client(), dir, origin.URL, []byte("key"), 20); err != nil {
+		t.Fatalf("syncFiles failed: %v", err)
+	}
+
+	// Healthy siblings succeeded.
+	for _, data := range [][]byte{healthy1, healthy2} {
+		got, err := os.ReadFile(filepath.Join(dir, digest(data)))
+		if err != nil || !bytes.Equal(got, data) {
+			t.Fatalf("healthy file missing or corrupt: %v", err)
+		}
+	}
+
+	// Zero .download-* / .tmp files and zero partial/corrupt cache files remain.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".download-") || strings.HasSuffix(e.Name(), ".tmp") {
+			t.Fatalf("leftover temp file in cache dir: %s", e.Name())
+		}
+	}
+	for _, ff := range failedFiles {
+		sha := digest(ff.data)
+		fullPath := filepath.Join(dir, sha)
+		if exists(dir, sha) {
+			t.Fatalf("%s download left corrupt/partial cache file %s", ff.name, sha)
+		}
+		if hasCachedFileHash(fullPath) {
+			t.Fatalf("%s failure poisoned holdsFile hash cache for %s", ff.name, sha)
+		}
+		if holdsFile(dir, LANOnly{ID: "rel_" + ff.name, SHA256: sha, Size: int64(len(ff.data))}) {
+			t.Fatalf("holdsFile returned true for missing failed file %s", ff.name)
+		}
+		if hasCachedFileHash(fullPath) {
+			t.Fatalf("holdsFile check poisoned hash cache for missing file %s", ff.name)
+		}
+	}
+
+	// Next sync after upstream recovers must download all 5 cleanly and verify via holdsFile.
+	serveValid.Store(true)
+	if err := syncFiles(context.Background(), s3Srv.Client(), dir, origin.URL, []byte("key"), 20); err != nil {
+		t.Fatalf("recovery syncFiles failed: %v", err)
+	}
+	for _, ff := range failedFiles {
+		sha := digest(ff.data)
+		if !holdsFile(dir, LANOnly{ID: "rel_" + ff.name, SHA256: sha, Size: int64(len(ff.data))}) {
+			t.Fatalf("recovered file %s failed holdsFile verification", ff.name)
+		}
+	}
+}
+
 func TestAfterBenchmarksLancache(t *testing.T) {
 	if os.Getenv("RUN_10WH_BENCH") != "1" {
 		t.Skip("set RUN_10WH_BENCH=1 to run")

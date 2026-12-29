@@ -195,7 +195,9 @@ func doJSON(hc *http.Client, req *http.Request, key []byte, token string, out an
 	return json.Unmarshal(env.Data, out)
 }
 
-const maxReleaseTouchEntries = 4096
+// maxReleaseTouchEntries caps mid-scan touch tracking so even an extreme burst
+// during a single queueLANOnly call stays strictly memory-bounded.
+var maxReleaseTouchEntries = 4096
 
 type releaseLockEntry struct {
 	mu      sync.Mutex
@@ -203,11 +205,12 @@ type releaseLockEntry struct {
 }
 
 type releaseLockTable struct {
-	mu        sync.Mutex
-	clock     uint64
-	minTouch  uint64
-	active    map[string]*releaseLockEntry
-	lastTouch map[string]uint64
+	mu          sync.Mutex
+	clock       uint64
+	minTouch    uint64
+	activeScans int
+	active      map[string]*releaseLockEntry
+	lastTouch   map[string]uint64
 }
 
 func (t *releaseLockTable) initLocked() {
@@ -218,8 +221,18 @@ func (t *releaseLockTable) initLocked() {
 }
 
 func (t *releaseLockTable) recordTouchLocked(id string, seq uint64) {
-	if _, exists := t.lastTouch[id]; !exists && len(t.lastTouch) >= maxReleaseTouchEntries {
-		cutoff := seq - 1024
+	// Historical touch tracking is only needed while at least one queueLANOnly
+	// scan is in flight; when idle, keep lastTouch completely empty.
+	if t.activeScans == 0 {
+		return
+	}
+	limit := max(maxReleaseTouchEntries, 4)
+	if _, exists := t.lastTouch[id]; !exists && len(t.lastTouch) >= limit {
+		keep := uint64(limit / 4)
+		var cutoff uint64
+		if seq > keep {
+			cutoff = seq - keep
+		}
 		for k, v := range t.lastTouch {
 			if v <= cutoff {
 				delete(t.lastTouch, k)
@@ -269,10 +282,28 @@ func (t *releaseLockTable) unlock(id string) {
 	e.mu.Unlock()
 }
 
-func (t *releaseLockTable) snapshot() uint64 {
+func (t *releaseLockTable) beginScan() uint64 {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.initLocked()
+	t.activeScans++
 	return t.clock
+}
+
+func (t *releaseLockTable) endScan() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.activeScans--
+	if t.activeScans == 0 {
+		clear(t.lastTouch)
+		t.minTouch = 0
+	}
+}
+
+func (t *releaseLockTable) sizes() (activeLen, touchLen int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.active), len(t.lastTouch)
 }
 
 // tryLockIfUnchanged locks id only if it is not currently held and has not
@@ -505,7 +536,8 @@ func queueLANOnly(ctx context.Context, hc *http.Client, dir, origin string, key 
 	// an upload or re-sign while we fetch the list is skipped for requeueing on
 	// this cycle so stale server snapshots cannot overwrite or revive records,
 	// while untouched releases can still be queued without waiting.
-	startClock := releaseLocks.snapshot()
+	startClock := releaseLocks.beginScan()
+	defer releaseLocks.endScan()
 	var all []LANOnly
 	for after := ""; ; {
 		var page struct {
@@ -561,7 +593,9 @@ func queueLANOnly(ctx context.Context, hc *http.Client, dir, origin string, key 
 	return keep, nil
 }
 
-const maxFileHashCacheEntries = 4096
+// maxFileHashCacheEntries caps the in-memory holdsFile SHA-256 verification
+// cache so long-running nodes handling 100k+ releases stay strictly bounded.
+var maxFileHashCacheEntries = 4096
 
 type cachedFileHash struct {
 	size    int64
@@ -579,9 +613,28 @@ var fileHashCache = struct {
 var holdsFileBytesHashed atomic.Int64
 
 func forgetFileHash(path string) {
+	fileHashCache.mu.RLock()
+	_, exists := fileHashCache.entries[path]
+	fileHashCache.mu.RUnlock()
+	if !exists {
+		return
+	}
 	fileHashCache.mu.Lock()
 	delete(fileHashCache.entries, path)
 	fileHashCache.mu.Unlock()
+}
+
+func fileHashCacheLen() int {
+	fileHashCache.mu.RLock()
+	defer fileHashCache.mu.RUnlock()
+	return len(fileHashCache.entries)
+}
+
+func hasCachedFileHash(path string) bool {
+	fileHashCache.mu.RLock()
+	defer fileHashCache.mu.RUnlock()
+	_, ok := fileHashCache.entries[path]
+	return ok
 }
 
 func lookupFileHash(path string, size, modTime int64) (string, bool) {
@@ -595,10 +648,19 @@ func lookupFileHash(path string, size, modTime int64) (string, bool) {
 }
 
 func storeFileHash(path string, size, modTime int64, sum string) {
+	limit := max(maxFileHashCacheEntries, 1)
 	fileHashCache.mu.Lock()
 	defer fileHashCache.mu.Unlock()
-	if _, exists := fileHashCache.entries[path]; !exists && len(fileHashCache.entries) >= maxFileHashCacheEntries {
-		clear(fileHashCache.entries)
+	if _, exists := fileHashCache.entries[path]; !exists && len(fileHashCache.entries) >= limit {
+		// Evict down to half capacity to keep the cache strictly bounded while
+		// avoiding cold-cliff thrashing on active files.
+		target := limit / 2
+		for k := range fileHashCache.entries {
+			delete(fileHashCache.entries, k)
+			if len(fileHashCache.entries) <= target {
+				break
+			}
+		}
 	}
 	fileHashCache.entries[path] = cachedFileHash{size: size, modTime: modTime, sha256: sum}
 }
@@ -610,6 +672,7 @@ func holdsFile(dir string, r LANOnly) bool {
 	path := filepath.Join(dir, r.SHA256)
 	info, err := os.Stat(path)
 	if err != nil || !info.Mode().IsRegular() || info.Size() != r.Size {
+		forgetFileHash(path)
 		return false
 	}
 	if cached, ok := lookupFileHash(path, info.Size(), info.ModTime().UnixNano()); ok {
@@ -617,23 +680,28 @@ func holdsFile(dir string, r LANOnly) bool {
 	}
 	f, err := os.Open(path)
 	if err != nil {
+		forgetFileHash(path)
 		return false
 	}
 	defer f.Close()
 	openInfo, err := f.Stat()
 	if err != nil || !openInfo.Mode().IsRegular() || openInfo.Size() != r.Size {
+		forgetFileHash(path)
 		return false
 	}
 	hash := sha256.New()
 	buf := make([]byte, 128<<10)
 	n, err := io.CopyBuffer(hash, f, buf)
 	if err != nil {
+		forgetFileHash(path)
 		return false
 	}
 	holdsFileBytesHashed.Add(n)
 	sum := hex.EncodeToString(hash.Sum(nil))
 	if afterInfo, err := f.Stat(); err == nil && afterInfo.Size() == openInfo.Size() && afterInfo.ModTime().Equal(openInfo.ModTime()) {
 		storeFileHash(path, openInfo.Size(), openInfo.ModTime().UnixNano(), sum)
+	} else {
+		forgetFileHash(path)
 	}
 	if sum != r.SHA256 {
 		log.Printf("[lan-cache] file of %s does not match its SHA-256; not queued for S3", r.ID)
