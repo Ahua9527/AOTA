@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { runCron } from '../cron.ts'
 import worker from '../index.ts'
 import { createMockEnv } from './mock_env.ts'
 
@@ -665,4 +666,239 @@ test('scale & strict D1 100-param enforcement: 120 products list, 120-product to
   } finally {
     globalThis.fetch = origFetch
   }
+})
+
+test('authenticate() LEFT JOIN RBAC covers 0-product token, multi-product token, rotated token, and revoked/deleted token', async () => {
+  const { env, db, ctx } = createMockEnv()
+  const auth = { 'X-Auth-Token': 'admin-token-secret', 'Content-Type': 'application/json' }
+  const now = '2026-12-24T08:00:00.000Z'
+
+  for (const id of ['prd_a', 'prd_b', 'prd_c']) {
+    db.db
+      .prepare("INSERT INTO products (id, slug, name, published, created_at, updated_at, access_mode, access_version) VALUES (?, ?, ?, 1, ?, ?, 'public', 0)")
+      .run(id, id, `Name ${id}`, now, now)
+    db.db
+      .prepare("INSERT INTO variants (id, product_id, platform, published, sort_order, created_at, updated_at) VALUES (?, ?, 'macos', 1, 0, ?, ?)")
+      .run(`var_${id}`, id, now, now)
+  }
+
+  // (a) Personal token with 0 granted products (LEFT JOIN returns 1 row with product_id = null)
+  const zeroResp = await worker.fetch(
+    new Request('https://ota.example.com/admin/api/tokens', {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ name: 'Zero Scope', product_ids: [] }),
+    }),
+    env,
+    ctx,
+  )
+  assert.equal(zeroResp.status, 201)
+  const zeroTok = ((await zeroResp.json()) as { data: { token: { id: string; token: string } } }).data.token
+
+  db.resetMetrics()
+  const zeroWho = await worker.fetch(
+    new Request('https://ota.example.com/api/whoami', { headers: { 'X-Auth-Token': zeroTok.token } }),
+    env,
+    ctx,
+  )
+  assert.equal(zeroWho.status, 200)
+  assert.equal(db.rttCount, 1)
+  const zeroWhoData = ((await zeroWho.json()) as { data: { scope: string; product_ids: string[] } }).data
+  assert.equal(zeroWhoData.scope, 'member')
+  assert.deepEqual(zeroWhoData.product_ids, [])
+
+  const zeroList = await worker.fetch(
+    new Request('https://ota.example.com/admin/api/products', { headers: { 'X-Auth-Token': zeroTok.token } }),
+    env,
+    ctx,
+  )
+  assert.deepEqual(((await zeroList.json()) as { data: { items: unknown[]; total: number } }).data, { items: [], total: 0 })
+  assert.equal(
+    (await worker.fetch(new Request('https://ota.example.com/admin/api/products/prd_a', { headers: { 'X-Auth-Token': zeroTok.token } }), env, ctx)).status,
+    404,
+  )
+  assert.equal(
+    (await worker.fetch(new Request('https://ota.example.com/admin/api/settings', { headers: { 'X-Auth-Token': zeroTok.token } }), env, ctx)).status,
+    403,
+  )
+
+  // (b) Personal token with multiple products (prd_a, prd_b; NOT prd_c)
+  const multiResp = await worker.fetch(
+    new Request('https://ota.example.com/admin/api/tokens', {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ name: 'Multi Scope', product_ids: ['prd_b', 'prd_a'] }),
+    }),
+    env,
+    ctx,
+  )
+  assert.equal(multiResp.status, 201)
+  const multiTok = ((await multiResp.json()) as { data: { token: { id: string; token: string } } }).data.token
+
+  db.resetMetrics()
+  const multiWho = await worker.fetch(
+    new Request('https://ota.example.com/api/whoami', { headers: { 'X-Auth-Token': multiTok.token } }),
+    env,
+    ctx,
+  )
+  assert.equal(multiWho.status, 200)
+  assert.equal(db.rttCount, 1)
+  assert.deepEqual(((await multiWho.json()) as { data: { product_ids: string[] } }).data.product_ids, ['prd_a', 'prd_b'])
+  assert.equal(
+    (await worker.fetch(new Request('https://ota.example.com/admin/api/products/prd_a', { headers: { 'X-Auth-Token': multiTok.token } }), env, ctx)).status,
+    200,
+  )
+  assert.equal(
+    (await worker.fetch(new Request('https://ota.example.com/admin/api/products/prd_b', { headers: { 'X-Auth-Token': multiTok.token } }), env, ctx)).status,
+    200,
+  )
+  assert.equal(
+    (await worker.fetch(new Request('https://ota.example.com/admin/api/products/prd_c', { headers: { 'X-Auth-Token': multiTok.token } }), env, ctx)).status,
+    404,
+  )
+
+  // (c) Rotated token: old secret immediately rejected (403), new secret retains exact grants (200)
+  const rotResp = await worker.fetch(
+    new Request(`https://ota.example.com/admin/api/tokens/${multiTok.id}/rotate`, { method: 'POST', headers: auth }),
+    env,
+    ctx,
+  )
+  assert.equal(rotResp.status, 200)
+  const rotatedSecret = ((await rotResp.json()) as { data: { token: { token: string } } }).data.token.token
+  assert.equal(
+    (await worker.fetch(new Request('https://ota.example.com/api/whoami', { headers: { 'X-Auth-Token': multiTok.token } }), env, ctx)).status,
+    403,
+  )
+  const rotWho = await worker.fetch(
+    new Request('https://ota.example.com/api/whoami', { headers: { 'X-Auth-Token': rotatedSecret } }),
+    env,
+    ctx,
+  )
+  assert.equal(rotWho.status, 200)
+  assert.deepEqual(((await rotWho.json()) as { data: { product_ids: string[] } }).data.product_ids, ['prd_a', 'prd_b'])
+
+  // (d) Deleted/revoked token immediately rejected (403)
+  assert.equal(
+    (await worker.fetch(new Request(`https://ota.example.com/admin/api/tokens/${multiTok.id}`, { method: 'DELETE', headers: auth }), env, ctx)).status,
+    200,
+  )
+  assert.equal(
+    (await worker.fetch(new Request('https://ota.example.com/api/whoami', { headers: { 'X-Auth-Token': rotatedSecret } }), env, ctx)).status,
+    403,
+  )
+})
+
+test('failing R2 delete during DELETE product and pruneRetention queues failed keys into object_cleanup_tasks for cron retry', async () => {
+  const { env, db, bucket, ctx } = createMockEnv({
+    R2_ENDPOINT: 'https://acct.r2.cloudflarestorage.com',
+    R2_BUCKET: 'aota-releases',
+    R2_ACCESS_KEY_ID: 'AKIAEXAMPLE',
+    R2_SECRET_ACCESS_KEY: 'SECRETEXAMPLE',
+  })
+  const auth = { 'X-Auth-Token': 'admin-token-secret', 'Content-Type': 'application/json' }
+  const now = '2026-12-24T08:00:00.000Z'
+
+  // Seed product P_del (with 3 releases + icon) and product P_ret (retain_releases=1, with 2 existing releases)
+  db.db
+    .prepare("INSERT INTO products (id, slug, name, icon_path, published, created_at, updated_at, retain_releases, access_mode, access_version) VALUES ('prd_fail', 'fail-del', 'Fail Del', 's3://uploads/prd_fail/icon.png', 1, ?, ?, 0, 'public', 0)")
+    .run(now, now)
+  db.db
+    .prepare("INSERT INTO variants (id, product_id, platform, published, sort_order, created_at, updated_at) VALUES ('var_fail', 'prd_fail', 'macos', 1, 0, ?, ?)")
+    .run(now, now)
+  for (let i = 1; i <= 3; i++) {
+    const key = `uploads/prd_fail/r${i}.dmg`
+    db.db
+      .prepare("INSERT INTO releases (id, app_id, variant_id, version, build, storage_path, lan_only, created_at) VALUES (?, '', 'var_fail', '1.0', ?, ?, 0, ?)")
+      .run(`rel_f_${i}`, i, `s3://${key}`, now)
+    await bucket.put(key, new Uint8Array([i]))
+  }
+  await bucket.put('uploads/prd_fail/icon.png', new Uint8Array([9]))
+
+  db.db
+    .prepare("INSERT INTO products (id, slug, name, published, created_at, updated_at, retain_releases, access_mode, access_version) VALUES ('prd_retf', 'ret-fail', 'Ret Fail', 1, ?, ?, 1, 'public', 0)")
+    .run(now, now)
+  db.db
+    .prepare("INSERT INTO variants (id, product_id, platform, published, sort_order, created_at, updated_at) VALUES ('var_retf', 'prd_retf', 'macos', 1, 0, ?, ?)")
+    .run(now, now)
+  db.db
+    .prepare("INSERT INTO releases (id, app_id, variant_id, version, build, storage_path, lan_only, created_at) VALUES ('rel_rf_1', '', 'var_retf', '1.0', 1, 's3://uploads/prd_retf/old.dmg', 0, ?)")
+    .run(now)
+  await bucket.put('uploads/prd_retf/old.dmg', new Uint8Array([7]))
+
+  // Inject R2 failure: batch delete fails AND two specific keys fail individual deletes
+  let injectFail = true
+  const failKeys = new Set(['uploads/prd_fail/r2.dmg', 'uploads/prd_fail/icon.png', 'uploads/prd_retf/old.dmg'])
+  const origDelete = bucket.delete.bind(bucket)
+  bucket.delete = async (keys: string | string[]) => {
+    if (injectFail && Array.isArray(keys)) throw new Error('R2 batch transient error')
+    if (injectFail && typeof keys === 'string' && failKeys.has(keys)) throw new Error('R2 key transient error')
+    return origDelete(keys)
+  }
+
+  // 1. DELETE product: healthy R2 keys deleted, failed keys enqueued into object_cleanup_tasks (zero lost orphans)
+  const delResp = await worker.fetch(
+    new Request('https://ota.example.com/admin/api/products/prd_fail', { method: 'DELETE', headers: auth }),
+    env,
+    ctx,
+  )
+  assert.equal(delResp.status, 200)
+  assert.equal(bucket.objects.has('uploads/prd_fail/r1.dmg'), false)
+  assert.equal(bucket.objects.has('uploads/prd_fail/r3.dmg'), false)
+  assert.equal(bucket.objects.has('uploads/prd_fail/r2.dmg'), true)
+  assert.equal(bucket.objects.has('uploads/prd_fail/icon.png'), true)
+
+  // 2. pruneRetention via upload complete: failed old.dmg delete is also enqueued into object_cleanup_tasks
+  const origFetch = globalThis.fetch
+  let newKey = ''
+  globalThis.fetch = async (input, init) => {
+    const u = String(input)
+    if (u.includes('uploads=')) {
+      newKey = new URL(u).pathname.replace(/^\/aota-releases\//, '')
+      return new Response('<InitiateMultipartUploadResult><UploadId>mp-rf</UploadId></InitiateMultipartUploadResult>', { status: 200 })
+    }
+    if (u.includes('uploadId=mp-rf') && init?.method === 'POST') {
+      await bucket.put(newKey, new Uint8Array(64))
+      return new Response('<CompleteMultipartUploadResult/>', { status: 200 })
+    }
+    return origFetch(input, init)
+  }
+  try {
+    const startUp = await worker.fetch(
+      new Request('https://ota.example.com/admin/api/uploads', {
+        method: 'POST',
+        headers: auth,
+        body: JSON.stringify({ variant_id: 'var_retf', file_name: 'new.dmg', size: 64, version: '2.0', build: 2 }),
+      }),
+      env,
+      ctx,
+    )
+    const uplID = ((await startUp.json()) as { data: { upload: { id: string } } }).data.upload.id
+    const compUp = await worker.fetch(
+      new Request(`https://ota.example.com/admin/api/uploads/${uplID}/complete`, {
+        method: 'POST',
+        headers: auth,
+        body: JSON.stringify({ parts: [{ number: 1, etag: '"e1"' }] }),
+      }),
+      env,
+      ctx,
+    )
+    assert.equal(compUp.status, 202)
+  } finally {
+    globalThis.fetch = origFetch
+  }
+
+  const queued = (db.db.prepare('SELECT object_key FROM object_cleanup_tasks ORDER BY object_key').all() as Array<{ object_key: string }>).map(
+    (r) => r.object_key,
+  )
+  assert.deepEqual(queued, ['uploads/prd_fail/icon.png', 'uploads/prd_fail/r2.dmg', 'uploads/prd_retf/old.dmg'])
+
+  // 3. Once R2 recovers, runCron drains all 3 queued orphans cleanly
+  injectFail = false
+  const sum = await runCron(env, Date.parse('2026-12-24T12:00:00.000Z'))
+  assert.equal(sum.cleanedObjects, 3)
+  assert.equal(bucket.objects.has('uploads/prd_fail/r2.dmg'), false)
+  assert.equal(bucket.objects.has('uploads/prd_fail/icon.png'), false)
+  assert.equal(bucket.objects.has('uploads/prd_retf/old.dmg'), false)
+  const remTasks = db.db.prepare('SELECT COUNT(*) AS cnt FROM object_cleanup_tasks').get() as { cnt: number }
+  assert.equal(remTasks.cnt, 0)
 })

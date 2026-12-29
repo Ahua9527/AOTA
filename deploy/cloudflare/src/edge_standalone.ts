@@ -10,7 +10,7 @@ import {
   signedR2Fetch,
 } from './crypto.ts'
 import {
-  deleteR2Keys,
+  deleteR2KeysOrEnqueue,
   getOrCreateGrantKey,
   isPublicProduct,
   loadSettings,
@@ -799,7 +799,7 @@ async function pruneRetention(env: Env, variantID: string, keepID: string, keep:
   const r2Keys = drop
     .map((r) => (r.storage_path?.startsWith('s3://') ? r.storage_path.slice(5) : ''))
     .filter(Boolean)
-  await deleteR2Keys(env.BUCKET, r2Keys)
+  await deleteR2KeysOrEnqueue(env, r2Keys)
 }
 
 export async function handleStandaloneRoute(req: Request, env: Env, url: URL): Promise<Response> {
@@ -1176,7 +1176,7 @@ export async function handleStandaloneRoute(req: Request, env: Env, url: URL): P
           .map((r) => (r.storage_path?.startsWith('s3://') ? r.storage_path.slice(5) : ''))
           .filter(Boolean)
         if (p.icon_path?.startsWith('s3://')) r2Keys.push(p.icon_path.slice(5))
-        await deleteR2Keys(env.BUCKET, r2Keys)
+        await deleteR2KeysOrEnqueue(env, r2Keys)
         return okResponse({ deleted: true })
       }
     }
@@ -1359,7 +1359,7 @@ export async function handleStandaloneRoute(req: Request, env: Env, url: URL): P
       const r2Keys = (relRes.results ?? [])
         .map((r) => (r.storage_path?.startsWith('s3://') ? r.storage_path.slice(5) : ''))
         .filter(Boolean)
-      await deleteR2Keys(env.BUCKET, r2Keys)
+      await deleteR2KeysOrEnqueue(env, r2Keys)
       return okResponse({ deleted: true })
     }
 
@@ -1405,7 +1405,7 @@ export async function handleStandaloneRoute(req: Request, env: Env, url: URL): P
         env.DB.prepare('DELETE FROM provisioning_profiles WHERE release_id = ?').bind(r.id),
         env.DB.prepare('DELETE FROM releases WHERE id = ?').bind(r.id),
       ])
-      if (r.storage_path?.startsWith('s3://')) await deleteR2Keys(env.BUCKET, [r.storage_path.slice(5)])
+      if (r.storage_path?.startsWith('s3://')) await deleteR2KeysOrEnqueue(env, [r.storage_path.slice(5)])
       return okResponse({ deleted: true })
     }
 
@@ -1583,7 +1583,7 @@ export async function handleStandaloneRoute(req: Request, env: Env, url: URL): P
 
       const head = await env.BUCKET.head(String(s.object_key))
       if (head && head.size !== Number(s.size_bytes)) {
-        await env.BUCKET.delete(String(s.object_key)).catch(() => {})
+        await deleteR2KeysOrEnqueue(env, [String(s.object_key)])
         await env.DB.prepare("UPDATE upload_sessions SET status = 'failed', error_status = 400, error_code = 'SIZE_MISMATCH', error_message = 'size mismatch' WHERE id = ?")
           .bind(String(s.id))
           .run()

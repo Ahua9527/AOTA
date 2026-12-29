@@ -142,26 +142,28 @@ export async function sendWebhook(
 
   const controller = new AbortController()
   const timer = timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : undefined
-  let resp: Response
   try {
-    resp = await fetch(targetUrl, {
+    const resp = await fetch(targetUrl, {
       method: 'POST',
       headers,
       body: bodyStr,
       redirect: 'manual',
       signal: controller.signal,
     })
+    if (resp.status < 200 || resp.status >= 300) {
+      await resp.body?.cancel().catch(() => {})
+      throw new Error(`endpoint returned HTTP ${resp.status}`)
+    }
+    if (ep.kind === 'dingtalk') {
+      const res = (await resp.json()) as { errcode?: number; errmsg?: string }
+      if (res.errcode && res.errcode !== 0) {
+        throw new Error(`DingTalk error ${res.errcode}: ${res.errmsg ?? ''}`)
+      }
+    } else {
+      await resp.body?.cancel().catch(() => {})
+    }
   } finally {
     if (timer !== undefined) clearTimeout(timer)
-  }
-  if (resp.status < 200 || resp.status >= 300) {
-    throw new Error(`endpoint returned HTTP ${resp.status}`)
-  }
-  if (ep.kind === 'dingtalk') {
-    const res = (await resp.json()) as { errcode?: number; errmsg?: string }
-    if (res.errcode && res.errcode !== 0) {
-      throw new Error(`DingTalk error ${res.errcode}: ${res.errmsg ?? ''}`)
-    }
   }
 }
 
@@ -198,10 +200,14 @@ async function runBounded<T>(items: T[], concurrency: number, worker: (item: T) 
     while (true) {
       const idx = nextIdx++
       if (idx >= items.length) break
-      await worker(items[idx])
+      try {
+        await worker(items[idx])
+      } catch {
+        // Isolate per-item errors so Promise.allSettled never observes unhandled rejections.
+      }
     }
   })
-  await Promise.all(workers)
+  await Promise.allSettled(workers)
 }
 
 export async function deliverPendingWebhooks(
@@ -209,6 +215,7 @@ export async function deliverPendingWebhooks(
   primaryDomain: string,
   downloadBase: string,
   nowMs = Date.now(),
+  webhookTimeoutMs = WEBHOOK_TIMEOUT_MS,
 ): Promise<{ delivered: number; failed: number }> {
   // Single-query fast idle gate using idx_releases_created_at (returns null when no webhook has new releases).
   const gate = await db
@@ -300,7 +307,7 @@ export async function deliverPendingWebhooks(
   let failed = 0
   await runBounded(deliveryTasks, WEBHOOK_CONCURRENCY, async (task) => {
     try {
-      await sendWebhook(task.ep, task.payload)
+      await sendWebhook(task.ep, task.payload, webhookTimeoutMs)
       delivered++
       cursorUpdates.push({ productID: task.productID, cursor: task.cursor })
     } catch {

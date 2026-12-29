@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { GRANT_KEY_CACHE_TTL_MS, clearGrantKeyCache, getOrCreateGrantKey } from '../edge_public.ts'
 import worker from '../index.ts'
 import { createMockEnv } from './mock_env.ts'
 
@@ -458,4 +459,102 @@ test('private iOS manifest.plist deduplicates server_keys lookup via isolate cac
   )
   assert.equal(icon304.status, 304)
   assert.equal(arrayBufferCalled, false)
+})
+
+test('access-grant WeakMap cache isolates distinct D1 instances and picks up key rotation/deletion after TTL or invalidation', async () => {
+  const a = createMockEnv()
+  const b = createMockEnv()
+  const auth = { 'X-Auth-Token': 'admin-token-secret', 'Content-Type': 'application/json' }
+
+  const setupLocked = async (m: ReturnType<typeof createMockEnv>) => {
+    const now = '2026-12-24T08:00:00.000Z'
+    m.db.db
+      .prepare("INSERT INTO products (id, slug, name, published, created_at, updated_at, access_mode, access_version) VALUES ('prd_iso', 'iso-app', 'Iso App', 1, ?, ?, 'public', 0)")
+      .run(now, now)
+    await worker.fetch(
+      new Request('https://ota.example.com/admin/api/products/prd_iso', {
+        method: 'PUT',
+        headers: auth,
+        body: JSON.stringify({ access_mode: 'password', password: 'same-password' }),
+      }),
+      m.env,
+      m.ctx,
+    )
+  }
+
+  await setupLocked(a)
+  await setupLocked(b)
+
+  // Unlock on DB A -> generates key A; DB B must have an independent key B
+  const unlockA = await worker.fetch(
+    new Request('https://ota.example.com/api/products/iso-app/unlock', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: 'same-password' }),
+    }),
+    a.env,
+    a.ctx,
+  )
+  assert.equal(unlockA.status, 200)
+  const cookieA = (unlockA.headers.get('Set-Cookie') || '').split(';')[0]
+
+  const keyA = await getOrCreateGrantKey(a.env)
+  const keyB = await getOrCreateGrantKey(b.env)
+  assert.notDeepEqual(Array.from(keyA), Array.from(keyB))
+
+  // Cookie signed by DB A works on DB A, MUST be rejected on DB B (zero cross-DB leak)
+  const okOnA = await worker.fetch(
+    new Request('https://ota.example.com/api/products/iso-app', { headers: { Cookie: cookieA } }),
+    a.env,
+    a.ctx,
+  )
+  assert.equal(okOnA.status, 200)
+  const deniedOnB = await worker.fetch(
+    new Request('https://ota.example.com/api/products/iso-app', { headers: { Cookie: cookieA } }),
+    b.env,
+    b.ctx,
+  )
+  assert.equal(deniedOnB.status, 403)
+
+  // Rotate server_keys['access-grant'] in DB A -> after TTL expiry, new key is loaded and old cookie rejected
+  const rotatedKey = new Uint8Array(32).fill(42)
+  a.db.db.prepare("UPDATE server_keys SET value = ? WHERE name = 'access-grant'").run(rotatedKey)
+  const loadedAfterTTL = await getOrCreateGrantKey(a.env, Date.now() + GRANT_KEY_CACHE_TTL_MS + 1)
+  assert.deepEqual(Array.from(loadedAfterTTL), Array.from(rotatedKey))
+
+  clearGrantKeyCache(a.db)
+  const deniedAfterRotate = await worker.fetch(
+    new Request('https://ota.example.com/api/products/iso-app', { headers: { Cookie: cookieA } }),
+    a.env,
+    a.ctx,
+  )
+  assert.equal(deniedAfterRotate.status, 403)
+
+  // Re-unlock with rotated key works
+  const unlockRotated = await worker.fetch(
+    new Request('https://ota.example.com/api/products/iso-app/unlock', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: 'same-password' }),
+    }),
+    a.env,
+    a.ctx,
+  )
+  assert.equal(unlockRotated.status, 200)
+  const cookieRotated = (unlockRotated.headers.get('Set-Cookie') || '').split(';')[0]
+  assert.equal(
+    (await worker.fetch(new Request('https://ota.example.com/api/products/iso-app', { headers: { Cookie: cookieRotated } }), a.env, a.ctx)).status,
+    200,
+  )
+
+  // Delete server_keys['access-grant'] -> after TTL/invalidation a fresh 32-byte key is generated and old cookies rejected
+  a.db.db.prepare("DELETE FROM server_keys WHERE name = 'access-grant'").run()
+  clearGrantKeyCache(a.db)
+  const regenerated = await getOrCreateGrantKey(a.env)
+  assert.equal(regenerated.length, 32)
+  assert.notDeepEqual(Array.from(regenerated), Array.from(rotatedKey))
+  assert.equal(
+    (await worker.fetch(new Request('https://ota.example.com/api/products/iso-app', { headers: { Cookie: cookieRotated } }), a.env, a.ctx)).status,
+    403,
+  )
 })

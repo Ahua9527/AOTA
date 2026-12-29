@@ -161,53 +161,123 @@ export function productIconURL(p: Pick<ProductRow, 'id' | 'icon_path' | 'legacy_
 
 const R2_DELETE_CHUNK = 1000
 const R2_FALLBACK_CONCURRENCY = 20
+const CLEANUP_INSERT_CHUNK = 20
 
-export async function deleteR2Keys(bucket: R2Bucket, rawKeys: string[]): Promise<void> {
+export async function deleteR2Keys(bucket: R2Bucket, rawKeys: string[]): Promise<{ failed: string[] }> {
   const keys = Array.from(new Set(rawKeys.filter(Boolean)))
-  if (keys.length === 0) return
+  if (keys.length === 0) return { failed: [] }
+  const failed: string[] = []
   for (let i = 0; i < keys.length; i += R2_DELETE_CHUNK) {
     const chunk = keys.slice(i, i + R2_DELETE_CHUNK)
     if (chunk.length === 1) {
-      await bucket.delete(chunk[0]).catch(() => {})
+      try {
+        await bucket.delete(chunk[0])
+      } catch {
+        failed.push(chunk[0])
+      }
       continue
     }
     try {
       await bucket.delete(chunk)
     } catch {
       // Fallback for mock buckets that only accept single strings or partial R2 failures.
+      // Track every key whose individual delete still fails so callers can retain/enqueue retries.
       for (let j = 0; j < chunk.length; j += R2_FALLBACK_CONCURRENCY) {
-        await Promise.all(chunk.slice(j, j + R2_FALLBACK_CONCURRENCY).map((k) => bucket.delete(k).catch(() => {})))
+        const slice = chunk.slice(j, j + R2_FALLBACK_CONCURRENCY)
+        const settled = await Promise.allSettled(slice.map((k) => bucket.delete(k)))
+        for (let idx = 0; idx < settled.length; idx++) {
+          if (settled[idx].status === 'rejected') {
+            failed.push(slice[idx])
+          }
+        }
       }
     }
   }
+  return { failed }
 }
 
-const grantKeyCache = new WeakMap<D1Database, Promise<Uint8Array>>()
-
-export async function getOrCreateGrantKey(env: Env): Promise<Uint8Array> {
-  const cached = grantKeyCache.get(env.DB)
-  if (cached) return cached
-  const p = (async () => {
-    const row = await env.DB.prepare('SELECT value FROM server_keys WHERE name = ? LIMIT 1')
-      .bind(ACCESS_GRANT_KEY_NAME)
-      .first<{ value: unknown }>()
-    if (row?.value) {
-      return toUint8Array(row.value)
+export function buildCleanupTaskInsertStmts(
+  env: Env,
+  failedKeys: string[],
+  settings?: SystemSettingsRow | null,
+  nowISO = new Date().toISOString(),
+): D1PreparedStatement[] {
+  const keys = Array.from(new Set(failedKeys.filter(Boolean)))
+  if (keys.length === 0) return []
+  const endpoint = (env.R2_ENDPOINT || settings?.s3_endpoint || '').trim()
+  const bucket = (env.R2_BUCKET || settings?.s3_bucket || '').trim()
+  const stmts: D1PreparedStatement[] = []
+  // 4 bind params per row * 20 rows = 80 params/stmt (safely under D1's 100-param limit).
+  for (let i = 0; i < keys.length; i += CLEANUP_INSERT_CHUNK) {
+    const chunk = keys.slice(i, i + CLEANUP_INSERT_CHUNK)
+    const vals = chunk.map(() => '(?, ?, ?, ?)').join(', ')
+    const args: unknown[] = []
+    for (const k of chunk) {
+      args.push(k, endpoint, bucket, nowISO)
     }
-    const fresh = new Uint8Array(32)
-    crypto.getRandomValues(fresh)
-    const [, savedRes] = await env.DB.batch<{ value: unknown }>([
-      env.DB.prepare('INSERT OR IGNORE INTO server_keys (name, value) VALUES (?, ?)').bind(ACCESS_GRANT_KEY_NAME, fresh),
-      env.DB.prepare('SELECT value FROM server_keys WHERE name = ? LIMIT 1').bind(ACCESS_GRANT_KEY_NAME),
-    ])
-    const saved = savedRes?.results?.[0]
-    return saved?.value ? toUint8Array(saved.value) : fresh
-  })().catch((err) => {
-    grantKeyCache.delete(env.DB)
-    throw err
-  })
-  grantKeyCache.set(env.DB, p)
-  return p
+    stmts.push(
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO object_cleanup_tasks (object_key, s3_endpoint, s3_bucket, created_at) VALUES ${vals}`,
+      ).bind(...args),
+    )
+  }
+  return stmts
+}
+
+export async function deleteR2KeysOrEnqueue(
+  env: Env,
+  rawKeys: string[],
+  settings?: SystemSettingsRow | null,
+): Promise<{ failed: string[] }> {
+  const res = await deleteR2Keys(env.BUCKET, rawKeys)
+  if (res.failed.length > 0) {
+    const stmts = buildCleanupTaskInsertStmts(env, res.failed, settings)
+    if (stmts.length > 0) {
+      await env.DB.batch(stmts).catch(() => {})
+    }
+  }
+  return res
+}
+
+export const GRANT_KEY_CACHE_TTL_MS = 60_000
+const grantKeyCache = new WeakMap<D1Database, { promise: Promise<Uint8Array>; expiresAt: number }>()
+
+export function clearGrantKeyCache(db: D1Database): void {
+  grantKeyCache.delete(db)
+}
+
+export async function getOrCreateGrantKey(env: Env, nowMs = Date.now()): Promise<Uint8Array> {
+  const cached = grantKeyCache.get(env.DB)
+  if (cached && nowMs < cached.expiresAt) return cached.promise
+  const entry = {
+    expiresAt: nowMs + GRANT_KEY_CACHE_TTL_MS,
+    promise: (async () => {
+      const row = await env.DB.prepare('SELECT value FROM server_keys WHERE name = ? LIMIT 1')
+        .bind(ACCESS_GRANT_KEY_NAME)
+        .first<{ value: unknown }>()
+      if (row?.value) {
+        const bytes = toUint8Array(row.value)
+        if (bytes.length > 0) return bytes
+      }
+      const fresh = new Uint8Array(32)
+      crypto.getRandomValues(fresh)
+      const [, savedRes] = await env.DB.batch<{ value: unknown }>([
+        env.DB.prepare('INSERT OR IGNORE INTO server_keys (name, value) VALUES (?, ?)').bind(ACCESS_GRANT_KEY_NAME, fresh),
+        env.DB.prepare('SELECT value FROM server_keys WHERE name = ? LIMIT 1').bind(ACCESS_GRANT_KEY_NAME),
+      ])
+      const saved = savedRes?.results?.[0]
+      if (saved?.value) {
+        const bytes = toUint8Array(saved.value)
+        if (bytes.length > 0) return bytes
+      }
+      return fresh
+    })().catch((err) => {
+      if (grantKeyCache.get(env.DB) === entry) grantKeyCache.delete(env.DB)
+      throw err
+    }),
+  }
+  grantKeyCache.set(env.DB, entry)
+  return entry.promise
 }
 
 function toUint8Array(val: unknown): Uint8Array {
@@ -430,10 +500,11 @@ async function serveIcon(req: Request, env: Env, key: string, byApp: boolean): P
     ...(etag ? { ETag: etag } : {}),
   }
   const body = (obj as { body?: ReadableStream<Uint8Array> | null }).body
-  if (!body || (etag && ifNoneMatchMatches(ifNoneMatch, etag))) {
+  if ((!body && ifNoneMatch) || (etag && ifNoneMatchMatches(ifNoneMatch, etag))) {
     if (body) body.cancel().catch(() => {})
     return new Response(null, { status: 304, headers })
   }
+  if (!body) return new Response(null, { status: 404 })
   return new Response(body, {
     status: 200,
     headers: { ...headers, 'Content-Type': obj.httpMetadata?.contentType || 'image/png' },
@@ -688,6 +759,7 @@ async function handleAppcast(req: Request, env: Env, ctx: ExecutionContext, url:
     if (cached) {
       const cachedETag = cached.headers.get('ETag') || ''
       if (cachedETag && ifNoneMatchMatches(req.headers.get('If-None-Match') || '', cachedETag)) {
+        cached.body?.cancel().catch(() => {})
         return new Response(null, { status: 304, headers: cached.headers })
       }
       return cached

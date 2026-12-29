@@ -423,6 +423,7 @@ export async function signedR2Fetch(
     headers?: Record<string, string>
     body?: Uint8Array | string
     now?: Date
+    signal?: AbortSignal
   } = {},
 ): Promise<Response> {
   const region = creds.region || 'auto'
@@ -486,5 +487,6 @@ export async function signedR2Fetch(
     method: method.toUpperCase(),
     headers: fetchHeaders,
     body: options.body === undefined ? undefined : toBufferSource(bodyBytes),
+    signal: options.signal,
   })
 }
