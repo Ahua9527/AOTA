@@ -1,9 +1,11 @@
 package handlers
 
 import (
+	"database/sql"
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
@@ -13,6 +15,20 @@ import (
 	"github.com/Ahua9527/AOTA/internal/server/middleware"
 	"github.com/Ahua9527/AOTA/internal/store"
 )
+
+func init() {
+	middleware.RegisterDBReadCacheTTLResolver(func(sqlDB *sql.DB) (time.Duration, bool) {
+		v, ok := dbCaches.Load(sqlDB)
+		if !ok {
+			return 0, false
+		}
+		dc := v.(*dbReadCache)
+		dc.mu.RLock()
+		ttl := dc.ttl
+		dc.mu.RUnlock()
+		return ttl, true
+	})
+}
 
 // RequireProductAccess resolves the product behind the :productID, :variantID,
 // or :releaseID route parameter and answers 404 when a personal token has not
@@ -47,13 +63,20 @@ func routeProductID(db *gorm.DB, c *gin.Context) (string, string, error) {
 		err := db.Select("id, product_id").Where("id = ?", id).First(&v).Error
 		return v.ProductID, "variant", err
 	}
-	var r store.Release
-	if err := db.Select("id, variant_id").Where("id = ?", c.Param("releaseID")).First(&r).Error; err != nil {
-		return "", "release", err
+	var row struct {
+		ProductID sql.NullString `gorm:"column:product_id"`
 	}
-	var v store.Variant
-	err := db.Select("id, product_id").Where("id = ?", r.VariantID).First(&v).Error
-	return v.ProductID, "release", err
+	res := db.Raw(
+		"SELECT v.product_id FROM releases r JOIN variants v ON v.id = r.variant_id WHERE r.id = ? LIMIT 1",
+		c.Param("releaseID"),
+	).Scan(&row)
+	if res.Error != nil {
+		return "", "release", res.Error
+	}
+	if res.RowsAffected == 0 {
+		return "", "release", gorm.ErrRecordNotFound
+	}
+	return row.ProductID.String, "release", nil
 }
 
 type accessTokenInput struct {
@@ -202,12 +225,14 @@ func AdminCreateAccessToken(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			errJSON(c, http.StatusInternalServerError, "INTERNAL", "could not store the token")
 			return
 		}
-		if err := db.Transaction(func(tx *gorm.DB) error {
+		err = db.Transaction(func(tx *gorm.DB) error {
 			if err := tx.Create(&t).Error; err != nil {
 				return err
 			}
 			return replaceTokenProducts(tx, t.ID, products)
-		}); err != nil {
+		})
+		middleware.InvalidateAuthCache(db)
+		if err != nil {
 			errJSON(c, http.StatusInternalServerError, "DB", err.Error())
 			return
 		}
@@ -250,7 +275,7 @@ func AdminUpdateAccessToken(db *gorm.DB) gin.HandlerFunc {
 			}
 			t.Name = name
 		}
-		if err := db.Transaction(func(tx *gorm.DB) error {
+		err := db.Transaction(func(tx *gorm.DB) error {
 			if err := tx.Model(&t).Update("name", t.Name).Error; err != nil {
 				return err
 			}
@@ -258,7 +283,9 @@ func AdminUpdateAccessToken(db *gorm.DB) gin.HandlerFunc {
 				return nil
 			}
 			return replaceTokenProducts(tx, t.ID, products)
-		}); err != nil {
+		})
+		middleware.InvalidateAuthCache(db)
+		if err != nil {
 			errJSON(c, http.StatusInternalServerError, "DB", err.Error())
 			return
 		}
@@ -290,7 +317,9 @@ func AdminRotateAccessToken(db *gorm.DB, cfg *config.Config) gin.HandlerFunc {
 			errJSON(c, http.StatusInternalServerError, "INTERNAL", "could not store the token")
 			return
 		}
-		if err := db.Model(&t).Updates(map[string]any{"token_hash": t.TokenHash, "token_prefix": t.TokenPrefix, "token_ciphertext": t.TokenCiphertext}).Error; err != nil {
+		err := db.Model(&t).Updates(map[string]any{"token_hash": t.TokenHash, "token_prefix": t.TokenPrefix, "token_ciphertext": t.TokenCiphertext}).Error
+		middleware.InvalidateAuthCache(db)
+		if err != nil {
 			errJSON(c, http.StatusInternalServerError, "DB", err.Error())
 			return
 		}
@@ -347,12 +376,14 @@ func AdminDeleteAccessToken(db *gorm.DB) gin.HandlerFunc {
 			}
 			return
 		}
-		if err := db.Transaction(func(tx *gorm.DB) error {
+		err := db.Transaction(func(tx *gorm.DB) error {
 			if err := tx.Where("token_id = ?", t.ID).Delete(&store.AccessTokenProduct{}).Error; err != nil {
 				return err
 			}
 			return tx.Delete(&t).Error
-		}); err != nil {
+		})
+		middleware.InvalidateAuthCache(db)
+		if err != nil {
 			errJSON(c, http.StatusInternalServerError, "DB", err.Error())
 			return
 		}
