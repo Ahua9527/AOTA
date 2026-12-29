@@ -226,9 +226,53 @@ func TestCompleteDirectUploadRetriesTransientErrors(t *testing.T) {
 	})
 }
 
+type stallingConn struct {
+	net.Conn
+	limit   int64
+	written atomic.Int64
+	closed  chan struct{}
+	once    sync.Once
+}
+
+func (c *stallingConn) Write(p []byte) (int, error) {
+	if c.written.Load() >= c.limit {
+		<-c.closed
+		return 0, net.ErrClosed
+	}
+	n, err := c.Conn.Write(p)
+	c.written.Add(int64(n))
+	return n, err
+}
+
+func (c *stallingConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+type pacedConn struct {
+	net.Conn
+	chunk int
+	delay time.Duration
+}
+
+func (c *pacedConn) Write(p []byte) (int, error) {
+	total := 0
+	for len(p) > 0 {
+		n := min(len(p), c.chunk)
+		w, err := c.Conn.Write(p[:n])
+		total += w
+		if err != nil {
+			return total, err
+		}
+		p = p[w:]
+		time.Sleep(c.delay)
+	}
+	return total, nil
+}
+
 func TestPutPartMidDropAndStallWatchdog(t *testing.T) {
 	origStall, origRetry := directPartStallTimeout, directPartRetryBase
-	directPartStallTimeout = 150 * time.Millisecond
+	directPartStallTimeout = 200 * time.Millisecond
 	directPartRetryBase = 20 * time.Millisecond
 	defer func() {
 		directPartStallTimeout = origStall
@@ -280,25 +324,34 @@ func TestPutPartMidDropAndStallWatchdog(t *testing.T) {
 	})
 
 	t.Run("stalled_socket_aborts_promptly_and_recovers", func(t *testing.T) {
-		var attempts atomic.Int32
-		unblock := make(chan struct{})
+		var dialCount atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if attempts.Add(1) == 1 {
-				// Simulate a dead half-open TCP socket that never responds.
-				select {
-				case <-unblock:
-				case <-r.Context().Done():
-				}
+			_, err := io.Copy(io.Discard, r.Body)
+			if err != nil {
 				return
 			}
-			_, _ = io.Copy(io.Discard, r.Body)
 			w.Header().Set("ETag", `"etag-after-stall"`)
 			w.WriteHeader(http.StatusOK)
 		}))
 		defer srv.Close()
-		defer close(unblock)
 
-		const size = 256 << 10
+		c := New(srv.URL, "tok")
+		tr := c.UploadHTTP.Transport.(*http.Transport)
+		baseDial := (&net.Dialer{Timeout: 5 * time.Second}).DialContext
+		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := baseDial(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			// Stall mid-body on the first TCP connection regardless of OS socket
+			// buffer size, simulating a dead half-open socket with a full window.
+			if dialCount.Add(1) == 1 {
+				return &stallingConn{Conn: conn, limit: 64 << 10, closed: make(chan struct{})}, nil
+			}
+			return conn, nil
+		}
+
+		const size = 1 << 20
 		pkg := filepath.Join(t.TempDir(), "stall.bin")
 		if err := os.WriteFile(pkg, make([]byte, size), 0o600); err != nil {
 			t.Fatal(err)
@@ -310,15 +363,15 @@ func TestPutPartMidDropAndStallWatchdog(t *testing.T) {
 		defer f.Close()
 
 		start := time.Now()
-		etags, err := New(srv.URL, "tok").UploadParts(context.Background(), f, size, size, 1, func(int) string {
+		etags, err := c.UploadParts(context.Background(), f, size, size, 1, func(int) string {
 			return srv.URL + "/part/1"
 		}, nil)
 		dur := time.Since(start)
 		if err != nil || etags[0] != `"etag-after-stall"` {
 			t.Fatalf("UploadParts = %v, %v", etags, err)
 		}
-		if attempts.Load() != 2 {
-			t.Fatalf("attempts = %d, want 2", attempts.Load())
+		if dialCount.Load() != 2 {
+			t.Fatalf("dials = %d, want 2", dialCount.Load())
 		}
 		if dur > 2*time.Second {
 			t.Fatalf("stall recovery took %v, expected prompt abort around %v", dur, directPartStallTimeout)
@@ -326,23 +379,30 @@ func TestPutPartMidDropAndStallWatchdog(t *testing.T) {
 	})
 
 	t.Run("permanent_stall_reports_stalled_error", func(t *testing.T) {
-		unblock := make(chan struct{})
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			select {
-			case <-unblock:
-			case <-r.Context().Done():
-			}
+			_, _ = io.Copy(io.Discard, r.Body)
 		}))
 		defer srv.Close()
-		defer close(unblock)
 
+		c := New(srv.URL, "tok")
+		tr := c.UploadHTTP.Transport.(*http.Transport)
+		baseDial := (&net.Dialer{Timeout: 5 * time.Second}).DialContext
+		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := baseDial(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			return &stallingConn{Conn: conn, limit: 64 << 10, closed: make(chan struct{})}, nil
+		}
+
+		const size = 1 << 20
 		pkg := filepath.Join(t.TempDir(), "perm-stall.bin")
-		_ = os.WriteFile(pkg, make([]byte, 64<<10), 0o600)
+		_ = os.WriteFile(pkg, make([]byte, size), 0o600)
 		f, _ := os.Open(pkg)
 		defer f.Close()
 
 		start := time.Now()
-		_, err := New(srv.URL, "tok").UploadParts(context.Background(), f, 64<<10, 64<<10, 1, func(int) string {
+		_, err := c.UploadParts(context.Background(), f, size, size, 1, func(int) string {
 			return srv.URL + "/part/1"
 		}, nil)
 		dur := time.Since(start)
@@ -355,35 +415,84 @@ func TestPutPartMidDropAndStallWatchdog(t *testing.T) {
 	})
 
 	t.Run("slow_steady_upload_not_falsely_aborted", func(t *testing.T) {
-		// Write >2MB at a slow steady pace (exceeding total stall timeout) to
-		// confirm the watchdog keeps resetting as bytes advance.
+		// Exercise BOTH steady mid-body progress (paced over ~360ms > stallTimeout)
+		// AND slow post-EOF server response (280ms > stallTimeout after all body
+		// bytes are written to the transport). Neither should trigger a stall.
 		var attempts atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			attempts.Add(1)
-			buf := make([]byte, 128<<10)
-			for {
-				_, err := r.Body.Read(buf)
-				if err != nil {
-					break
-				}
-				time.Sleep(15 * time.Millisecond)
-			}
+			_, _ = io.Copy(io.Discard, r.Body)
+			time.Sleep(280 * time.Millisecond)
 			w.Header().Set("ETag", `"etag-steady"`)
 			w.WriteHeader(http.StatusOK)
 		}))
 		defer srv.Close()
 
-		const size = 2 << 20
+		c := New(srv.URL, "tok")
+		tr := c.UploadHTTP.Transport.(*http.Transport)
+		baseDial := (&net.Dialer{Timeout: 5 * time.Second}).DialContext
+		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := baseDial(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			// 256KB transport buffer flushes every ~60ms (< 200ms stallTimeout).
+			return &pacedConn{Conn: conn, chunk: 64 << 10, delay: 15 * time.Millisecond}, nil
+		}
+
+		const size = 1536 << 10 // 1.5 MiB: 6 flushes (~360ms before EOF)
 		pkg := filepath.Join(t.TempDir(), "steady.bin")
 		_ = os.WriteFile(pkg, make([]byte, size), 0o600)
 		f, _ := os.Open(pkg)
 		defer f.Close()
 
-		etags, err := New(srv.URL, "tok").UploadParts(context.Background(), f, size, size, 1, func(int) string {
+		etags, err := c.UploadParts(context.Background(), f, size, size, 1, func(int) string {
 			return srv.URL + "/part/1"
 		}, nil)
 		if err != nil || etags[0] != `"etag-steady"` || attempts.Load() != 1 {
 			t.Fatalf("steady upload should succeed on attempt 1: etags=%v attempts=%d err=%v", etags, attempts.Load(), err)
+		}
+	})
+
+	t.Run("post_eof_slow_server_uses_response_header_timeout", func(t *testing.T) {
+		// Small body drains into kernel TCP buffer immediately (EOF in <1ms).
+		// A healthy server taking longer than stallTimeout must succeed, while a
+		// hung server is still caught by Transport.ResponseHeaderTimeout.
+		var attempts atomic.Int32
+		unblock := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			if attempts.Add(1) == 1 {
+				// Hang forever on attempt 1 -> caught by ResponseHeaderTimeout.
+				select {
+				case <-unblock:
+				case <-r.Context().Done():
+				}
+				return
+			}
+			// Attempt 2 exceeds stallTimeout (200ms) but stays under
+			// ResponseHeaderTimeout (500ms) -> must succeed without stall abort.
+			time.Sleep(300 * time.Millisecond)
+			w.Header().Set("ETag", `"etag-post-eof"`)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+		defer close(unblock)
+
+		c := New(srv.URL, "tok")
+		c.UploadHTTP.Transport.(*http.Transport).ResponseHeaderTimeout = 500 * time.Millisecond
+
+		const size = 64 << 10
+		pkg := filepath.Join(t.TempDir(), "post-eof.bin")
+		_ = os.WriteFile(pkg, make([]byte, size), 0o600)
+		f, _ := os.Open(pkg)
+		defer f.Close()
+
+		etags, err := c.UploadParts(context.Background(), f, size, size, 1, func(int) string {
+			return srv.URL + "/part/1"
+		}, nil)
+		if err != nil || etags[0] != `"etag-post-eof"` || attempts.Load() != 2 {
+			t.Fatalf("post-EOF test failed: etags=%v attempts=%d err=%v", etags, attempts.Load(), err)
 		}
 	})
 }

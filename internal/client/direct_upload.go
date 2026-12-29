@@ -205,8 +205,8 @@ func (c *Client) putPart(ctx context.Context, part *io.SectionReader, partURL st
 			case <-time.After(time.Duration(attempt) * directPartRetryBase):
 			}
 		}
-		body := &countingReader{r: io.NewSectionReader(part, 0, part.Size()), report: report}
-		attemptCtx, stopWatchdog, stalled := startStallWatchdog(ctx, attemptTimeout, directPartStallTimeout, body.n.Load)
+		body := &countingReader{r: io.NewSectionReader(part, 0, part.Size()), size: part.Size(), report: report}
+		attemptCtx, stopWatchdog, stalled := startStallWatchdog(ctx, attemptTimeout, directPartStallTimeout, body.n.Load, body.done)
 		req, err := http.NewRequestWithContext(attemptCtx, http.MethodPut, partURL, body)
 		if err != nil {
 			stopWatchdog()
@@ -237,11 +237,15 @@ func (c *Client) putPart(ctx context.Context, part *io.SectionReader, partURL st
 }
 
 // startStallWatchdog wraps parent with an overall attempt timeout and cancels
-// the attempt early if bytesRead makes no forward progress for stallTimeout.
-func startStallWatchdog(parent context.Context, timeout, stallTimeout time.Duration, bytesRead func() int64) (context.Context, func(), *atomic.Bool) {
+// the attempt early if bytesRead makes no forward progress for stallTimeout
+// while the request body is still being transmitted (bodyDone() == false).
+// Once all body bytes have been delivered to the transport, the watchdog
+// disarms so Transport.ResponseHeaderTimeout governs waiting for the server
+// response.
+func startStallWatchdog(parent context.Context, timeout, stallTimeout time.Duration, bytesRead func() int64, bodyDone func() bool) (context.Context, func(), *atomic.Bool) {
 	attemptCtx, cancel := context.WithTimeout(parent, timeout)
 	var stalled atomic.Bool
-	if stallTimeout <= 0 {
+	if stallTimeout <= 0 || bodyDone() {
 		return attemptCtx, cancel, &stalled
 	}
 	done := make(chan struct{})
@@ -264,6 +268,9 @@ func startStallWatchdog(parent context.Context, timeout, stallTimeout time.Durat
 			case <-attemptCtx.Done():
 				return
 			case now := <-ticker.C:
+				if bodyDone() {
+					return
+				}
 				cur := bytesRead()
 				if cur != lastBytes {
 					lastBytes = cur
@@ -323,7 +330,9 @@ func (c *Client) waitDirectUpload(ctx context.Context, s directUploadStatus) (*U
 
 type countingReader struct {
 	r      io.Reader
+	size   int64
 	n      atomic.Int64
+	eof    atomic.Bool
 	report func(int64)
 }
 
@@ -335,5 +344,12 @@ func (r *countingReader) Read(b []byte) (int, error) {
 			r.report(int64(n))
 		}
 	}
+	if errors.Is(err, io.EOF) {
+		r.eof.Store(true)
+	}
 	return n, err
+}
+
+func (r *countingReader) done() bool {
+	return r.eof.Load() || r.n.Load() >= r.size
 }
