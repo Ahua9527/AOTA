@@ -709,24 +709,13 @@ func nextAdminProductSlug(db *gorm.DB, base string) (string, error) {
 }
 
 func deleteReleaseFiles(db *gorm.DB, releases []store.Release) {
-	var s3c *s3client.Client
-	s3Init := false
+	var s3Keys []string
 	for _, r := range releases {
 		if r.StoragePath == "" {
 			continue
 		}
-		if strings.HasPrefix(r.StoragePath, "s3://") {
-			if !s3Init {
-				s3Init = true
-				if s, ok := getCachedSettings(db); ok && s.S3Endpoint != "" && s.S3Bucket != "" && s.S3AccessKey != "" && s.S3SecretKey != "" {
-					s3c = s3client.NewClient(s.S3Endpoint, s.S3Bucket, s.S3AccessKey, s.S3SecretKey)
-				}
-			}
-			if s3c != nil {
-				if err := s3c.Delete(context.Background(), strings.TrimPrefix(r.StoragePath, "s3://")); err != nil {
-					log.Printf("WARN: failed to delete s3 object %s: %v", r.StoragePath, err)
-				}
-			}
+		if key, isS3 := strings.CutPrefix(r.StoragePath, "s3://"); isS3 {
+			s3Keys = append(s3Keys, key)
 			continue
 		}
 		if err := os.Remove(r.StoragePath); err != nil && !os.IsNotExist(err) {
@@ -736,6 +725,17 @@ func deleteReleaseFiles(db *gorm.DB, releases []store.Release) {
 			_ = os.Remove(filepath.Join(dir, "meta.json"))
 			_ = os.Remove(dir)
 		}
+	}
+	if len(s3Keys) == 0 {
+		return
+	}
+	s, ok := getCachedSettings(db)
+	if !ok || s.S3Endpoint == "" || s.S3Bucket == "" || s.S3AccessKey == "" || s.S3SecretKey == "" {
+		return
+	}
+	s3c := s3client.NewClient(s.S3Endpoint, s.S3Bucket, s.S3AccessKey, s.S3SecretKey)
+	if _, err := s3c.DeleteObjects(context.Background(), s3Keys); err != nil {
+		log.Printf("WARN: failed to delete %d s3 release object(s): %v", len(s3Keys), err)
 	}
 }
 
