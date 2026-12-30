@@ -61,7 +61,7 @@
       "required": false
     },
     "AOTA_AUTO_MIGRATE": {
-      "description": "Skip startup AutoMigrate (apply deploy/cloudflare/migrations/0001_init.sql via wrangler first)",
+      "description": "Skip startup AutoMigrate (apply deploy/cloudflare/migrations/*.sql via wrangler first)",
       "value": "false",
       "required": false
     },

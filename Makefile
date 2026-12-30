@@ -1,4 +1,4 @@
-.PHONY: build server client run dev clean front admin test lint cf-assets cf-test
+.PHONY: build server client run dev clean front admin test lint
 
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
@@ -21,12 +21,6 @@ front:
 
 admin:
 	cd web/admin && npm ci && npm run build
-
-cf-assets: front admin
-	node deploy/cloudflare/scripts/prepare-assets.mjs
-
-cf-test:
-	node --test deploy/cloudflare/src/test/*.test.ts
 
 run: server
 	./bin/aota-server
