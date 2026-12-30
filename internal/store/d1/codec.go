@@ -14,8 +14,8 @@ import (
 	"time"
 )
 
-// TimestampLayout matches JavaScript Date.prototype.toISOString() so SQLite
-// lexicographical ordering matches chronological ordering across Go and Worker.
+// TimestampLayout is fixed-width UTC ISO-8601 (millisecond precision) so
+// SQLite / D1 lexicographical ordering matches chronological ordering.
 const TimestampLayout = "2006-01-02T15:04:05.000Z"
 
 var (

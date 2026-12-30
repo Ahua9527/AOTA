@@ -11,9 +11,9 @@ AOTA ships as a multi-architecture container image (`ghcr.io/ahua9527/aota`, sup
 | **1. Single Container** | Small teams, quick self-hosting | 1 container (`aota`) + HTTPS reverse proxy | Local Docker volume |
 | **2. Cloud Object Storage** | Production teams, low VPS bandwidth | 1 lightweight VPS (`aota`) + S3 / Cloudflare R2 / Google Cloud Storage | Private S3 / R2 / GCS + scheduled SQLite backups |
 | **3. Office LAN Acceleration** | Multi-device QA & large mobile/desktop builds | Public VPS (`aota`) + S3 / R2 + Office Cache (`aota-cache`) | S3 / R2 + local office cache |
-| **4. Serverless (Cloudflare or Pure GCP)** | Zero idle cost, global edge downloads, or no VM ops | Cloudflare Workers + D1 + R2, or Google Cloud Run + Cloud SQL for PostgreSQL + GCS | D1 + R2, or Cloud SQL + GCS |
+| **4. Serverless (Google Cloud Run)** | Zero idle cost, no VM ops, full native signing & MCP | Google Cloud Run + Cloudflare D1/R2, or Cloud Run + Cloud SQL for PostgreSQL + GCS | D1 + R2, or Cloud SQL + GCS |
 
-For full Serverless setup (Pure Cloudflare Serverless, Pure GCP Cloud Run + Cloud SQL for PostgreSQL + GCS, and Hybrid Cloud Run + Cloudflare D1/R2), see [`docs/serverless.md`](serverless.md).
+For full Serverless setup (Hybrid Cloud Run + Cloudflare D1/R2 and Pure GCP Cloud Run + Cloud SQL for PostgreSQL + GCS), see [`docs/serverless.md`](serverless.md).
 
 ---
 

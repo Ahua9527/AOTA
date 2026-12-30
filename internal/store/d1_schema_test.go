@@ -612,7 +612,7 @@ func TestDroppedPrefixIndexesZeroRegressionQueryPlans(t *testing.T) {
 			forbidAny: []string{"SCAN ud_id_nonces", "USE TEMP B-TREE"},
 		},
 		{
-			name:      "ud_id_nonces by browser_token_hash + used + expires_at (Worker UDIDStatus)",
+			name:      "ud_id_nonces by browser_token_hash + used + expires_at (UDIDStatus)",
 			sql:       "SELECT device_id FROM ud_id_nonces WHERE browser_token_hash = ? AND used = 1 AND expires_at > ? LIMIT 1",
 			args:      []any{"hash_1", now},
 			mustHave:  []string{"idx_nonces_token_used"},

@@ -11,9 +11,9 @@ AOTA 提供开箱即用的多架构 Docker 镜像（`ghcr.io/ahua9527/aota`，�
 | **1. 单容器极简版** | 小团队、3 分钟快速自托管 | 1 个容器（`aota`）+ HTTPS 反向代理 | 本地 Docker 卷 |
 | **2. 云端对象存储版** | 正式生产环境、低带宽 VPS | 轻量公网 VPS（`aota`）+ S3 / Cloudflare R2 / Google Cloud Storage | 私有 S3 / R2 / GCS + 定时 SQLite 备份 |
 | **3. 办公网加速版** | 高频内测、大体积移动端/桌面端安装包 | 公网 VPS（`aota`）+ S3 / R2 + 办公室缓存机（`aota-cache`） | S3 / R2 + 办公室本地高速缓存 |
-| **4. Serverless 版（Cloudflare 或纯 GCP）** | 零闲置成本、全球边缘分发或免维护虚拟机 | Cloudflare Workers + D1 + R2，或 Google Cloud Run + Cloud SQL for PostgreSQL + GCS | D1 + R2 或 Cloud SQL + GCS |
+| **4. Serverless 版（Google Cloud Run）** | 零闲置成本、免维护虚拟机、100% 原生签名与 MCP | Google Cloud Run + Cloudflare D1/R2，或 Cloud Run + Cloud SQL for PostgreSQL + GCS | D1 + R2 或 Cloud SQL + GCS |
 
-完整的 Serverless 部署方案（纯 Cloudflare Serverless 模式、纯 GCP Cloud Run + Cloud SQL + GCS 模式、混合 Cloud Run + Cloudflare D1/R2 模式）请参阅 [`docs/serverless.zh-CN.md`](serverless.zh-CN.md)。
+完整的 Serverless 部署方案（混合 Cloud Run + Cloudflare D1/R2 免费额度模式、纯 GCP Cloud Run + Cloud SQL + GCS 模式）请参阅 [`docs/serverless.zh-CN.md`](serverless.zh-CN.md)。
 
 ---
 

@@ -10,4 +10,4 @@ Files:
 - `service.yaml`: Knative Service manifest (`minScale: 0`, `maxScale: 2`, `cpu-throttling: true`, `1 vCPU / 1 GiB`, `containerPort: 8000`) with commented Cloud SQL annotation and `DATABASE_URL` settings.
 - `deploy.sh`: Guided `gcloud run deploy` script with Always Free region guardrails, automatic PostgreSQL / Cloud SQL (`DATABASE_URL`, `--add-cloudsql-instances`) or Cloudflare D1 configuration, and optional Cloud Tasks / Cloud Scheduler setup.
 
-For full architecture, Pure Cloudflare Serverless setup, Pure GCP Cloud Run + Cloud SQL setup, free-tier quotas, and migration instructions, see [`docs/serverless.md`](../../docs/serverless.md).
+For full architecture, Hybrid Cloud Run + Cloudflare D1/R2 setup, Pure GCP Cloud Run + Cloud SQL setup, free-tier quotas, and migration instructions, see [`docs/serverless.md`](../../docs/serverless.md).
